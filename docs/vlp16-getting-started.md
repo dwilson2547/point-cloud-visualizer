@@ -87,6 +87,22 @@ sysctl -n net.ipv4.conf.eno1.rp_filter   # must print 0
 Host firewall on the test box needed no changes (`ufw` inactive, `iptables INPUT ACCEPT`). If yours
 runs an active `ufw`/`firewalld`/`nftables`, add inbound allow rules for `UDP/2368` and `UDP/8308`.
 
+### WSL2 on Windows 10 — run the UDP relay
+
+If the capture host is a Windows 10 machine (build 19045.x) running the client inside WSL2,
+mirrored networking is **not available** — WSL falls back to NAT at startup and the sensor's
+inbound UDP broadcast never reaches the VM. The bridge is a Windows-side relay that forwards
+the sensor ports to the WSL NAT address:
+
+```powershell
+# from Windows; auto-detects the WSL IP, prints a per-10s forwarded count
+\\wsl.localhost\<distro>\home\<user>\documents\workspace\tools\point-cloud-visualizer\scripts\windows-udp-relay.ps1
+```
+
+Restart the relay if the WSL VM restarts (its NAT address changes). See
+`issues/2026_12_11_win10_no_mirrored_mode_udp_relay.md` for the measured details and the other
+WSL caveats this session reconfirmed.
+
 ---
 
 ## 4. Confirm the sensor is streaming
