@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.4.0] — 2026-12-12
+
+IMU capture inlet: the first step of IMU-assisted KISS-ICP (`docs/vlp16-moving-odometry.md`).
+A BNO085 rigidly mounted to the VLP-16 (the same chip, I2C recipe and `SparkFun_BNO08x`
+library as the proven canstream dongle) is sampled by a Waveshare ESP32-S3-Zero at 200 Hz
+per stream (SH-2 calibrated accel + gyro) and streamed as fixed 20-byte records over USB
+CDC. The forwarder carries the records alongside the sensor packets — tagged binary
+envelopes when `raw_capture.imu` is declared — and the server appends every record,
+log-lossless, to the session's `.imu` sidecar with sequence-gap health stats. Nothing
+consumes the IMU yet: the next step fuses it (gyro deskew + gravity-referenced tilt/Z, the
+measured weaknesses of the walking captures — the first walk's ±0.5 m Z wobble when the
+tripod was lifted).
+
+### Added
+
+- `firmware/bno085-streamer/`: ESP32-S3 firmware (20-byte CDC record protocol, wiring,
+  flash instructions, pinned toolchain, dongle-inherited gotchas: power-on retry,
+  report starvation signature, 400 kHz I2C reasoning).
+- `raw_capture.imu` protocol block; tagged binary envelope framing on raw connections
+  that declare an IMU (`RAW_FRAME_KIND_PACKET`/`RAW_FRAME_KIND_IMU`).
+- `src/imu-log.ts`: versioned `.imu` sidecar (16-byte header + 20-byte records),
+  writer with batched flushes and a full reader.
+- Forwarder `--imu-serial` / `--imu-tcp` IMU sources (whole-record framing; the capture
+  host listens for the Windows relay to dial in).
+- `scripts/windows-imu-serial-relay.ps1`: COM→TCP bridge for the WSL2 NAT setup,
+  mirroring the UDP relay.
+
 ## [0.3.1] — 2026-12-11
 
 Walker shell (`SELF_MIN_RANGE_M`): points closer to the batch pose than the shell radius never

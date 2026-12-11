@@ -142,7 +142,8 @@ resulting pose-tagged batches through the normal durable path. `pose_update` and
   "raw_capture": {
     "sensor": "vlp16",
     "calibration": { "lasers": [ { "laserId": 0, "verticalDegrees": -15.0 } ] },
-    "odometry": { "min_range": 1.0, "max_range": 100.0, "voxel_size": 1.0 }
+    "odometry": { "min_range": 1.0, "max_range": 100.0, "voxel_size": 1.0 },
+    "imu": { "format": "bno085_v1" }
   }
 }
 ```
@@ -155,6 +156,39 @@ resulting pose-tagged batches through the normal durable path. `pose_update` and
 - The reference forwarder is `npm run forward:vlp16` (`src/vlp16-forwarder.ts`): bind UDP, send
   `create_session` with the calibration, forward packets, log acks. That is the entire capture
   host footprint.
+
+### IMU stream on a raw connection
+
+`raw_capture.imu` (v1: `{ "format": "bno085_v1" }`, the only accepted value) declares that the
+forwarder also carries an external IMU — a BNO085 sampled by an ESP32
+(`firmware/bno085-streamer`). When present:
+
+- **Every** binary frame on the connection is a tagged envelope `[u8 kind][payload]`:
+  `0x01` = one VLP-16 data packet, `0x02` = IMU records. Without the `imu` block, frames stay
+  bare packets exactly as before (backward compatible).
+- The forwarder must not split IMU payloads mid-record: each envelope holds a whole number of
+  20-byte records.
+- The server appends every record to the session's `.imu` sidecar (`src/imu-log.ts`: 16-byte
+  versioned header, then records verbatim) and logs per-10 s health (record rate, sequence gaps,
+  malformed frames). Nothing consumes the records yet; fusion
+  ([`vlp16-moving-odometry.md`](vlp16-moving-odometry.md)) is the follow-up.
+
+IMU record (20 bytes, little-endian — identical on the wire and in the sidecar):
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | u8 | kind: 1 = accelerometer (m/s²), 2 = gyroscope (rad/s), 3 = device status |
+| 1 | u8 | flags (bit 0: device self-reset since the previous status record) |
+| 2 | u16 | seq: device record counter, wraps at 65536 (gap detection is wrap-aware) |
+| 4 | u32 | ts_us: device monotonic clock, µs since boot (wraps ~71.6 min) |
+| 8 | f32×3 | x, y, z |
+
+Status records (kind 3) are emitted by the firmware at 1 Hz: x = records emitted,
+y = records dropped, z = 0.
+
+The forwarder takes `--imu-serial <path>` (USB CDC device, e.g. `/dev/ttyACM0` — no baud
+needed) or `--imu-tcp <host:port>` (it listens; on the WSL2 NAT setup
+`scripts/windows-imu-serial-relay.ps1` bridges the Windows COM port into it).
 
 ### `session_ack`
 

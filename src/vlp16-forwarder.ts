@@ -3,11 +3,19 @@
 // inlet, which assembles spins and runs odometry itself (docs/protocol-v1.md § raw
 // capture). The capture host needs nothing but this process and a route to the
 // server — no odometry stack, no calibration math, no Python.
+//
+// With --imu-serial <path> or --imu-tcp <host:port> the forwarder also carries the
+// BNO085 stream (firmware/bno085-streamer) alongside the packets: binary frames
+// become tagged envelopes ([u8 kind][payload]) and create_session declares
+// raw_capture.imu, so the server appends every record to the session's .imu sidecar.
 
 import fs from 'node:fs';
+import net from 'node:net';
 import { createSocket } from 'node:dgram';
 import process from 'node:process';
 import { WebSocket } from 'ws';
+
+import { RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET, RAW_IMU_FORMAT, IMU_RECORD_BYTES } from './protocol.js';
 
 interface Options {
   serverUrl: string;
@@ -20,6 +28,10 @@ interface Options {
   maxRange?: number;
   voxelSize?: number;
   minimumPoints?: number;
+  // IMU source: a serial device (USB CDC, e.g. /dev/ttyACM0 — no baud needed) or
+  // a TCP endpoint (scripts/windows-imu-serial-relay.ps1 on the Windows side).
+  imuSerial?: string;
+  imuTcp?: string;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -49,6 +61,8 @@ function parseArgs(argv: string[]): Options {
     maxRange: optional('--max-range'),
     voxelSize: optional('--voxel-size'),
     minimumPoints: optional('--minimum-points'),
+    imuSerial: values.get('--imu-serial') || undefined,
+    imuTcp: values.get('--imu-tcp') || undefined,
   };
 }
 
@@ -62,10 +76,70 @@ function main(): void {
   let forwarded = 0;
   let acked = 0;
   let lastLogged = 0;
+  let imuSent = 0;
   // The server owns the sequence space in raw mode; track it from the acks so
   // close_session can supply the exact next sequence the session store asserts.
   let lastSequence = 0;
   let closing = false;
+  const hasImu = Boolean(options.imuSerial || options.imuTcp);
+
+  // IMU stream: chunks from the device are arbitrary; hold back a remainder so
+  // only whole 20-byte records ever cross the wire.
+  let imuRemainder: Buffer = Buffer.alloc(0);
+  function onImuChunk(chunk: Buffer): void {
+    if (ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    imuRemainder = imuRemainder.byteLength
+      ? Buffer.concat([imuRemainder, chunk])
+      : Buffer.from(chunk);
+    const whole = imuRemainder.byteLength - (imuRemainder.byteLength % IMU_RECORD_BYTES);
+    if (whole === 0) {
+      return;
+    }
+    const records = imuRemainder.subarray(0, whole);
+    imuRemainder = Buffer.from(imuRemainder.subarray(whole));
+    ws.send(Buffer.concat([Buffer.from([RAW_FRAME_KIND_IMU]), records]), { binary: true });
+    imuSent += whole / IMU_RECORD_BYTES;
+  }
+
+  function openImuSource(): void {
+    if (options.imuTcp) {
+      // The capture host listens; the device side connects (on this machine the
+      // Windows serial relay, scripts/windows-imu-serial-relay.ps1, dials in).
+      const separator = options.imuTcp.lastIndexOf(':');
+      const host = options.imuTcp.slice(0, separator) || '0.0.0.0';
+      const port = Number(options.imuTcp.slice(separator + 1));
+      const server = net.createServer({ allowHalfOpen: true });
+      server.on('connection', (socket) => {
+        console.log(`imu source: tcp connection on ${options.imuTcp}`);
+        socket.on('data', onImuChunk);
+        socket.on('error', (error: Error) => {
+          console.error(`imu tcp source error: ${error.message}`);
+          socket.destroy();
+        });
+        socket.on('close', () => {
+          if (!closing) {
+            console.error('imu tcp source closed (device or relay went away)');
+          }
+        });
+      });
+      server.on('error', (error: Error) => {
+        console.error(`imu tcp listener error: ${error.message}`);
+      });
+      server.listen(port, host);
+      return;
+    }
+    if (options.imuSerial) {
+      // USB CDC needs no baud configuration; the device file is just a byte pipe.
+      const stream = fs.createReadStream(options.imuSerial);
+      stream.on('open', () => console.log(`imu source: serial ${options.imuSerial}`));
+      stream.on('data', (chunk) => onImuChunk(chunk as Buffer));
+      stream.on('error', (error: Error) => {
+        console.error(`imu serial source error: ${error.message}`);
+      });
+    }
+  }
 
   ws.on('open', () => {
     ws.send(
@@ -80,6 +154,7 @@ function main(): void {
         raw_capture: {
           sensor: 'vlp16',
           calibration,
+          ...(hasImu ? { imu: { format: RAW_IMU_FORMAT } } : {}),
           odometry: {
             ...(options.minRange !== undefined ? { min_range: options.minRange } : {}),
             ...(options.maxRange !== undefined ? { max_range: options.maxRange } : {}),
@@ -105,6 +180,9 @@ function main(): void {
       lastSequence = message.server_sequence ?? 0;
       console.log(`session ${options.sessionId} accepted — forwarding UDP ${options.udpPort}`);
       socket.bind(options.udpPort);
+      if (hasImu) {
+        openImuSource();
+      }
       return;
     }
     if (message.type === 'point_batch_ack') {
@@ -124,11 +202,18 @@ function main(): void {
     if (ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    ws.send(packet, { binary: true });
+    ws.send(
+      hasImu
+        ? Buffer.concat([Buffer.from([RAW_FRAME_KIND_PACKET]), packet])
+        : packet,
+      { binary: true },
+    );
     forwarded += 1;
     if (forwarded - lastLogged >= 7500) {
       // ~10 s of packets at the VLP-16's 753 pps.
-      console.log(`forwarded ${forwarded} packets, ${acked} spins acked`);
+      console.log(
+        `forwarded ${forwarded} packets, ${acked} spins acked${hasImu ? `, ${imuSent} imu records` : ''}`,
+      );
       lastLogged = forwarded;
     }
   });

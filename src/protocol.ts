@@ -4,6 +4,16 @@ export const POINT_STRIDE_BYTES = 18;
 export const VIEWER_ROLE = 'viewer';
 export const INGEST_ROLE = 'ingest';
 
+// Raw-capture wire envelope (docs/protocol-v1.md § raw capture). When the forwarder
+// declares an IMU stream (raw_capture.imu), every binary frame on the connection is
+// [u8 kind][payload] so one connection can carry sensor packets and IMU records:
+export const RAW_FRAME_KIND_PACKET = 0x01; // payload: one VLP-16 data packet
+export const RAW_FRAME_KIND_IMU = 0x02; // payload: whole 20-byte IMU records
+// The one IMU transport v1 supports: a BNO085 (canstream dongle chip) sampled by an
+// ESP32, streaming SH-2 calibrated accel/gyro as fixed records.
+export const RAW_IMU_FORMAT = 'bno085_v1';
+export const IMU_RECORD_BYTES = 20;
+
 export type ConnectionRole = typeof VIEWER_ROLE | typeof INGEST_ROLE;
 
 export interface SessionMetadata {
@@ -54,6 +64,12 @@ export interface RawCaptureConfig {
     // tests can point at a stub.
     worker_command?: string[];
     worker_cwd?: string;
+  };
+  // External IMU carried alongside the packets. When present, binary frames are
+  // tagged envelopes and every IMU record is appended to the session's .imu
+  // sidecar (log-lossless) for the odometry fusion path.
+  imu?: {
+    format: typeof RAW_IMU_FORMAT;
   };
 }
 

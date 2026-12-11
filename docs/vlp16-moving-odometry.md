@@ -2,110 +2,92 @@
 
 ## Goal
 
-Support a handheld or vehicle-mounted VLP-16 by generating client-side LiDAR-inertial odometry,
-then streaming each point batch with the pose that places it in the server's world frame.
+Support a handheld or tripod-walked VLP-16 by running LiDAR odometry on the server, then
+improving it with a rigidly mounted external IMU: gyro-based deskew within each spin and a
+gravity-referenced tilt/Z correction. The measured weaknesses of the LiDAR-only walks drive
+the design — Z is nearly unobservable for scan matching alone (lifting the tripod 0.5 m
+produced ±0.5 m of Z wobble in the first walk), and deskew estimated from scan matching
+degrades under fast motion.
 
-The intended pipeline mirrors the working Livox Horizon scanner:
+Current pipeline (the raw-capture thin-client architecture, decisions/0010, plus the IMU
+inlet shipped in 0.4.0):
 
 ```text
-VLP-16 packets ───────────────┐
-                              ├── Point-LIO ──► registered cloud + odometry ──► ingest publisher
-BMI088 ──SPI── ESP32 ──ROS 2──┘
+VLP-16 packets ──UDP──► forwarder ──WS──┐
+                                       ├──► server: spin assembly ─► KISS-ICP worker ─► fused chunks
+BNO085 ──I2C── ESP32-S3 ──USB CDC──►───┘            └─► .imu sidecar (fusion: next step)
 ```
 
-The VLP-16 does not contain an IMU. Point-LIO therefore requires a rigidly mounted external IMU.
-The current low-cost direction is a custom BMI088 module rather than a tactical-grade commercial
-unit.
+## Hardware (in hand)
 
-## Hardware direction
+- **IMU:** BNO085 — the same chip the canstream dongle samples
+  (`embedded/can-dongle-firmware`), so the SH-2 recipe is proven: I2C @0x4B,
+  `SparkFun_BNO08x` 1.0.6, power-on retry loop, report-starvation signature.
+- **Controller:** Waveshare ESP32-S3-Zero (native USB CDC; no Wi-Fi in the data path).
+- **Firmware:** [`firmware/bno085-streamer`](../firmware/bno085-streamer/README.md) —
+  SH-2 calibrated accelerometer + gyroscope at 200 Hz per stream, timestamped at drain,
+  streamed as fixed 20-byte records (kind/flags/seq/ts_us/xyz) over USB CDC. A 1 Hz
+  status record carries emitted/dropped counters and self-reset flags.
 
-### Recommended first build
+The original BMI088-raw-module direction is superseded: the BNO085 gives factory-calibrated
+accel/gyro reports in-chip, which removes the ESP32-side bias/scale work, and the chip is
+already on the bench. The rule that survives from the old design: the MCU only samples and
+timestamps — no device-side AHRS, all fusion server-side, where it can be replayed from the
+logs.
 
-- **IMU:** Bosch BMI088
-- **Controller:** ESP32-S3 preferred; a conventional ESP32 is also sufficient
-- **Connection:** BMI088 over SPI
-- **Host transport:** native USB CDC on ESP32-S3, UART/USB bridge, or wired Ethernet
-- **Synchronization:** shared PPS input with the VLP-16 when practical
-- **Mount:** rigid bracket or PCB fixed directly to the LiDAR assembly
+## Transport and capture
 
-The ESP32 only samples and timestamps the IMU. Point-LIO continues to run on the ROS 2 host.
+The IMU never gets its own protocol path — it rides the raw-capture connection
+(docs/protocol-v1.md § raw capture):
 
-An ESP32 is adequate because the workload is small: read six raw channels at 200–400 Hz, timestamp
-them at acquisition, and send compact binary records. A Teensy would offer simpler deterministic
-USB behavior, but is not required if timestamps are captured in the data-ready interrupt.
+1. The forwarder (`src/vlp16-forwarder.ts`) reads the stream (`--imu-serial <path>` for a
+   local USB CDC device, `--imu-tcp` for the Windows COM→TCP relay,
+   `scripts/windows-imu-serial-relay.ps1`) and declares `raw_capture.imu` in
+   `create_session`.
+2. Binary frames become tagged envelopes (`0x01` packet / `0x02` IMU records), whole
+   records only.
+3. The server appends every record to the session's `.imu` sidecar (`src/imu-log.ts`),
+   versioned and log-lossless like the batch log, with gap/rate health stats.
 
-Avoid Wi-Fi for the primary transport. Wi-Fi latency and packet scheduling are variable; device-side
-timestamps prevent transport delay from changing measurement time, but a wired link is simpler and
-more reliable.
+This keeps the capture host thin (one process, one connection) and leaves fusion replayable:
+the fusion stage reads the sidecar, so deskew and gravity corrections can be re-run or
+re-tuned on a logged capture without re-walking the house.
 
-## Firmware requirements
+## Fusion plan (IMU-assisted KISS-ICP)
 
-1. Configure the BMI088 accelerometer and gyroscope for raw output at **200–400 Hz**.
-2. Use the sensor data-ready interrupt rather than polling from a general application loop.
-3. Timestamp each sample from a monotonic hardware timer inside or immediately after the interrupt.
-4. Maintain a sequence counter and report dropped or overwritten samples.
-5. Use fixed-size buffers and avoid allocation in the sampling path.
-6. If PPS is connected, discipline the device clock and include PPS-lock/clock-health status.
-7. Send raw acceleration and angular velocity; do not replace them with ESP32-side AHRS orientation.
+Nothing consumes the sidecar yet. The next stage, in order of value per measured weakness:
 
-A transport record should eventually contain:
+1. **Clock alignment.** The IMU's `ts_us` (ESP32 monotonic) and the VLP-16's top-of-hour µs
+   counter are unrelated clocks. Start with a constant-offset estimate from a stationary
+   capture (cross-correlate gyro magnitude with the scan matcher's estimated rotation), then
+   evaluate a shared PPS line as the final design. Deskew needs only *relative* IMU timing
+   within a spin (100 ms), so a coarse offset suffices for v1: phase error of ~5 ms at
+   100°/s is 0.5°.
+2. **Gyro deskew.** Rotate each point within a spin by the integrated gyro from its own
+   timestamp, in the worker, before registration. This replaces KISS-ICP's
+   scan-matching-derived deskew with an independent measurement.
+3. **Gravity alignment.** Low-pass the accelerometer for the gravity vector; constrain
+   pitch/roll (and therefore Z-drift) instead of letting the scan matcher guess. This is
+   also the input the Phase-4 floor/wall/ceiling labeling needs ("up" for free).
 
-- protocol/version identifier
-- sequence number
-- device timestamp
-- accelerometer XYZ
-- gyroscope XYZ
-- temperature
-- PPS/clock status
+The VLP-16's own top-of-spin timestamp jitter and the IMU's wrap-aware `ts_us`/`seq` are the
+two data-quality knobs to watch in the first fused capture.
 
-## ROS 2 boundary
+## Mount and calibration
 
-A small ROS 2 node on the host should:
+Accurate timing and extrinsics matter more than the sensor grade:
 
-1. Read and validate the ESP32 binary stream.
-2. Convert device timestamps into the same time domain used by the VLP-16 packets.
-3. Publish `sensor_msgs/msg/Imu`, initially on `/vlp16/imu`.
-4. Report sequence gaps, stale data, clock offset, and PPS-lock loss.
-5. Expose axis/sign, scale, bias, and timestamp-offset configuration.
+- Rigid bracket, IMU close to the LiDAR, no flex — bracket flex shows up directly in the gyro.
+- Measure the LiDAR→IMU translation and rotation and configure them in the fusion stage.
+- Verify axes and signs before walking: kind 1 at rest must read ≈ (0, 0, +9.8) m/s² in the
+  sensor frame; flip/sign-correct server-side if the breakout orientation differs.
+- Start with a stationary period while viewing varied 3D geometry.
+- Record raw captures (packets + IMU are both logged lossless) so timing and calibration
+  changes replay without new walks.
 
-The Velodyne ROS 2 driver should publish timestamped VLP-16 points or packets. Point-LIO consumes the
-LiDAR and `/vlp16/imu` topics and publishes its registered world-frame cloud and odometry. A bridge
-publisher then adapts those outputs to this project's `pose_update` and point-batch protocol.
+## Point-LIO (the eventual heavy end)
 
-The existing TypeScript UDP publisher remains useful for stationary bench testing. Moving operation
-should use the ROS 2 + Point-LIO path rather than attempting to estimate motion inside that publisher.
-
-## Interim KISS-ICP path
-
-While the BMI088 hardware is being assembled, the standalone
-[KISS-ICP publisher](./vlp16-kiss-icp.md) can estimate LiDAR-only odometry directly from complete
-VLP-16 revolutions. It requires no ROS 2 or IMU and publishes the estimated sensor pose with each
-spin through the existing ingest protocol.
-
-KISS-ICP is a useful way to unblock live moving tests, but it is not the final replacement for the
-Point-LIO path. Fast motion, weak geometry, repetitive corridors, and motion within a spin can all
-increase drift or produce registration failures.
-
-## Calibration and timing
-
-Accurate timing and extrinsics matter more than buying an expensive IMU.
-
-- Measure the rigid LiDAR-to-IMU translation and rotation and configure them in Point-LIO.
-- Keep the IMU close to the LiDAR and prevent bracket flex.
-- Verify axis directions and units before moving the rig.
-- Record raw LiDAR and IMU topics so timing and calibration changes can be replayed.
-- Start with a stationary initialization period while viewing varied 3D geometry.
-- Validate clock offset and drift from recorded data before trusting the map.
-
-The VLP-16 can accept PPS and NMEA timing inputs. A common PPS source for the LiDAR and ESP32 is the
-preferred final arrangement. Initial bench work may use host/device offset estimation, but it should
-not be treated as the final timing design.
-
-## Implementation stages
-
-1. Build the ESP32/BMI088 sampler and verify loss-free 400 Hz raw output.
-2. Add the ROS 2 serial/USB bridge and timestamp diagnostics.
-3. Record stationary and controlled-motion bags with the VLP-16.
-4. Configure and validate Point-LIO using the measured extrinsic.
-5. Add a ROS 2 publisher bridge from registered points and odometry to this server.
-6. Compare a closed-loop scan for drift, deskewing quality, and server reconstruction.
+If fast-motion quality demands it, the proven full LIO from the Livox handheld scanner
+(`robotics/livox_handheld_scanner`) runs server-side next to this stack and replaces
+KISS-ICP in the raw-capture worker. The IMU inlet built here feeds it unchanged — the
+sidecar and clock-alignment work is shared by both.

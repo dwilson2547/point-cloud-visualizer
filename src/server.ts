@@ -31,6 +31,7 @@ import { IggyHttpClient } from './iggy-http.js';
 import { IggyConsumer } from './iggy-consumer.js';
 import type { LogRecord } from './batch-log.js';
 import type { CreateSessionMessage } from './protocol.js';
+import { RAW_IMU_FORMAT } from './protocol.js';
 import { RawCapture, RAW_CAPTURE_DEFAULTS } from './raw-capture.js';
 import { OdomWorker } from './odom-worker.js';
 import type { LaserCalibration } from './vlp32-calibration.js';
@@ -427,7 +428,7 @@ function configureIngestSocket(ws: WebSocket): void {
     try {
       if (isBinary) {
         if (state.rawCapture) {
-          state.rawCapture.addPacket(normalizeRawData(data));
+          state.rawCapture.addFrame(normalizeRawData(data));
           return;
         }
         handlePointBatchBinary(ws, state, data);
@@ -613,6 +614,9 @@ function createRawCapture(
   if (!config || config.sensor !== 'vlp16') {
     throw new Error('raw_capture sensor must be "vlp16"');
   }
+  if (config.imu && config.imu.format !== RAW_IMU_FORMAT) {
+    throw new Error(`raw_capture imu format must be "${RAW_IMU_FORMAT}"`);
+  }
   const calibration = validateWireCalibration(config.calibration?.lasers);
   const odometry = config.odometry ?? {};
   const command =
@@ -632,6 +636,7 @@ function createRawCapture(
     calibration,
     minimumPoints: odometry.minimum_points ?? RAW_CAPTURE_DEFAULTS.minimumPoints,
     worker,
+    ...(config.imu ? { imuLogPath: chunkStore.sessionImuLogPath(session.sessionId) } : {}),
     hooks: {
       applyPose: (message) => {
         const updated = sessionStore.applyPoseUpdate(message);

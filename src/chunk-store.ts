@@ -945,6 +945,11 @@ export class ChunkStore {
     return path.join(this.logsDir, `${sessionId}.log`);
   }
 
+  // IMU sidecar for raw captures that declared an IMU stream (src/imu-log.ts).
+  sessionImuLogPath(sessionId: string): string {
+    return path.join(this.logsDir, `${sessionId}.imu`);
+  }
+
   private correctionMap(sessionId: string): PoseCorrectionMap | null {
     let map = this.corrections.get(sessionId);
     if (map === undefined) {

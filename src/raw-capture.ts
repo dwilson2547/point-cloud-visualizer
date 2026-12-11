@@ -1,18 +1,32 @@
 import type { LaserCalibration } from './vlp32-calibration.js';
 import { SpinAssembler, type Spin } from './spin-assembler.js';
 import { OdomWorker } from './odom-worker.js';
+import { ImuLogWriter, decodeImuRecord } from './imu-log.js';
 import type { Pose, PointBatchHeaderMessage, PoseUpdateMessage } from './protocol.js';
-import { POINT_FORMAT, POINT_STRIDE_BYTES } from './protocol.js';
+import {
+  POINT_FORMAT,
+  POINT_STRIDE_BYTES,
+  RAW_FRAME_KIND_IMU,
+  RAW_FRAME_KIND_PACKET,
+  IMU_RECORD_BYTES,
+} from './protocol.js';
 
 // One raw-capture ingest connection: raw packets in, pose-tagged batches out through
 // the same durable path as publisher-supplied batches. The connection owner (server.ts)
 // supplies the session operations; this module owns spin assembly, the odometry worker
 // and the wire payload construction, so the protocol surface stays in one place.
+//
+// When the connection declared an IMU stream, binary frames arrive as tagged
+// envelopes ([u8 kind][payload]) and IMU records are appended to the session's .imu
+// sidecar; otherwise frames are bare VLP-16 packets exactly as before.
 
 const DEFAULT_MIN_RANGE = 1.0;
 const DEFAULT_MAX_RANGE = 100.0;
 const DEFAULT_MINIMUM_POINTS = 1_000;
 const MAX_QUEUED_SPINS = 20;
+const IMU_HEALTH_INTERVAL_MS = 10_000;
+const SEQ_MODULUS = 0x1_0000;
+const SEQ_GAP_CEILING = 0x8000; // a "gap" larger than this is a wrap artifact, not a drop
 
 export interface RawCaptureHooks {
   // sessionStore.applyPoseUpdate (+ the storage sync the WS path performs)
@@ -33,8 +47,14 @@ export class RawCapture {
   private sequence: number;
   private tail: Promise<void> = Promise.resolve();
   private queued = 0;
+  private readonly imuLog: ImuLogWriter | null;
+  private imuLastSeq: number | null = null;
+  private imuLastHealthMs = 0;
   malformedPackets = 0;
+  malformedFrames = 0;
   spins = 0;
+  imuRecords = 0;
+  imuGaps = 0;
 
   constructor(options: {
     sessionId: string;
@@ -44,6 +64,9 @@ export class RawCapture {
     minimumPoints: number;
     worker: OdomWorker;
     hooks: RawCaptureHooks;
+    // When set, binary frames are tagged envelopes and IMU records go to this
+    // sidecar (the server passes chunkStore.sessionImuLogPath(sessionId)).
+    imuLogPath?: string;
   }) {
     this.sessionId = options.sessionId;
     this.publisherId = options.publisherId;
@@ -51,7 +74,32 @@ export class RawCapture {
     this.hooks = options.hooks;
     this.assembler = new SpinAssembler(options.calibration, options.minimumPoints);
     this.worker = options.worker;
+    this.imuLog = options.imuLogPath ? new ImuLogWriter(options.imuLogPath) : null;
     this.worker.ready().catch((error: Error) => this.hooks.fail(error.message));
+  }
+
+  // Entry point for every binary frame on the connection (server.ts). Tagged when
+  // an IMU stream was declared, bare packets otherwise.
+  addFrame(frame: Buffer): void {
+    if (!this.imuLog) {
+      this.addPacket(frame);
+      return;
+    }
+    if (frame.byteLength === 0) {
+      this.malformedFrames += 1;
+      return;
+    }
+    const kind = frame[0];
+    const payload = frame.subarray(1);
+    if (kind === RAW_FRAME_KIND_PACKET) {
+      this.addPacket(payload);
+      return;
+    }
+    if (kind === RAW_FRAME_KIND_IMU) {
+      this.addImuRecords(payload);
+      return;
+    }
+    this.malformedFrames += 1;
   }
 
   addPacket(packet: Buffer): void {
@@ -83,8 +131,47 @@ export class RawCapture {
     }
   }
 
+  // IMU records: validate the length is whole records, track sequence gaps (the
+  // device counter is u16 and wrap-aware), append losslessly, log health periodically.
+  private addImuRecords(payload: Buffer): void {
+    if (payload.byteLength % IMU_RECORD_BYTES !== 0) {
+      this.malformedFrames += 1;
+      return;
+    }
+    for (let offset = 0; offset < payload.byteLength; offset += IMU_RECORD_BYTES) {
+      const record = decodeImuRecord(payload, offset);
+      if (this.imuLastSeq !== null) {
+        const expected = (this.imuLastSeq + 1) % SEQ_MODULUS;
+        if (record.seq !== expected) {
+          const gap = (record.seq - expected + SEQ_MODULUS) % SEQ_MODULUS;
+          if (gap < SEQ_GAP_CEILING) {
+            this.imuGaps += gap;
+          }
+        }
+      }
+      this.imuLastSeq = record.seq;
+      this.imuRecords += 1;
+    }
+    this.imuLog?.append(payload);
+    const now = Date.now();
+    if (this.imuLastHealthMs === 0) {
+      // Baseline for the rate estimate; the first health line comes 10 s in.
+      this.imuLastHealthMs = now;
+      return;
+    }
+    if (now - this.imuLastHealthMs >= IMU_HEALTH_INTERVAL_MS) {
+      const elapsedS = (now - this.imuLastHealthMs) / 1000;
+      const rate = Math.round((this.imuRecords / elapsedS) * 10) / 10;
+      console.log(
+        `raw capture ${this.sessionId}: imu ${this.imuRecords} records (${rate}/s), ${this.imuGaps} gaps, ${this.malformedFrames} malformed frames`,
+      );
+      this.imuLastHealthMs = now;
+    }
+  }
+
   close(): void {
     this.worker.close();
+    this.imuLog?.close();
   }
 
   // Resolves when every already-queued spin has been published. The close path
