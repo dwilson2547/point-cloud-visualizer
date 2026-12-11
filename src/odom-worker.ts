@@ -1,0 +1,195 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import path from 'node:path';
+
+// Bridge to the Python KISS-ICP odometry worker (clients/kiss-icp/pcv_kiss_icp/odom_worker.py).
+// Framing on the child's stdin/stdout (see that file for the full protocol):
+//   stdin:  JSON line {"type":"spin","n":N} + N*3 float32 LE xyz + N float32 LE timestamps
+//   stdout: JSON line {"type":"pose",...,"deskewed_n":M} + M*3 float32 LE xyz
+// The worker is single-threaded and replies strictly in order, so requests are chained
+// through one promise and each response resolves exactly one pending request.
+
+export interface OdomPoseResult {
+  translationM: [number, number, number];
+  rotationXyzw: [number, number, number, number];
+  deskewed: Float32Array; // (M*3), sensor frame, range-filtered and deskewed
+}
+
+export class OdomWorker {
+  private readonly child: ChildProcess;
+  private readyPromise: Promise<void>;
+  private tail: Promise<unknown> = Promise.resolve();
+  private pending: ((result: OdomPoseResult) => void) | null = null;
+  private pendingReject: ((error: Error) => void) | null = null;
+  private buffer = Buffer.alloc(0);
+  private expectBytes = 0; // binary bytes still owed after the current pose header
+  private currentHeader: { translation_m: number[]; rotation_xyzw: number[]; deskewed_n: number } | null = null;
+  private closed = false;
+
+  constructor(
+    command: string[],
+    options: { cwd?: string; minRange: number; maxRange: number; voxelSize?: number },
+  ) {
+    // libuv resolves a relative executable against the CHILD's cwd, not the parent's,
+    // so a relative worker path must be absolutised against ours before spawning.
+    const executable = command[0].includes('/') ? path.resolve(command[0]) : command[0];
+    this.child = spawn(executable, command.slice(1), {
+      cwd: options.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.child.on('error', (error) => this.fail(new Error(`odometry worker failed to start: ${error.message}`)));
+    this.child.on('exit', (code, signal) => {
+      if (!this.closed) {
+        this.fail(new Error(`odometry worker exited unexpectedly (code=${code} signal=${signal})`));
+      }
+    });
+    this.child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) {
+        console.error(`odometry worker: ${text}`);
+      }
+    });
+    const stdin = this.child.stdin;
+    if (!stdin) {
+      throw new Error('odometry worker stdin unavailable');
+    }
+    stdin.on('error', () => {
+      // EPIPE when the worker died; the exit handler reports the cause.
+    });
+    this.child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk));
+
+    this.readyPromise = new Promise<void>((resolve, reject) => {
+      this.resolveReady = resolve;
+      this.rejectReady = reject;
+    });
+    stdin.write(
+      JSON.stringify({
+        type: 'init',
+        min_range: options.minRange,
+        max_range: options.maxRange,
+        ...(options.voxelSize !== undefined ? { voxel_size: options.voxelSize } : {}),
+      }) + '\n',
+    );
+  }
+
+  private resolveReady: (() => void) | null = null;
+  private rejectReady: ((error: Error) => void) | null = null;
+
+  ready(): Promise<void> {
+    return this.readyPromise;
+  }
+
+  private fail(error: Error): void {
+    this.closed = true;
+    this.pendingReject?.(error);
+    this.rejectReady?.(error);
+    this.pending = null;
+    this.pendingReject = null;
+    this.resolveReady = null;
+    this.rejectReady = null;
+  }
+
+  private onData(chunk: Buffer): void {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    for (;;) {
+      if (this.expectBytes > 0) {
+        if (this.buffer.length < this.expectBytes) {
+          return;
+        }
+        const blob = this.buffer.subarray(0, this.expectBytes);
+        this.buffer = this.buffer.subarray(this.expectBytes);
+        this.expectBytes = 0;
+        const header = this.currentHeader;
+        this.currentHeader = null;
+        if (header && this.pending) {
+          const resolve = this.pending;
+          this.pending = null;
+          this.pendingReject = null;
+          resolve({
+            translationM: [header.translation_m[0], header.translation_m[1], header.translation_m[2]],
+            rotationXyzw: [
+              header.rotation_xyzw[0],
+              header.rotation_xyzw[1],
+              header.rotation_xyzw[2],
+              header.rotation_xyzw[3],
+            ],
+            deskewed: new Float32Array(
+              blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.length),
+              0,
+              blob.length / 4,
+            ),
+          });
+        }
+        continue;
+      }
+      const newline = this.buffer.indexOf(0x0a);
+      if (newline === -1) {
+        return;
+      }
+      const line = this.buffer.subarray(0, newline).toString('utf8');
+      this.buffer = this.buffer.subarray(newline + 1);
+      if (!line.trim()) {
+        continue;
+      }
+      const message = JSON.parse(line) as {
+        type: string;
+        translation_m?: number[];
+        rotation_xyzw?: number[];
+        deskewed_n?: number;
+      };
+      if (message.type === 'ready') {
+        this.resolveReady?.();
+        this.resolveReady = null;
+        this.rejectReady = null;
+        continue;
+      }
+      if (message.type === 'pose') {
+        this.currentHeader = {
+          translation_m: message.translation_m ?? [0, 0, 0],
+          rotation_xyzw: message.rotation_xyzw ?? [0, 0, 0, 1],
+          deskewed_n: message.deskewed_n ?? 0,
+        };
+        this.expectBytes = this.currentHeader.deskewed_n * 12;
+        continue;
+      }
+      this.fail(new Error(`unexpected odometry worker message type ${message.type}`));
+      return;
+    }
+  }
+
+  // Register one spin; resolves with the worker's pose for it. Chained so spins are
+  // always answered (and therefore published) in the order they were assembled.
+  registerSpin(points: Float64Array, timestamps: Float64Array): Promise<OdomPoseResult> {
+    const stdin = this.child.stdin;
+    if (!stdin || this.closed) {
+      return Promise.reject(new Error('odometry worker is not running'));
+    }
+    const count = points.length / 3;
+    const wire = Buffer.alloc(count * 12 + count * 4);
+    for (let i = 0; i < count * 3; i += 1) {
+      wire.writeFloatLE(points[i], i * 4);
+    }
+    for (let i = 0; i < count; i += 1) {
+      wire.writeFloatLE(timestamps[i], count * 12 + i * 4);
+    }
+    const request = this.tail.then(
+      () =>
+        new Promise<OdomPoseResult>((resolve, reject) => {
+          this.pending = resolve;
+          this.pendingReject = reject;
+          stdin.write(JSON.stringify({ type: 'spin', n: count }) + '\n');
+          stdin.write(wire);
+        }),
+    );
+    this.tail = request.then(
+      () => undefined,
+      () => undefined,
+    );
+    return request;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.child.stdin?.end();
+    this.child.kill('SIGTERM');
+  }
+}

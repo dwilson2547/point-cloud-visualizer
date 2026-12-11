@@ -121,6 +121,41 @@ Sent by a client to continue an existing session after reconnect or process rest
 }
 ```
 
+## Raw capture mode (server-side odometry)
+
+`create_session` may carry a `raw_capture` block. On such a connection the roles change: the
+client is a **thin forwarder** that sends raw sensor packets as binary WS frames, and the server
+assembles revolutions, runs odometry (KISS-ICP in a per-session worker,
+[decisions/0010](decisions/0010-raw-packet-inlet-with-server-side-odometry.md)) and publishes the
+resulting pose-tagged batches through the normal durable path. `pose_update` and
+`point_batch_header` are protocol errors on a raw connection — the server is the pose producer.
+
+```json
+{
+  "type": "create_session",
+  "protocol_version": 1,
+  "session_id": "walk-house-002",
+  "publisher_id": "vlp16-raw",
+  "started_at": "2026-12-11T00:00:00Z",
+  "frame_id": "raw_vlp16",
+  "units": "meters",
+  "raw_capture": {
+    "sensor": "vlp16",
+    "calibration": { "lasers": [ { "laserId": 0, "verticalDegrees": -15.0 } ] },
+    "odometry": { "min_range": 1.0, "max_range": 100.0, "voxel_size": 1.0 }
+  }
+}
+```
+
+- Binary frames on the raw connection are exactly one 1206-byte VLP-16 data packet each,
+  unmodified — per-point timestamps never cross the wire because deskew is server-side.
+- Each completed revolution produces one `point_batch_ack` (one ack per spin).
+- `close_session` on a raw connection closes authoritatively: the server drains its in-flight
+  spins, then marks the session closed; the client's `sequence` is advisory.
+- The reference forwarder is `npm run forward:vlp16` (`src/vlp16-forwarder.ts`): bind UDP, send
+  `create_session` with the calibration, forward packets, log acks. That is the entire capture
+  host footprint.
+
 ### `session_ack`
 
 Sent by the server in response to `create_session` or `resume_session`.
@@ -391,7 +426,7 @@ chunks.
 Explicitly out of scope for protocol v1:
 
 - gRPC or gRPC-Web transport
-- server-side SLAM / Point-LIO
+- ~~server-side SLAM / Point-LIO~~ — superseded by [decisions/0010](decisions/0010-raw-packet-inlet-with-server-side-odometry.md): raw capture mode runs KISS-ICP server-side
 - loop closure and pose graph correction
 - ~~compressed point payloads~~ — quantised formats and permessage-deflate, above
 - multi-publisher consistency guarantees beyond per-session ordering

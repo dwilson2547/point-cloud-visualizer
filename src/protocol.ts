@@ -34,6 +34,27 @@ export interface CreateSessionMessage {
   frame_id: string;
   units: string;
   metadata?: SessionMetadata;
+  // Raw capture mode: this connection forwards raw sensor packets as binary WS
+  // frames and the server runs odometry itself (docs/protocol-v1.md § raw capture).
+  // Without raw_capture, binary frames are point-batch payloads with poses supplied
+  // by the publisher, as before.
+  raw_capture?: RawCaptureConfig;
+}
+
+export interface RawCaptureConfig {
+  sensor: 'vlp16';
+  calibration: { lasers: { laserId: number; verticalDegrees: number; rotationalDegrees?: number; distanceOffsetMeters?: number }[] };
+  odometry?: {
+    min_range?: number;
+    max_range?: number;
+    voxel_size?: number;
+    minimum_points?: number;
+    // Overrides the worker command (default: ODOM_WORKER_PYTHON or
+    // clients/kiss-icp/.venv/bin/python -m pcv_kiss_icp.odom_worker). Array form so
+    // tests can point at a stub.
+    worker_command?: string[];
+    worker_cwd?: string;
+  };
 }
 
 export interface ResumeSessionMessage {

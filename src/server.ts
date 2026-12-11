@@ -31,6 +31,9 @@ import { IggyHttpClient } from './iggy-http.js';
 import { IggyConsumer } from './iggy-consumer.js';
 import type { LogRecord } from './batch-log.js';
 import type { CreateSessionMessage } from './protocol.js';
+import { RawCapture, RAW_CAPTURE_DEFAULTS } from './raw-capture.js';
+import { OdomWorker } from './odom-worker.js';
+import type { LaserCalibration } from './vlp32-calibration.js';
 import {
   INGEST_FORMATS,
   SERVE_FORMATS,
@@ -72,6 +75,9 @@ interface ConnectionState {
   overlayMaxPoints: number;
   // Live-frame viewers ask for whole batches: skip the per-point frustum cull.
   overlayUnculled: boolean;
+  // Raw capture mode (create_session with raw_capture): binary frames are sensor
+  // packets, and this object owns spin assembly plus the odometry worker.
+  rawCapture?: RawCapture;
 }
 
 // What an LOD viewer holds for one chunk: the level, the chunk version (fine voxel
@@ -417,6 +423,10 @@ function configureIngestSocket(ws: WebSocket): void {
     }
     try {
       if (isBinary) {
+        if (state.rawCapture) {
+          state.rawCapture.addPacket(normalizeRawData(data));
+          return;
+        }
         handlePointBatchBinary(ws, state, data);
         return;
       }
@@ -430,6 +440,7 @@ function configureIngestSocket(ws: WebSocket): void {
     }
   });
   ws.on('close', () => {
+    state.rawCapture?.close();
     if (state.sessionId && publisherSockets.get(state.sessionId) === ws) {
       publisherSockets.delete(state.sessionId);
     }
@@ -439,6 +450,11 @@ function configureIngestSocket(ws: WebSocket): void {
 function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string): void {
   const message = parseClientMessage(payload);
 
+  if (state.rawCapture && message.type !== 'create_session' && message.type !== 'close_session') {
+    // A raw capture connection forwards packets; the server is the pose producer.
+    throw new Error(`${message.type} is not valid on a raw capture connection`);
+  }
+
   switch (message.type) {
     case 'create_session': {
       requireUnboundPublisher(state);
@@ -447,6 +463,13 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
       state.sessionId = session.sessionId;
       state.publisherId = session.publisherId;
       publisherSockets.set(session.sessionId, ws);
+      if (message.raw_capture) {
+        state.rawCapture = createRawCapture(ws, message.raw_capture, {
+          sessionId: session.sessionId,
+          publisherId: session.publisherId,
+          lastSequence: session.lastSequence,
+        });
+      }
       send(ws, {
         type: 'session_ack',
         session_id: session.sessionId,
@@ -503,6 +526,29 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
     }
     case 'close_session': {
       requireBoundPublisher(state, message.session_id, message.publisher_id);
+      if (state.rawCapture) {
+        // The server owns the raw capture's sequence space, so it closes
+        // authoritatively: drain the queued spins first (the forwarder cannot know
+        // the final sequence while spins are in the worker round-trip), then mark
+        // the session closed like the pub/sub inlet does.
+        const capture = state.rawCapture;
+        state.rawCapture = undefined;
+        void capture.drain().then(
+          () => {
+            capture.close();
+            const session = sessionStore.markClosed(message.session_id);
+            runStorageOperation('persist closed session', () => {
+              chunkStore.flushSession(message.session_id);
+              chunkStore.syncSession(session);
+            });
+          },
+          (error: unknown) => {
+            console.error(`raw capture ${message.session_id} close: ${getErrorMessage(error)}`);
+          },
+        );
+        state.pendingBatchHeader = undefined;
+        return;
+      }
       const session = sessionStore.closeSession(message.session_id, message.publisher_id, message.sequence);
       runStorageOperation('persist closed session', () => {
         chunkStore.flushSession(message.session_id);
@@ -524,6 +570,12 @@ function handlePointBatchBinary(ws: WebSocket, state: ConnectionState, data: Raw
   const payload = normalizeRawData(data);
   const { header } = { header: state.pendingBatchHeader };
   state.pendingBatchHeader = undefined;
+  acceptPointBatch(ws, header, payload);
+}
+
+// The durable accept path shared by publisher batches, the raw capture inlet and the
+// Iggy consumer: validate against the session, log + fuse durably, fan out, ack.
+function acceptPointBatch(ws: WebSocket, header: PointBatchHeaderMessage, payload: Buffer): void {
   const accepted = sessionStore.preparePointBatch(header, payload);
   const nextSession = {
     ...accepted.session,
@@ -543,6 +595,86 @@ function handlePointBatchBinary(ws: WebSocket, state: ConnectionState, data: Raw
     accepted_points: accepted.header.point_count,
     rejected_points: 0,
   });
+}
+
+// ------------------------------------------------------------------ raw capture
+// Builds the per-connection raw capture: spin assembly + the odometry worker, wired to
+// the same session operations the publisher protocol uses. The default worker command
+// points at the repo's kiss-icp venv; ODOM_WORKER_PYTHON or a per-session
+// worker_command override it (tests use the latter with a stub).
+function createRawCapture(
+  ws: WebSocket,
+  config: CreateSessionMessage['raw_capture'],
+  session: { sessionId: string; publisherId: string; lastSequence: number },
+): RawCapture {
+  if (!config || config.sensor !== 'vlp16') {
+    throw new Error('raw_capture sensor must be "vlp16"');
+  }
+  const calibration = validateWireCalibration(config.calibration?.lasers);
+  const odometry = config.odometry ?? {};
+  const command =
+    odometry.worker_command ??
+    [process.env.ODOM_WORKER_PYTHON ?? 'clients/kiss-icp/.venv/bin/python', '-m', 'pcv_kiss_icp.odom_worker'];
+  const cwd = odometry.worker_cwd ?? path.resolve('clients/kiss-icp');
+  const worker = new OdomWorker(command, {
+    cwd,
+    minRange: odometry.min_range ?? RAW_CAPTURE_DEFAULTS.minRange,
+    maxRange: odometry.max_range ?? RAW_CAPTURE_DEFAULTS.maxRange,
+    voxelSize: odometry.voxel_size,
+  });
+  return new RawCapture({
+    sessionId: session.sessionId,
+    publisherId: session.publisherId,
+    lastSequence: session.lastSequence,
+    calibration,
+    minimumPoints: odometry.minimum_points ?? RAW_CAPTURE_DEFAULTS.minimumPoints,
+    worker,
+    hooks: {
+      applyPose: (message) => {
+        const updated = sessionStore.applyPoseUpdate(message);
+        runStorageOperation('persist pose sequence', () => chunkStore.syncSession(updated));
+      },
+      acceptBatch: (header, payload) => acceptPointBatch(ws, header, payload),
+      fail: (message) => {
+        console.error(`raw capture ${session.sessionId}: ${message}`);
+        send(ws, makeError('odometry_error', message, true, session.sessionId));
+        ws.close(1011, 'odometry worker failed');
+      },
+    },
+  });
+}
+
+function validateWireCalibration(lasers: unknown): LaserCalibration[] {
+  if (!Array.isArray(lasers) || lasers.length !== 16) {
+    throw new Error('raw_capture calibration must contain exactly 16 laser entries');
+  }
+  const result: LaserCalibration[] = [];
+  for (let index = 0; index < lasers.length; index += 1) {
+    const laser = lasers[index] as Record<string, unknown>;
+    const laserId = laser?.laserId;
+    const verticalDegrees = laser?.verticalDegrees;
+    if (laserId !== index) {
+      throw new Error(`raw_capture calibration is missing laserId ${index}`);
+    }
+    if (typeof verticalDegrees !== 'number' || !Number.isFinite(verticalDegrees)) {
+      throw new Error(`raw_capture laser ${index} needs a finite verticalDegrees`);
+    }
+    const rotationalDegrees = laser?.rotationalDegrees;
+    const distanceOffsetMeters = laser?.distanceOffsetMeters;
+    if (
+      (rotationalDegrees !== undefined && (typeof rotationalDegrees !== 'number' || !Number.isFinite(rotationalDegrees))) ||
+      (distanceOffsetMeters !== undefined && (typeof distanceOffsetMeters !== 'number' || !Number.isFinite(distanceOffsetMeters)))
+    ) {
+      throw new Error(`raw_capture laser ${index} has non-finite corrections`);
+    }
+    result.push({
+      laserId: index,
+      verticalDegrees,
+      ...(rotationalDegrees !== undefined ? { rotationalDegrees } : {}),
+      ...(distanceOffsetMeters !== undefined ? { distanceOffsetMeters } : {}),
+    });
+  }
+  return result;
 }
 
 // After a batch is durable: mark its chunks for the LOD refresh and broadcast the live
