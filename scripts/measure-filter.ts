@@ -34,7 +34,9 @@ for (const sessionId of sessions) {
   let ringCounted = 0;
   const solidLost = { chunk: new Map<number, number>(), ring: new Map<number, number>() };
   const oneOffKept = { chunk: new Map<number, number>(), ring: new Map<number, number>() };
-  const bump = (target: Map<number, number>, key: number): void => target.set(key, (target.get(key) ?? 0) + 1);
+  const bump = (target: Map<number, number>, key: number): void => {
+    target.set(key, (target.get(key) ?? 0) + 1);
+  };
 
   for (const row of rows) {
     const file = path.join(dataDir, 'chunks', sessionId, `${row.chunk_key}.acc`);
