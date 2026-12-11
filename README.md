@@ -12,6 +12,8 @@ viewers a view-driven, level-of-detail base layer plus a low-latency live overla
 closes loops in the odometry after the fact and the server re-fuses from its log. The viewer is a
 small Three.js page; Potree is a reference in `../potree/`, not a dependency.
 
+Changelog: [`CHANGELOG.md`](CHANGELOG.md) (version in `package.json`).
+
 ## Goals
 
 - Accept live client streams of point batches plus pose/odometry.
