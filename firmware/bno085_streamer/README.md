@@ -30,47 +30,33 @@ log-lossless, in the session's `.imu` sidecar for the IMU-assisted KISS-ICP fusi
 Status records (kind 3, 1 Hz): x = records emitted, y = records dropped,
 **z = sda·100 + scl of the pins the IMU was found on** (0 while still probing).
 
-## Wiring — by the board's silkscreen numbers
+## Wiring — by the board's silkscreen labels
 
-The S3-Zero's edge pads are **numbered 1–18** (USB-C at the top), not GPIO-named:
-
-| Pad | GPIO | | Pad | GPIO |
-|---|---|---|---|---|
-| 1 | TX / GPIO43 | | 10 | GPIO6 |
-| 2 | RX / GPIO44 | | 11 | GPIO5 |
-| 3 | GPIO13 | | 12 | GPIO4 |
-| 4 | GPIO12 | | 13 | GPIO3 (strapping) |
-| 5 | GPIO11 | | 14 | GPIO2 |
-| 6 | GPIO10 | | 15 | GPIO1 |
-| 7 | GPIO9 | | 16 | 3V3 |
-| 8 | GPIO8 | | 17 | GND |
-| 9 | GPIO7 | | 18 | 5V |
-
-Pads 1–9 run down the right edge from the top; 10–15 run up the left edge to 3V3 (16),
-GND (17), 5V (18) at the top left. Small pads on the board faces: GPIO14–16 (front) and
-GPIO17, 18, 38–42, 45 (back) — leave those alone for this build.
+The S3-Zero's edge pads are labeled with their **GPIO numbers** ("7" = GPIO7), plus
+text labels for the rest (USB-C at the top). Left edge, top-down: `5V`, `GND`, `3V3`,
+then GPIO **1–6**. Right edge, top-down: `TX` (GPIO43), `RX` (GPIO44), then GPIO
+**13 down to 7**. Empirically confirmed on hardware: a BNO085 wired SDA→pad 7,
+SCL→pad 8 is autodetected on GPIO7/GPIO8. Small pads on the board faces: GPIO14–16
+(front) and GPIO17, 18, 38–42, 45 (back) — leave those alone for this build.
 
 **Connections:**
 
-| BNO085 breakout | ESP32-S3-Zero pad |
+| BNO085 breakout | S3-Zero pad |
 |---|---|
-| VIN | 18 (5V) — or 16 (3V3) if the breakout is 3.3 V-only |
-| GND | 17 |
-| SDA | 8 (GPIO8) |
-| SCL | 7 (GPIO9) |
+| VIN | `5V` — or `3V3` if the breakout is 3.3 V-only |
+| GND | `GND` |
+| SDA | `7` (GPIO7) |
+| SCL | `8` (GPIO8) |
 
-Either orientation works (SDA=7/SCL=8 too): the ESP32-S3's GPIO matrix makes I2C roles
-software-defined, and the sketch's autodetect tries both orders — the status record
-distinguishes them (z = 809 for SDA=8/SCL=7, z = 908 flipped).
+Either SDA/SCL orientation works (GPIO8/9, 7/8, etc.): the ESP32-S3's GPIO matrix
+makes I2C roles software-defined, and the sketch's autodetect tries the conventional
+pair first, then every edge pair in both orders and both addresses (0x4B, 0x4A) —
+the 1 Hz status record reports the pair it found (z = sda·100 + scl; z = 0 means
+still probing). Detection runs at a safe 100 kHz; on success the firmware brings
+the chip up at 400 kHz for 200 Hz-class reports, and if that fails it falls back to
+100 kHz with 100 Hz reports (status flags bit 1 set).
 
 Mount the board rigidly to the lidar — bracket flex shows up directly in the gyro.
-
-**Pin autodetection.** The official diagram's numbering has a known ambiguity around
-GPIO13's pad position, and I2C on the ESP32-S3 is GPIO-matrix-routed anyway — so the
-firmware tries the recommended pair (GPIO8/9) first, then the other edge candidates and
-both addresses (0x4B, 0x4A), and reports the pair it found in each status record
-(z = sda·100 + scl). If a capture's status records show z = 0 forever, the wiring is on
-a pair outside the candidate list — check the table and move SDA/SCL to pads 8 and 7.
 
 ## Build and flash
 
@@ -130,9 +116,11 @@ print({k: v for k, v in sorted(kinds.items())}, 'records in 5s')
 EOF
 ```
 
-Expect ~2×200 records/s of kinds 1 and 2 plus 1 Hz of kind 3 with `pins` = 809 (the
-recommended GPIO8/GPIO9 pair); with the board flat on the bench, kind 1 records read
-≈ (0, 0, +9.8) m/s².
+Expect roughly 400–950 records/s of kinds 1 and 2 plus ~1 Hz of kind 3 (the BNO085
+rounds the requested 200 Hz intervals to its own supported steps, and the observed
+rate depends on the I2C bus speed: ~530 + 420/s at 400 kHz); `pins` shows the found
+pair (708 for the verified SDA=GPIO7/SCL=GPIO8 wiring). With the board flat on the
+bench, kind 1 records read ≈ (0, 0, +9.8) m/s².
 
 ## On Windows (WSL2 NAT)
 

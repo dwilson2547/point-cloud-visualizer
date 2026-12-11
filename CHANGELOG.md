@@ -15,11 +15,14 @@ tripod was lifted).
 
 ### Added
 
-- `firmware/bno085_streamer/`: ESP32-S3 firmware (20-byte CDC record protocol, silkscreen-
-  numbered wiring table for the S3-Zero's pads, I2C pin/addr autodetection reported in the
-  status record, flash instructions, pinned toolchain, dongle-inherited gotchas: power-on
-  retry, report starvation signature, 400 kHz I2C reasoning). Compiles clean on
-  `esp32:esp32:waveshare_esp32_s3_zero`.
+- `firmware/bno085_streamer/`: ESP32-S3 firmware (20-byte CDC record protocol; the
+  S3-Zero's pads are GPIO-numbered — wiring table verified live on hardware: SDA=GPIO7,
+  SCL=GPIO8; I2C autodetection over every edge pin pair and both addresses at a safe
+  100 kHz, reported in the status record, with a 400 kHz fast path and a 100 kHz/100 Hz
+  fallback; flash instructions, pinned toolchain, dongle-inherited gotchas: power-on
+  retry, report starvation signature). Compiles clean on
+  `esp32:esp32:waveshare_esp32_s3_zero` and is verified streaming live: gravity ≈
+  9.65 m/s² on a flat board, gyro quiet, zero sequence gaps.
 - `raw_capture.imu` protocol block; tagged binary envelope framing on raw connections
   that declare an IMU (`RAW_FRAME_KIND_PACKET`/`RAW_FRAME_KIND_IMU`).
 - `src/imu-log.ts`: versioned `.imu` sidecar (16-byte header + 20-byte records),

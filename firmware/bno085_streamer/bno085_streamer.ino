@@ -24,29 +24,31 @@
 #include <Wire.h>
 #include "SparkFun_BNO08x_Arduino_Library.h"
 
-// The S3-Zero's edge pads are numbered in silkscreen (1-18), not GPIO-named,
-// and the official diagram's numbering has a known ambiguity around GPIO13.
-// I2C on the ESP32-S3 is GPIO-matrix-routed anyway, so: default to the
-// recommended pair (silkscreen pins 8 and 7 = GPIO8/GPIO9), then autodetect
-// across the other edge candidates; the found pair is reported in the status
-// record (z = sda*100 + scl).
+// The S3-Zero's edge pads are labeled with their GPIO numbers ("7" = GPIO7,
+// "8" = GPIO8), plus TX/RX and 5V/GND/3V3 as text — confirmed empirically: a
+// BNO085 wired SDA to pad 7, SCL to pad 8 is found by the scan on GPIO7/GPIO8.
+// I2C on the ESP32-S3 is GPIO-matrix-routed anyway, so the sketch defaults to
+// the conventional pair, then autodetects across all edge pairs and both
+// addresses; the found pair is reported in the status record (z = sda*100 + scl).
 struct ImuBus {
   uint8_t sda, scl;
 };
-constexpr ImuBus kBusCandidates[] = {
-  {8, 9}, {9, 8},      // recommended: silkscreen pins 8 and 7
-  {4, 5}, {5, 4},      // silkscreen pins 5 and 6
-  {12, 13}, {13, 12},  // silkscreen pins 4 and 3 (spans the GPIO13 ambiguity)
-  {10, 11}, {11, 10},  // silkscreen pins 11 and 12
-  {2, 3}, {3, 2},      // silkscreen pins 14 and 13
+constexpr ImuBus kPreferredPairs[] = {
+  {8, 9}, {9, 8},      // GPIO8/9: the ESP32-S3's conventional I2C pair (pads 8 and 9)
+  {7, 8}, {8, 7},      // adjacent right-edge pads (the first verified wiring)
+  {4, 5}, {5, 4}, {12, 13}, {13, 12}, {10, 11}, {11, 10}, {2, 3}, {3, 2},
 };
+// Every edge GPIO for the full cross-product scan (never 19/20: they are USB).
+constexpr uint8_t kScanPins[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 43, 44};
 constexpr uint8_t  kImuAddrs[]    = {0x4B, 0x4A}; // PS1 pulled high (most breakouts) / low
 constexpr int8_t   kImuIntPin     = -1;    // poll mode, like the dongle: no INT wire needed
-constexpr uint32_t kI2cHz         = 400000; // 100 kHz cannot carry 2x200 Hz report packets;
-                                           // the dongle's 100 kHz was for 10-50 Hz fused reports
-constexpr uint16_t kReportMs      = 5;     // 200 Hz per stream. If the gyro freezes while
-                                           // accel keeps streaming, drop to 10 (the dongle's
-                                           // starvation signature; see README)
+constexpr uint32_t kI2cFastHz     = 400000; // 100 kHz cannot carry 2x200 Hz report packets
+constexpr uint32_t kI2cProbeHz    = 100000; // the dongle's proven reliable speed; detection runs here
+constexpr uint16_t kReportMsFast  = 5;     // 200 Hz per stream at 400 kHz I2C
+constexpr uint16_t kReportMsSlow  = 10;    // 100 Hz per stream at 100 kHz I2C (bus budget)
+                                           // If the gyro freezes while accel keeps streaming,
+                                           // drop another step (the dongle's starvation
+                                           // signature; see README)
 constexpr uint32_t kInitRetryMs   = 250;
 constexpr uint32_t kStatusMs      = 1000;
 constexpr uint32_t kFlushMaxMs    = 10;    // bound latency of a partially-filled tx buffer
@@ -59,6 +61,8 @@ constexpr size_t   kTxRecords     = 16;    // 320 B: one CDC burst
 BNO08x imu;
 bool imuReady = false;
 uint8_t foundSda = 0, foundScl = 0;
+bool runningSlowBus = false;  // 100 kHz I2C + 100 Hz reports
+uint16_t reportMs = kReportMsFast;
 uint32_t lastInitAttemptMs = 0;
 bool resetSinceStatus = false;
 
@@ -72,26 +76,60 @@ uint32_t dropped = 0;
 uint32_t lastStatusMs = 0;
 
 void enableReports() {
-  imu.enableAccelerometer(kReportMs);  // calibrated, m/s^2
-  imu.enableGyro(kReportMs);           // calibrated, rad/s
+  imu.enableAccelerometer(reportMs);  // calibrated, m/s^2
+  imu.enableGyro(reportMs);           // calibrated, rad/s
 }
 
-// Walk the candidate pin pairs and I2C addresses until the BNO085 answers.
-// Retried from loop() — the chip can need >100 ms after power-on.
+bool probeAddr(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;  // 0 = ACK
+}
+
+// Full SH-2 bring-up on an already ACK-probed pair. Tries 400 kHz first (needed
+// for 200 Hz reports), falls back to the dongle's proven 100 kHz with 100 Hz.
+bool bringUp(uint8_t addr) {
+  Wire.setClock(kI2cFastHz);
+  if (imu.begin(addr, Wire, kImuIntPin)) {
+    runningSlowBus = false;
+    reportMs = kReportMsFast;
+    return true;
+  }
+  Wire.setClock(kI2cProbeHz);
+  if (imu.begin(addr, Wire, kImuIntPin)) {
+    runningSlowBus = true;
+    reportMs = kReportMsSlow;
+    return true;
+  }
+  return false;
+}
+
+bool tryBus(uint8_t sda, uint8_t scl) {
+  Wire.end();
+  Wire.begin(sda, scl);
+  Wire.setClock(kI2cProbeHz);
+  for (const uint8_t addr : kImuAddrs) {
+    if (probeAddr(addr) && bringUp(addr)) {
+      enableReports();
+      imuReady = true;
+      foundSda = sda;
+      foundScl = scl;
+      return true;
+    }
+  }
+  return false;
+}
+
+// Preferred pairs first, then the full cross-product scan. Retried from loop() —
+// the BNO085 can need >100 ms after power-on.
 bool tryInitImu() {
   if (imuReady) return true;
-  for (const ImuBus& bus : kBusCandidates) {
-    Wire.end();
-    Wire.begin(bus.sda, bus.scl);
-    Wire.setClock(kI2cHz);
-    for (const uint8_t addr : kImuAddrs) {
-      if (imu.begin(addr, Wire, kImuIntPin)) {
-        enableReports();
-        imuReady = true;
-        foundSda = bus.sda;
-        foundScl = bus.scl;
-        return true;
-      }
+  for (const ImuBus& bus : kPreferredPairs) {
+    if (tryBus(bus.sda, bus.scl)) return true;
+  }
+  for (const uint8_t sda : kScanPins) {
+    for (const uint8_t scl : kScanPins) {
+      if (sda == scl) continue;
+      if (tryBus(sda, scl)) return true;
     }
   }
   Wire.end();  // nothing found; reopen on the next attempt
@@ -177,7 +215,8 @@ void loop() {
   }
   if (now - lastStatusMs >= kStatusMs) {
     lastStatusMs = now;
-    emitRecord(kKindStatus, resetSinceStatus ? 1 : 0,
+    const uint8_t flags = (resetSinceStatus ? 0x01 : 0x00) | (runningSlowBus ? 0x02 : 0x00);
+    emitRecord(kKindStatus, flags,
                (float)emitted, (float)dropped,
                (float)(foundSda * 100 + foundScl));
     resetSinceStatus = false;
