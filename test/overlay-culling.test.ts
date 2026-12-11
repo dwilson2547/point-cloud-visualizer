@@ -158,7 +158,38 @@ test('the live overlay is culled per viewer to the points in its view, capped, o
   const cappedPayload = Buffer.from((await lodMessages.next()).data as ArrayBuffer);
   assert.deepEqual([cappedPayload.readFloatLE(0), cappedPayload.readFloatLE(POINT_STRIDE_BYTES)], [1, 3]);
 
+  // A live-frame viewer (overlay_unculled) gets the whole batch despite its frustum.
+  view({ overlay_unculled: true });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await publish([1, 2, 3, 4, -1, -2, -3, -4]);
+  assert.equal((await plainMessages.nextJson()).point_count, 8);
+  await plainMessages.next();
+  const unculled = await nextOverlay();
+  assert.ok(unculled, 'unculled overlay expected');
+  assert.equal(unculled.point_count, 8);
+  const unculledPayload = Buffer.from((await lodMessages.next()).data as ArrayBuffer);
+  assert.equal(unculledPayload.byteLength, 8 * POINT_STRIDE_BYTES);
+
+  // The cap still thins an unculled live-frame stream for slow links.
+  view({ overlay_unculled: true, overlay_max_points: 2 });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await publish([1, 2, 3, 4, -1, -2, -3, -4]);
+  await plainMessages.nextJson();
+  await plainMessages.next();
+  const cappedUnculled = await nextOverlay();
+  assert.ok(cappedUnculled, 'capped unculled overlay expected');
+  assert.equal(cappedUnculled.point_count, 2);
+  const cappedUnculledPayload = Buffer.from((await lodMessages.next()).data as ArrayBuffer);
+  assert.equal(cappedUnculledPayload.byteLength, 2 * POINT_STRIDE_BYTES);
+  assert.deepEqual(
+    [cappedUnculledPayload.readFloatLE(0), cappedUnculledPayload.readFloatLE(POINT_STRIDE_BYTES)],
+    [1, -1],
+    'even stride over the whole batch',
+  );
+
   // Overlay off: nothing arrives for the LOD viewer while the plain viewer still gets the batch.
+  // (overlay_unculled from the previous case is still set, so this also proves the
+  // overlay switch wins over the unculled flag.)
   view({ overlay: false });
   await new Promise((resolve) => setTimeout(resolve, 150));
   await publish([1, 2]);

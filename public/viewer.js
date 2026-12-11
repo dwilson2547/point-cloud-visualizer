@@ -168,9 +168,10 @@ const edlCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 // without it EDL stays off and points render straight to the canvas.
 const edlSupported = renderer.extensions.has('EXT_color_buffer_float');
 
-function resizeEdlTarget() {
+function resizeEdlTarget(width, height) {
   if (!edl.target) return;
-  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  const size =
+    width === undefined ? renderer.getDrawingBufferSize(new THREE.Vector2()) : new THREE.Vector2(width, height);
   edl.target.setSize(size.x, size.y);
   edl.material.uniforms.uTexel.value.set(1 / size.x, 1 / size.y);
 }
@@ -192,8 +193,64 @@ function setEdl(enabled) {
   }
 }
 
+// ------------------------------------------------------------------- view modes
+// accumulated: base layer + overlay ring (the original view). live: only the newest
+// frame. split: both at once as scissored halves sharing one camera, so the comparison
+// is apples-to-apples — accumulated on the left, live frame on the right.
+let mode = 'accumulated';
+
+function applyVisibility(showFrame) {
+  frame.visible = showFrame;
+  overlay.visible = !showFrame && els.overlay.checked;
+  for (const entry of baseChunks.values()) entry.points.visible = !showFrame;
+}
+
+function updateCameraAspect() {
+  const width = mode === 'split' ? window.innerWidth / 2 : window.innerWidth;
+  camera.aspect = width / window.innerHeight;
+  camera.updateProjectionMatrix();
+}
+
+// Render one scissored region with one content mask. The scissor confines clears and
+// draws to the region; the EDL target is sized per region (the quad covers the
+// viewport, so uTexel must match it).
+function renderRegion(x, width, showFrame) {
+  const height = window.innerHeight;
+  applyVisibility(showFrame);
+  renderer.setViewport(x, 0, width, height);
+  renderer.setScissor(x, 0, width, height);
+  renderer.setClearColor(BACKGROUND, 1);
+  renderer.clear();
+  if (edl.enabled) {
+    resizeEdlTarget(width, height);
+    renderer.setRenderTarget(edl.target);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear();
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);
+    renderer.render(edlScene, edlCamera);
+  } else {
+    renderer.render(scene, camera);
+  }
+  renderer.render(helperScene, camera);
+}
+
+function renderSplit() {
+  renderer.setScissorTest(true);
+  const half = Math.floor(window.innerWidth / 2);
+  renderRegion(0, half, false);
+  renderRegion(half, window.innerWidth - half, true);
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, window.innerWidth, window.innerHeight);
+}
+
 function render() {
   renderer.autoClear = false;
+  if (mode === 'split') {
+    renderSplit();
+    return;
+  }
+  applyVisibility(mode === 'live');
   if (edl.enabled) {
     renderer.setRenderTarget(edl.target);
     renderer.setClearColor(0x000000, 0);
@@ -232,6 +289,62 @@ let overlayHead = 0; // next write slot (points)
 let overlayFilled = 0; // valid points, min(written, CAPACITY)
 let overlayDirty = false;
 
+// ------------------------------------------------------------- live frame (recent batches)
+// The newest chunk_updates within a time window (~one spin at 600 rpm ≈ 100 ms), kept
+// as decoded world-frame batches and recomposed into one Points object: the "what the
+// sensor is seeing right now" view. A single batch is only a ~48° wedge (the client
+// batches 10 packets), so a window shows the full sweep.
+let frameWindowMs = 120;
+let framePointCount = 0;
+const frameRetained = []; // oldest first: { tMs, positions, colors }
+let frameCapacity = 1 << 16;
+let framePositions = new Float32Array(frameCapacity * 3);
+let frameColors = new Uint8Array(frameCapacity * 3);
+const frameGeometry = new THREE.BufferGeometry();
+function attachFrameBuffers() {
+  const posAttr = new THREE.BufferAttribute(framePositions, 3);
+  const colAttr = new THREE.BufferAttribute(frameColors, 3, true); // normalized u8
+  posAttr.setUsage(THREE.DynamicDrawUsage);
+  colAttr.setUsage(THREE.DynamicDrawUsage);
+  frameGeometry.setAttribute('position', posAttr);
+  frameGeometry.setAttribute('color', colAttr);
+}
+attachFrameBuffers();
+frameGeometry.setDrawRange(0, 0);
+const frame = new THREE.Points(frameGeometry, splatMaterial(0));
+frame.frustumCulled = false;
+frame.visible = false; // the accumulated view is the default
+scene.add(frame);
+
+function pruneFrame() {
+  if (frameRetained.length === 0) return;
+  const newest = frameRetained[frameRetained.length - 1].tMs;
+  while (frameRetained.length > 1 && newest - frameRetained[0].tMs > frameWindowMs) {
+    frameRetained.shift();
+  }
+}
+
+function rebuildFrame() {
+  let count = 0;
+  for (const b of frameRetained) count += b.positions.length / 3;
+  if (count > frameCapacity) {
+    while (frameCapacity < count) frameCapacity *= 2;
+    framePositions = new Float32Array(frameCapacity * 3);
+    frameColors = new Uint8Array(frameCapacity * 3);
+    attachFrameBuffers();
+  }
+  let offset = 0;
+  for (const b of frameRetained) {
+    framePositions.set(b.positions, offset);
+    frameColors.set(b.colors, offset);
+    offset += b.positions.length;
+  }
+  frameGeometry.setDrawRange(0, count);
+  frameGeometry.getAttribute('position').needsUpdate = true;
+  frameGeometry.getAttribute('color').needsUpdate = true;
+  framePointCount = count;
+}
+
 // Reused scratch to avoid per-point allocation.
 const m = new THREE.Matrix4();
 const q = new THREE.Quaternion();
@@ -254,6 +367,13 @@ function ingestOverlay(header, buffer) {
   const startSlot = overlayHead;
   let wrapped = false;
   const q4 = header.point_format === 'xyzi_q4_v2';
+  // Live-frame retention: chunk_update only (chunk_bootstrap is a world-frame dump of
+  // the whole session, not a fresh batch). The ring may wrap mid-batch, so capture
+  // during the same pass instead of slicing out of it.
+  const captureFrame = header.type === 'chunk_update';
+  const frameBatchPos = captureFrame ? new Float32Array(count * 3) : null;
+  const frameBatchCol = captureFrame ? new Uint8Array(count * 3) : null;
+  let fi = 0;
 
   for (let i = 0; i < count; i++) {
     let lx, ly, lz, r, g, b;
@@ -284,6 +404,16 @@ function ingestOverlay(header, buffer) {
     overlayColors[p + 1] = g;
     overlayColors[p + 2] = b;
 
+    if (captureFrame) {
+      frameBatchPos[fi * 3] = wx;
+      frameBatchPos[fi * 3 + 1] = wy;
+      frameBatchPos[fi * 3 + 2] = wz;
+      frameBatchCol[fi * 3] = r;
+      frameBatchCol[fi * 3 + 1] = g;
+      frameBatchCol[fi * 3 + 2] = b;
+      fi++;
+    }
+
     bounds.expandByPoint(t.set(wx, wy, wz));
 
     overlayHead = (overlayHead + 1) % CAPACITY;
@@ -308,6 +438,14 @@ function ingestOverlay(header, buffer) {
     stats.lastSeq = header.sequence;
   }
   stats.windowPoints += count;
+
+  if (captureFrame) {
+    const parsed = Date.parse(header.timestamp);
+    const tMs = Number.isFinite(parsed) ? parsed : Date.now();
+    frameRetained.push({ tMs, positions: frameBatchPos, colors: frameBatchCol });
+    pruneFrame();
+    rebuildFrame();
+  }
 }
 
 // ------------------------------------------------------------- LOD base layer
@@ -507,6 +645,9 @@ function resetCloud() {
   overlayFilled = 0;
   overlayGeometry.setDrawRange(0, 0);
   overlayPosAttr.needsUpdate = true;
+  frameRetained.length = 0;
+  frameGeometry.setDrawRange(0, 0);
+  framePointCount = 0;
   for (const chunkKey of [...baseChunks.keys()]) disposeBaseChunk(chunkKey);
   bounds.makeEmpty();
   stats.batches = 0;
@@ -541,9 +682,11 @@ function sendView() {
         min_ratio: Math.min(1, Math.max(0, Number.parseFloat(els.minRatio.value) || 0)),
       },
       // Live overlay: the server culls each batch to this view; the cap thins it further
-      // for slow links (0 = uncapped).
-      overlay: els.overlay.checked,
+      // for slow links (0 = uncapped). The live-frame modes need whole batches, so they
+      // force the overlay on and skip the cull; the accumulated view honours the checkbox.
+      overlay: mode === 'accumulated' ? els.overlay.checked : true,
       overlay_max_points: Math.max(0, Number.parseInt(els.overlayMax.value, 10) || 0),
+      overlay_unculled: mode !== 'accumulated',
     }),
   );
   viewDirty = false;
@@ -572,6 +715,7 @@ const els = {
   rate: document.getElementById('s-rate'),
   seq: document.getElementById('s-seq'),
   base: document.getElementById('s-base'),
+  frame: document.getElementById('s-frame'),
 };
 const stats = { batches: 0, lastSeq: '—', windowPoints: 0, keyframeBytes: 0, deltaBytes: 0 };
 let firstData = true;
@@ -605,12 +749,12 @@ function animate() {
   els.batches.textContent = String(baseChunks.size);
   els.seq.textContent = String(stats.lastSeq);
   els.base.textContent = `${(stats.keyframeBytes / 1e6).toFixed(1)} MB key + ${(stats.deltaBytes / 1e6).toFixed(1)} MB delta`;
+  els.frame.textContent = framePointCount.toLocaleString();
 }
 animate();
 
 window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
+  updateCameraAspect();
   renderer.setSize(window.innerWidth, window.innerHeight);
   updateProjScale();
   resizeEdlTarget();
@@ -643,10 +787,41 @@ for (const input of [splatScaleInput, edlInput, edlStrengthInput]) {
 }
 applyRenderControls();
 
-for (const input of [els.minHits, els.minRatio, els.overlay, els.overlayMax]) {
+for (const input of [els.minHits, els.minRatio, els.overlayMax]) {
   input.addEventListener('change', () => {
     viewDirty = true; // next view update carries the new filter; the server re-sends
   });
 }
+
+// -------------------------------------------------------------- mode + frame controls
+function applyMode() {
+  for (const btn of document.querySelectorAll('#controls button.mode')) {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  }
+  const labels = document.getElementById('split-labels');
+  if (labels) labels.style.display = mode === 'split' ? 'flex' : 'none';
+  updateCameraAspect();
+  viewDirty = true; // the next view update carries the new overlay flags
+}
+for (const btn of document.querySelectorAll('#controls button.mode')) {
+  btn.addEventListener('click', () => {
+    mode = btn.dataset.mode;
+    applyMode();
+  });
+}
+const frameWindowInput = document.getElementById('frame-window');
+frameWindowInput.addEventListener('change', () => {
+  const parsed = Number.parseInt(frameWindowInput.value, 10);
+  frameWindowMs = Number.isFinite(parsed) && parsed >= 20 ? parsed : 120;
+  frameWindowInput.value = String(frameWindowMs);
+  pruneFrame();
+  rebuildFrame();
+});
+// The overlay checkbox governs the accumulated view's ring visibility and, in
+// accumulated mode, whether the server streams batches at all.
+els.overlay.addEventListener('change', () => {
+  applyVisibility(mode === 'live');
+  viewDirty = true;
+});
 
 connect(sessionInput.value.trim());

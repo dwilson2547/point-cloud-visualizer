@@ -109,6 +109,10 @@ export interface ViewerViewMessage {
   // unlimited.
   overlay?: boolean;
   overlay_max_points?: number;
+  // `overlay_unculled: true` skips the per-point frustum culling (the cap still
+  // applies): a live-frame viewer wants whole batches even when its camera looks at
+  // one wall. Default: culled.
+  overlay_unculled?: boolean;
 }
 
 export type ClientControlMessage =

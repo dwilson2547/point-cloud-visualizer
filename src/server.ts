@@ -70,6 +70,8 @@ interface ConnectionState {
   // Live overlay: off, or culled to this viewer's frustum and capped per batch (0 = no cap).
   overlay: boolean;
   overlayMaxPoints: number;
+  // Live-frame viewers ask for whole batches: skip the per-point frustum cull.
+  overlayUnculled: boolean;
 }
 
 // What an LOD viewer holds for one chunk: the level, the chunk version (fine voxel
@@ -404,7 +406,7 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 function configureIngestSocket(ws: WebSocket): void {
-  const state: ConnectionState = { role: INGEST_ROLE, overlay: false, overlayMaxPoints: 0 };
+  const state: ConnectionState = { role: INGEST_ROLE, overlay: false, overlayMaxPoints: 0, overlayUnculled: false };
   ws.on('error', (error) => {
     console.error(`Ingest WebSocket error: ${error.message}`);
   });
@@ -663,6 +665,7 @@ function configureViewerSocket(
     serveFormat,
     overlay: true,
     overlayMaxPoints: 0,
+    overlayUnculled: false,
   };
   viewerStates.set(ws, state);
   ws.on('error', (error) => {
@@ -769,11 +772,28 @@ function broadcastChunkUpdate(header: PointBatchHeaderMessage, payload: Buffer, 
       continue;
     }
     const state = viewerStates.get(viewer);
-    if (!state || !state.lodMode || !state.frustum) {
+    if (!state) {
       sendChunkUpdate(viewer, header, payload, pose);
       continue;
     }
     if (!state.overlay) {
+      continue;
+    }
+    // Live-frame viewers asked for whole batches: skip the frustum cull. The cap still
+    // applies — an unculled viewer on a slow link must be able to thin the stream.
+    if (state.overlayUnculled || !state.lodMode || !state.frustum) {
+      if (state.overlayMaxPoints > 0 && header.point_count > state.overlayMaxPoints) {
+        // Even stride over the batch: points are ordered by azimuth, so this thins
+        // uniformly rather than dropping one side of the sweep.
+        const step = header.point_count / state.overlayMaxPoints;
+        for (let j = 0; j < state.overlayMaxPoints; j++) {
+          keep[j] = Math.floor(j * step);
+        }
+        const subset = selectRows(payload, header.point_format, keep, state.overlayMaxPoints);
+        sendChunkUpdate(viewer, { ...header, point_count: state.overlayMaxPoints }, subset, pose);
+      } else {
+        sendChunkUpdate(viewer, header, payload, pose);
+      }
       continue;
     }
     world ??= worldPositions(payload, header.point_format, pose);
@@ -853,6 +873,7 @@ function onViewerView(ws: WebSocket, state: ConnectionState, message: ViewerView
   state.frustum = frustum; // remembered so live refresh can re-evaluate changed chunks
   state.overlay = message.overlay !== false;
   state.overlayMaxPoints = toOverlayCap(message);
+  state.overlayUnculled = message.overlay_unculled === true;
   const filter = toObservationFilter(message);
   if (!sameFilter(filter, state.filter)) {
     // A different filter changes every chunk's content: forget what was sent so the

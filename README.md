@@ -90,6 +90,10 @@ A TypeScript server (`src/`), a Three.js viewer (`public/`), Velodyne and synthe
   point each, plus permessage-deflate on both WebSocket roles (`docs/protocol-v1.md`)
 - a live overlay culled per viewer to the points inside its view, with an opt-out and a per-batch
   cap for slow links (viewer controls: overlay, max pts)
+- a live-frame viewer mode: the newest batches within a short window (default 120 ms ≈ one spin)
+  as a stand-alone view, swap-able with the accumulated world or shown side by side in a split
+  view; the frame path sets `overlay_unculled` on `viewer_view` so the whole sweep survives a
+  zoomed camera (viewer controls: accum / live frame / split, frame ms)
 - an observation filter at serve time (viewer controls: min hits, min ratio)
 - round splats sized from each chunk's LOD voxel spacing (`spacing_m` on `chunk_lod`/`chunk_delta`)
   plus an eye-dome lighting pass, Potree-style (viewer controls: size, edl, str)

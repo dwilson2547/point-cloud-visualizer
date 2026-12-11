@@ -29,10 +29,15 @@
       #controls button { background: #1b2740; border: 1px solid #2a3550; color: #cdd6e4;
         border-radius: 5px; padding: 4px 10px; font: inherit; cursor: pointer; }
       #controls button:hover { background: #24345a; }
+      #controls button.mode.active { background: #2e4f8f; border-color: #4a6db3; color: #fff; }
       #controls label { color: #6b7891; margin-right: 6px; }
       #controls input.num { width: 64px; margin-right: 10px; }
       #controls input[type="checkbox"] { width: auto; margin-right: 10px; vertical-align: middle; }
       #controls .sep { display: inline-block; width: 12px; }
+      #split-labels { position: fixed; top: 12px; left: 0; right: 0; display: none;
+        justify-content: space-around; pointer-events: none; }
+      #split-labels .tag { padding: 2px 10px; background: rgba(14,18,26,0.78);
+        border: 1px solid #2a3550; border-radius: 5px; color: #8fb7ff; }
     </style>
     <script type="importmap">
       { "imports": { "three": "./vendor/three.module.js" } }
@@ -49,6 +54,7 @@
       <div class="row"><span class="k">rate</span><span class="v" id="s-rate">0 pts/s</span></div>
       <div class="row"><span class="k">seq</span><span class="v" id="s-seq">—</span></div>
       <div class="row"><span class="k">base rx</span><span class="v" id="s-base">0 MB</span></div>
+      <div class="row"><span class="k">frame</span><span class="v" id="s-frame">0</span></div>
     </div>
     <div id="controls">
       <label for="session">session_id</label>
@@ -66,12 +72,22 @@
       <label for="overlay-max" title="cap overlay points per batch for this viewer (0 = uncapped)">max pts</label>
       <input id="overlay-max" type="number" min="0" step="1000" value="0" class="num" />
       <span class="sep"></span>
+      <button class="mode active" data-mode="accumulated" title="accumulated voxel world + live overlay (the original view)">accum</button>
+      <button class="mode" data-mode="live" title="only the newest sensor frame">live frame</button>
+      <button class="mode" data-mode="split" title="accumulated on the left, live frame on the right, same camera">split</button>
+      <label for="frame-window" title="live-frame window in ms: batches newer than this are shown (one spin ≈ 100 ms at 600 rpm)">frame ms</label>
+      <input id="frame-window" type="number" min="20" step="10" value="120" class="num" />
+      <span class="sep"></span>
       <label for="splat-scale" title="splat diameter as a multiple of the LOD voxel spacing">size</label>
       <input id="splat-scale" type="number" min="0.1" step="0.1" value="1.4" class="num" />
       <label for="edl" title="eye-dome lighting: shade by depth discontinuity">edl</label>
       <input id="edl" type="checkbox" checked />
       <label for="edl-strength" title="eye-dome lighting strength">str</label>
       <input id="edl-strength" type="number" min="0" step="0.1" value="1" class="num" />
+    </div>
+    <div id="split-labels">
+      <span class="tag">accumulated</span>
+      <span class="tag">live frame</span>
     </div>
     <script type="module" src="./viewer.js"></script>
   </body>
