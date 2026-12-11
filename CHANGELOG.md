@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.3.0] — 2026-12-11
+
+Raw capture mode: the thin-client architecture (decisions/0010). A capture host now runs one
+small forwarder (`npm run forward:vlp16` — bind UDP, stream raw packets over WS) and the server
+does the rest: spin assembly (a faithful TS port of the Python `SpinAssembler`), KISS-ICP
+odometry in a per-session Python worker, and the same durable batch log + fusion path. Verified
+live against the tripod sensor: 75.8 packets per spin (exact revolutions), one ack per spin,
+sensor power-cycle transparent mid-capture, and a clean shutdown that drains in-flight spins
+before marking the session closed.
+
+### Added
+
+- `create_session.raw_capture` protocol block (sensor type, wire calibration, odometry tuning);
+  raw connections reject `pose_update`/`point_batch_header` — the server is the pose producer.
+- `src/spin-assembler.ts` — spin assembly with unit tests matching the Python suite's semantics.
+- `pcv_kiss_icp/odom_worker.py` — the KISS-ICP worker behind a compact stdin/stdout pipe protocol.
+- `src/vlp16-forwarder.ts` — the thin capture-host client.
+- `close_session` on raw connections closes authoritatively (drain, then mark closed): the
+  forwarder cannot know the final sequence while spins are in the worker round-trip.
+- `ODOM_WORKER_PYTHON` env for the worker interpreter; per-session `worker_command` for tests.
+
+### Fixed
+
+- Raw spins were double-acked (the shared accept path already acks); now one ack per spin.
+- `child_process.spawn` resolves relative executables against the *child's* cwd — the worker
+  command is absolutised first (surfaced live as `spawn ... ENOENT`).
+
 ## [0.2.0] — 2026-12-11
 
 First walking capture through the full pipeline: a 780-spin handheld VLP-16 walk (KISS-ICP

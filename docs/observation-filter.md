@@ -68,15 +68,22 @@ counting below exists.
 
 ## Next
 
-- **Ring-aware, per-voxel opportunities.** Count an opportunity for a voxel only when a ring
-  actually passes through it: elevation of the voxel centre relative to the sensor within half a
-  ring spacing of one of the sensor's ring elevations. That is O(voxels in view) per batch, so run
-  it on resident chunks only (in-view surfaces are the ones receiving points and staying
-  resident) and sub-sample batches when the session grows. The synthetic fliers scenario above is
-  the acceptance test: wall loss at a ratio that removes ≥ 90 % of fliers should drop well below
-  the hit-count filter's.
-- **Ray clearing** as a post-alignment pass in the sidecar, off the log, never on the ingest path.
-  Clearing against a drifted trajectory carves holes in real walls, so it belongs after loop
-  closure. The Livox project's vectorised Amanatides–Woo is the reference.
-- **Temporal decay** for dynamic scenes (a person walking through the room) is a different
-  problem and untouched.
+- ~~**Ring-aware, per-voxel opportunities.**~~ **Measured 2026-12-11: negative result —
+  do not build.** The implementation (per-voxel ring-band sweep, sub-tiling bands at 0.35× the
+  ring spacing, `.acc` v3 with a per-voxel count) was built and evaluated against the fliers
+  scenario above; it does **not** pass this acceptance test. On both scenes (540k+ voxels each,
+  `scripts/measure-filter.ts`, stride 2): at `min ratio 0.25` the ring-aware counter loses
+  **46 % of solid voxels (n ≥ 10)** vs the chunk-level 31 %, and keeps *more* one-off voxels —
+  worse on both axes. The structural reason no band tuning can fix: walls want tight bands
+  (in-band-but-unhit is ~half the band width for a 4 cm voxel) while fliers want wide bands
+  (their opportunities must inflate), so the (n, ro) statistics of a flier and a wall voxel
+  converge as bands tighten and diverge from usefulness as they widen. The hit count `n`
+  remains the only reliable flier knob; "aimed but occluded" — the walker, moved objects —
+  is not separable from "aimed but thin-beam-missed" by opportunity counting alone. The
+  implementation was reverted; the dynamics signal needs the ray-evidence pass below.
+- **Ray clearing** as a post-alignment pass in the sidecar, off the log, never on the ingest
+  path. Clearing against a drifted trajectory carves holes in real walls, so it belongs after
+  loop closure. The Livox project's vectorised Amanatides–Woo is the reference. This is now
+  the primary path for the movable-vs-solid probability and for dynamic-object detection.
+- **Temporal decay** for dynamic scenes (a person walking through the room) rides on the ray
+  evidence above (hit-then-cleared voxels are the movers), not on opportunity counting.

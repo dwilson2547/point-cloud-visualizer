@@ -28,7 +28,9 @@ Changelog: [`CHANGELOG.md`](CHANGELOG.md) (version in `package.json`).
 
 1. **Ingest** point batches, pose/odometry and session metadata over WebSocket
    ([`docs/protocol-v1.md`](docs/protocol-v1.md)), or consume them from an Apache Iggy stream
-   ([`docs/pubsub.md`](docs/pubsub.md)).
+   ([`docs/pubsub.md`](docs/pubsub.md)). In **raw capture mode** the client forwards raw VLP-16
+   packets and the server runs odometry itself (KISS-ICP in a per-session worker;
+   [`docs/decisions/0010`](docs/decisions/0010-raw-packet-inlet-with-server-side-odometry.md)).
 2. **Log** every batch as sent to a per-session append-only log; ack after one fsync
    ([`docs/batch-log.md`](docs/batch-log.md)).
 3. **Fuse** into per-chunk voxel accumulators with hit and opportunity counts; chunk files are a
@@ -39,10 +41,12 @@ Changelog: [`CHANGELOG.md`](CHANGELOG.md) (version in `package.json`).
 5. **Align** after the fact: a pose graph with ICP-verified loop closures installs corrected poses
    and the server re-fuses only what moved ([`docs/alignment.md`](docs/alignment.md)).
 
-Publishers own odometry (the KISS-ICP client does scan matching on the sensor side); the server's
-alignment layer corrects it rather than replacing it. Potree-format snapshot export from the
-original plan has not been built and is not currently planned; the decisions that shaped the
-current design are recorded in [`docs/decisions/`](docs/decisions/).
+Publishers own odometry by default (the KISS-ICP client does scan matching on the sensor side);
+the server's alignment layer corrects it rather than replacing it. In raw capture mode the roles
+invert: a thin forwarder streams raw packets over WS and the server runs the odometry
+(decisions/0010) — the capture host needs nothing but the forwarder. Potree-format snapshot
+export from the original plan has not been built and is not currently planned; the decisions that
+shaped the current design are recorded in [`docs/decisions/`](docs/decisions/).
 
 ## Project docs
 
@@ -96,6 +100,9 @@ A TypeScript server (`src/`), a Three.js viewer (`public/`), Velodyne and synthe
   as a stand-alone view, swap-able with the accumulated world or shown side by side in a split
   view; the frame path sets `overlay_unculled` on `viewer_view` so the whole sweep survives a
   zoomed camera (viewer controls: accum / live frame / split, frame ms)
+- a raw capture inlet: thin forwarders stream raw VLP-16 packets over WS and the server assembles
+  spins and runs KISS-ICP in a per-session worker, publishing through the same durable path
+  (`npm run forward:vlp16`; decisions/0010)
 - an observation filter at serve time (viewer controls: min hits, min ratio)
 - round splats sized from each chunk's LOD voxel spacing (`spacing_m` on `chunk_lod`/`chunk_delta`)
   plus an eye-dome lighting pass, Potree-style (viewer controls: size, edl, str)
@@ -136,6 +143,8 @@ The chunk store is configurable by environment variables:
 - `WS_DEFLATE` — set to `0` to disable permessage-deflate on both WebSocket endpoints
 - `IGGY_HTTP_URL`, `IGGY_USERNAME`, `IGGY_PASSWORD`, `IGGY_STREAM`, `IGGY_CONSUMER`, `IGGY_POLL_MS`,
   `IGGY_PAGE_SIZE` — the pub/sub consumer; unset `IGGY_HTTP_URL` disables it
+- `ODOM_WORKER_PYTHON` — interpreter for the raw-capture odometry worker
+  (default: `clients/kiss-icp/.venv/bin/python`, run with cwd `clients/kiss-icp`)
 - `LIVE_REFRESH_MS` — coalescing interval for refreshing changed LOD chunks (default: `250`);
   refreshes send only the voxels added since the viewer's version (`chunk_delta`), with periodic
   keyframes
@@ -161,9 +170,22 @@ print an experimental warning while using the built-in SQLite-backed metadata st
 
 ## Velodyne clients
 
-The recommended bring-up path is now the **VLP-16** client:
+Three VLP-16 paths exist; the **raw forwarder** is the thin-client architecture (decisions/0010)
+and the one to reach for on a walking rig:
 
 ```bash
+# thin: bind UDP, forward raw packets; the server runs odometry (needs the
+# clients/kiss-icp venv on the server host)
+npm run forward:vlp16 -- \
+  --calibration-file ./vlp16-calibration.json \
+  --session-id vlp16-raw-001
+
+# thick, odometry on the capture host (needs the clients/kiss-icp venv there)
+clients/kiss-icp/run.sh \
+  --calibration-file ./vlp16-calibration.json \
+  --session-id vlp16-kiss-001
+
+# stationary identity-pose publisher
 npm run client:vlp16 -- \
   --calibration-file ./vlp16-calibration.json \
   --session-id vlp16-room-a-001
@@ -173,9 +195,7 @@ The repo also still includes a first-pass `client:vlp32` path if you want to rev
 sensor later.
 
 See [`docs/vlp16-client.md`](docs/vlp16-client.md) for the preferred starting setup and required
-calibration JSON shape.
-
-For moving tests before the external IMU is ready, use the standalone
+calibration JSON shape. For moving captures with odometry on the capture host, see the standalone
 [KISS-ICP publisher](docs/vlp16-kiss-icp.md).
 
 ## Alignment
