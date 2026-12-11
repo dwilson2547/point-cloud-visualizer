@@ -45,6 +45,11 @@ export interface ChunkStoreOptions {
   // Default sensor field of view for the observation counters (per-session override via
   // create_session metadata.sensor_fov). Defaults match a level VLP-16.
   sensorFov?: SensorFov;
+  // Walker shell: points closer than this to the batch pose never fuse (the carrier's
+  // body and mount, below the sensor's reliable minimum range). 0 disables. The raw
+  // path already crops these via KISS-ICP's min_range; set ~1.0 for legacy publishers
+  // that stream unfiltered near returns, then rebuild the session to clean it.
+  selfMinRangeM?: number;
   // Test seam: called after the batch is durable in the log and again after it has
   // been fused and the session row updated.
   durableBatchHook?: (phase: 'logged' | 'fused') => void;
@@ -232,6 +237,8 @@ export class ChunkStore {
   readonly maxChunksPerBatch: number;
   readonly refuseToleranceM: number;
   readonly sensorFov: SensorFov;
+  // Walker shell: minimum range from the batch pose for a point to fuse (squared).
+  readonly selfMinRangeSquared: number;
 
   private readonly rootDir: string;
   private readonly chunksDir: string;
@@ -262,6 +269,8 @@ export class ChunkStore {
     this.maxChunksPerBatch = options.maxChunksPerBatch ?? 128;
     this.refuseToleranceM = options.refuseToleranceM ?? this.fuseVoxelMeters / 2;
     this.sensorFov = options.sensorFov ?? { elevationMinDeg: -15, elevationMaxDeg: 15, maxRangeM: 100 };
+    const selfMinRangeM = options.selfMinRangeM ?? 0; // opt-in: the raw path crops at KISS-ICP's min_range
+    this.selfMinRangeSquared = selfMinRangeM * selfMinRangeM;
     this.durableBatchHook = options.durableBatchHook;
     this.log = options.log ?? ((message) => console.log(message));
 
@@ -430,6 +439,14 @@ export class ChunkStore {
       const localX = payload.readFloatLE(offset);
       const localY = payload.readFloatLE(offset + 4);
       const localZ = payload.readFloatLE(offset + 8);
+      // Walker shell: points this close to the sensor are the carrier's body, cables
+      // and mount, below the sensor's own reliable minimum range — they never
+      // describe the scene. KISS-ICP already crops them from its published frames
+      // (min_range); this applies the same shell to every inlet, at fusion, so the
+      // log stays lossless while the fused world (and any rebuild) excludes them.
+      if (localX * localX + localY * localY + localZ * localZ < this.selfMinRangeSquared) {
+        continue;
+      }
       const [worldX, worldY, worldZ] = rotateAndTranslate(
         localX,
         localY,

@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.3.1] — 2026-12-11
+
+Walker shell (`SELF_MIN_RANGE_M`): points closer to the batch pose than the shell radius never
+fuse — the carrier's body, cables and mount, below the sensor's own reliable minimum range.
+Measurement first: the raw capture path already crops them (the clean walk log has zero points
+under 1 m — KISS-ICP's `min_range` at work), while the legacy identity-client bench session had
+fused 23 M points inside 1 m (15 % of it) as a near-sensor fuzz ball. The shell is opt-in at
+fusion, applies identically to live ingest, replay and rebuilds (the log stays lossless), and a
+full rebuild of the bench session re-fused its 41,298 batches without the fuzz.
+
+Also answers `docs/observation-filter.md`'s "Next" with data: ring-aware per-voxel opportunities
+were built and measured against the fliers acceptance test and **rejected** (worse on both axes
+than the chunk-level counter; no band tuning separates a flier from a wall voxel for a moving
+sensor). The dynamics signal belongs to the ray-evidence pass, not opportunity counting.
+`scripts/measure-filter.ts` measures the filter populations from the `.acc` sidecars.
+
+### Added
+
+- `SELF_MIN_RANGE_M` store option and env: fusion-time, log-lossless walker shell.
+
+### Rejected
+
+- Ring-aware per-voxel opportunities (candidate design, reverted before commit)
+  ([`docs/issues/2026_12_11_ring_aware_opportunities_fail_the_fliers_acceptance.md`](docs/issues/2026_12_11_ring_aware_opportunities_fail_the_fliers_acceptance.md)).
+
 ## [0.3.0] — 2026-12-11
 
 Raw capture mode: the thin-client architecture (decisions/0010). A capture host now runs one

@@ -155,6 +155,11 @@ The chunk store is configurable by environment variables:
 - `SENSOR_ELEVATION_MIN_DEG`, `SENSOR_ELEVATION_MAX_DEG`, `SENSOR_MAX_RANGE_M` — default sensor
   field of view for the observation counters (default: `-15`, `15`, `100`; per-session override
   via `create_session` `metadata.sensor_fov`)
+- `SELF_MIN_RANGE_M` — walker shell: points closer than this to the batch pose never fuse
+  (default `0`, off). The carrier's body and mount sit below the sensor's reliable minimum
+  range; the raw capture path already crops them via KISS-ICP's `min_range`, so this is for
+  legacy publishers that stream unfiltered near returns — set it and `POST /sessions/:id/rebuild`
+  to clean an existing session's fused world (the log stays lossless).
 
 `point_batch_ack` is sent only after the batch has been appended and fsynced to the session's
 batch log and fused into the resident chunk cache. Publishers should keep at most one point batch

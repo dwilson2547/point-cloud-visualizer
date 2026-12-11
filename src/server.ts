@@ -118,6 +118,9 @@ const chunkStore = new ChunkStore({
     elevationMaxDeg: parseSignedFloatEnv(process.env.SENSOR_ELEVATION_MAX_DEG, 15),
     maxRangeM: parseFloatEnv(process.env.SENSOR_MAX_RANGE_M, 100),
   },
+  // Walker shell: points closer than this to the batch pose never fuse (0 disables;
+  // ~1.0 for legacy publishers that stream unfiltered near returns).
+  selfMinRangeM: parseFloatEnv(process.env.SELF_MIN_RANGE_M, 0),
 });
 const sessionStore = new SessionStore({ maxPointsPerBatch, maxRetainedPoses });
 sessionStore.restoreSessions(chunkStore.loadSessions());
