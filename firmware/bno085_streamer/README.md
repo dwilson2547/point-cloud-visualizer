@@ -27,26 +27,53 @@ log-lossless, in the session's `.imu` sidecar for the IMU-assisted KISS-ICP fusi
 | 4 | u32 | ts_us: `micros()` at drain; wraps ~71.6 min (consumers are wrap-aware) |
 | 8 | f32×3 | x, y, z |
 
-Status records (1 Hz): x = records emitted, y = records dropped, z = 0.
+Status records (kind 3, 1 Hz): x = records emitted, y = records dropped,
+**z = sda·100 + scl of the pins the IMU was found on** (0 while still probing).
 
-## Wiring
+## Wiring — by the board's silkscreen numbers
 
-| BNO085 breakout | ESP32-S3-Zero |
+The S3-Zero's edge pads are **numbered 1–18** (USB-C at the top), not GPIO-named:
+
+| Pad | GPIO | | Pad | GPIO |
+|---|---|---|---|---|
+| 1 | TX / GPIO43 | | 10 | GPIO6 |
+| 2 | RX / GPIO44 | | 11 | GPIO5 |
+| 3 | GPIO13 | | 12 | GPIO4 |
+| 4 | GPIO12 | | 13 | GPIO3 (strapping) |
+| 5 | GPIO11 | | 14 | GPIO2 |
+| 6 | GPIO10 | | 15 | GPIO1 |
+| 7 | GPIO9 | | 16 | 3V3 |
+| 8 | GPIO8 | | 17 | GND |
+| 9 | GPIO7 | | 18 | 5V |
+
+Pads 1–9 run down the right edge from the top; 10–15 run up the left edge to 3V3 (16),
+GND (17), 5V (18) at the top left. Small pads on the board faces: GPIO14–16 (front) and
+GPIO17, 18, 38–42, 45 (back) — leave those alone for this build.
+
+**Connections:**
+
+| BNO085 breakout | ESP32-S3-Zero pad |
 |---|---|
-| VIN | 3V3 (or 5V if the breakout has a regulator — check the silkscreen) |
-| GND | GND |
-| SDA | GPIO8 |
-| SCL | GPIO9 |
-| INT | not wired (poll mode, like the dongle) |
+| VIN | 18 (5V) — or 16 (3V3) if the breakout is 3.3 V-only |
+| GND | 17 |
+| SDA | 8 (GPIO8) |
+| SCL | 7 (GPIO9) |
 
-I2C address `0x4B` (most breakouts: PS1 pulled high). If `begin()` never succeeds and the
-chip is a `0x4A` variant, change `kImuAddr` in the sketch. Mount the board rigidly to the
-lidar — bracket flex shows up directly in the gyro.
+Mount the board rigidly to the lidar — bracket flex shows up directly in the gyro.
+
+**Pin autodetection.** The official diagram's numbering has a known ambiguity around
+GPIO13's pad position, and I2C on the ESP32-S3 is GPIO-matrix-routed anyway — so the
+firmware tries the recommended pair (GPIO8/9) first, then the other edge candidates and
+both addresses (0x4B, 0x4A), and reports the pair it found in each status record
+(z = sda·100 + scl). If a capture's status records show z = 0 forever, the wiring is on
+a pair outside the candidate list — check the table and move SDA/SCL to pads 8 and 7.
 
 ## Build and flash
 
 Pinned toolchain (same core/library generation as the canstream dongle — see
-[`toolchain.env`](./toolchain.env)):
+[`toolchain.env`](./toolchain.env)). The dedicated board definition
+`esp32:esp32:waveshare_esp32_s3_zero` defaults to Hardware CDC + USB CDC on boot, which
+this firmware needs (the stream is binary on `Serial`):
 
 ```bash
 arduino-cli config init --overwrite            # once
@@ -55,17 +82,15 @@ arduino-cli config add board_manager.additional_urls \
 arduino-cli core install esp32:esp32@3.3.8
 arduino-cli lib install "SparkFun BNO08x Cortex Based IMU"@1.0.6
 
-FQBN="esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=4M,PSRAM=disabled"
-arduino-cli compile --fqbn "$FQBN" firmware/bno085-streamer
-arduino-cli upload  --fqbn "$FQBN" --port /dev/ttyACM0 firmware/bno085-streamer
+FQBN="esp32:esp32:waveshare_esp32_s3_zero"
+arduino-cli compile --fqbn "$FQBN" firmware/bno085_streamer
+arduino-cli upload  --fqbn "$FQBN" --port /dev/ttyACM0 firmware/bno085_streamer
 ```
 
-The ESP32-S3-Zero is the 4MB-flash / 2MB-PSRAM variant (ESP32-S3FH4R2); if yours is the
-N8R8 variant use `FlashSize=8M,PSRAM=opi`. There is no USB-UART chip: if the port does not
-appear, hold **BOOT** while plugging in to enter the ROM bootloader.
-
-`Serial` must be USB CDC — that is what `CDCOnBoot=cdc` selects. The stream is binary; do
-not attach a serial monitor to the data port.
+The ESP32-S3-Zero is the 4MB-flash / 2MB-PSRAM variant (ESP32-S3FH4R2); the board
+definition defaults match it. There is no USB-UART chip: if the port does not appear,
+hold **BOOT** while plugging in to enter the ROM bootloader. Do not attach a serial
+monitor to the data port — the stream is binary.
 
 ## Gotchas carried over from the dongle
 
@@ -85,7 +110,7 @@ Pipe a few seconds of the stream and decode with Python:
 
 ```bash
 python3 - <<'EOF'
-import struct, sys, time
+import struct, time
 import serial  # pip install pyserial
 s = serial.Serial('/dev/ttyACM0')
 deadline = time.time() + 5
@@ -95,12 +120,15 @@ while time.time() < deadline:
     kind, flags, seq, ts = struct.unpack('<BBHI', b[:8])
     x, y, z = struct.unpack('<fff', b[8:])
     kinds[kind] = kinds.get(kind, 0) + 1
+    if kind == 3:
+        print('status: emitted=%d dropped=%d pins(sda,scl)=%s' % (x, y, z))
 print({k: v for k, v in sorted(kinds.items())}, 'records in 5s')
 EOF
 ```
 
-Expect ~2×200 records/s of kinds 1 and 2 plus 1 Hz of kind 3; kind 1 record 0 with the
-board still reads ≈ (0, 0, +9.8) m/s².
+Expect ~2×200 records/s of kinds 1 and 2 plus 1 Hz of kind 3 with `pins` = 809 (the
+recommended GPIO8/GPIO9 pair); with the board flat on the bench, kind 1 records read
+≈ (0, 0, +9.8) m/s².
 
 ## On Windows (WSL2 NAT)
 

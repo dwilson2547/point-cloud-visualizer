@@ -161,7 +161,7 @@ resulting pose-tagged batches through the normal durable path. `pose_update` and
 
 `raw_capture.imu` (v1: `{ "format": "bno085_v1" }`, the only accepted value) declares that the
 forwarder also carries an external IMU — a BNO085 sampled by an ESP32
-(`firmware/bno085-streamer`). When present:
+(`firmware/bno085_streamer`). When present:
 
 - **Every** binary frame on the connection is a tagged envelope `[u8 kind][payload]`:
   `0x01` = one VLP-16 data packet, `0x02` = IMU records. Without the `imu` block, frames stay
@@ -184,7 +184,8 @@ IMU record (20 bytes, little-endian — identical on the wire and in the sidecar
 | 8 | f32×3 | x, y, z |
 
 Status records (kind 3) are emitted by the firmware at 1 Hz: x = records emitted,
-y = records dropped, z = 0.
+y = records dropped, z = 0 while probing, then `sda·100 + scl` of the pins the BNO085 was
+autodetected on.
 
 The forwarder takes `--imu-serial <path>` (USB CDC device, e.g. `/dev/ttyACM0` — no baud
 needed) or `--imu-tcp <host:port>` (it listens; on the WSL2 NAT setup

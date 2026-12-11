@@ -5,7 +5,7 @@
 // server — no odometry stack, no calibration math, no Python.
 //
 // With --imu-serial <path> or --imu-tcp <host:port> the forwarder also carries the
-// BNO085 stream (firmware/bno085-streamer) alongside the packets: binary frames
+// BNO085 stream (firmware/bno085_streamer) alongside the packets: binary frames
 // become tagged envelopes ([u8 kind][payload]) and create_session declares
 // raw_capture.imu, so the server appends every record to the session's .imu sidecar.
 

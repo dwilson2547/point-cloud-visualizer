@@ -13,42 +13,57 @@
 //   f32 x, y, z
 //
 // Status record (kind 3, 1 Hz): x = records emitted since boot, y = records
-// dropped (tx buffer overflows), z = 0.
+// dropped (tx buffer overflows), z = 0 while probing, then sda*100 + scl of
+// the pins the BNO085 was found on (autodetection — see kBusCandidates).
 //
 // Hardware: Waveshare ESP32-S3-Zero + a BNO085 breakout, rigidly mounted to the
 // VLP-16. Same chip, I2C recipe and library as the proven canstream dongle
-// (embedded/can-dongle-firmware): I2C address 0x4B, power-on retry loop,
-// report starvation checks. See firmware/bno085-streamer/README.md for wiring,
-// flashing and the calibration gotchas.
+// (embedded/can-dongle-firmware). See firmware/bno085-streamer/README.md for
+// the silkscreen-numbered wiring, flashing and calibration gotchas.
 
 #include <Wire.h>
 #include "SparkFun_BNO08x_Arduino_Library.h"
 
-constexpr uint8_t  kImuAddr     = 0x4B;   // PS1 high (most breakouts default)
-constexpr int8_t   kImuIntPin    = -1;     // poll mode, like the dongle: no INT wire needed
-constexpr uint8_t  kSdaPin       = 8;      // ESP32-S3 default I2C; adjust to your wiring
-constexpr uint8_t  kSclPin       = 9;
-constexpr uint32_t kI2cHz        = 400000; // 100 kHz cannot carry 2x200 Hz report packets;
-                                          // the dongle's 100 kHz was for 10-50 Hz fused reports
-constexpr uint16_t kReportMs     = 5;      // 200 Hz per stream. If the gyro freezes while
-                                          // accel keeps streaming, drop to 10 (the dongle's
-                                          // starvation signature; see README)
-constexpr uint32_t kInitRetryMs  = 250;
-constexpr uint32_t kStatusMs     = 1000;
-constexpr uint32_t kFlushMaxMs   = 10;     // bound latency of a partially-filled tx buffer
-constexpr uint8_t  kKindAccel    = 1;
-constexpr uint8_t  kKindGyro     = 2;
-constexpr uint8_t  kKindStatus   = 3;
-constexpr size_t  kRecordBytes  = 20;
-constexpr size_t  kTxRecords    = 16;     // 320 B: one CDC burst
+// The S3-Zero's edge pads are numbered in silkscreen (1-18), not GPIO-named,
+// and the official diagram's numbering has a known ambiguity around GPIO13.
+// I2C on the ESP32-S3 is GPIO-matrix-routed anyway, so: default to the
+// recommended pair (silkscreen pins 8 and 7 = GPIO8/GPIO9), then autodetect
+// across the other edge candidates; the found pair is reported in the status
+// record (z = sda*100 + scl).
+struct ImuBus {
+  uint8_t sda, scl;
+};
+constexpr ImuBus kBusCandidates[] = {
+  {8, 9}, {9, 8},      // recommended: silkscreen pins 8 and 7
+  {4, 5}, {5, 4},      // silkscreen pins 5 and 6
+  {12, 13}, {13, 12},  // silkscreen pins 4 and 3 (spans the GPIO13 ambiguity)
+  {10, 11}, {11, 10},  // silkscreen pins 11 and 12
+  {2, 3}, {3, 2},      // silkscreen pins 14 and 13
+};
+constexpr uint8_t  kImuAddrs[]    = {0x4B, 0x4A}; // PS1 pulled high (most breakouts) / low
+constexpr int8_t   kImuIntPin     = -1;    // poll mode, like the dongle: no INT wire needed
+constexpr uint32_t kI2cHz         = 400000; // 100 kHz cannot carry 2x200 Hz report packets;
+                                           // the dongle's 100 kHz was for 10-50 Hz fused reports
+constexpr uint16_t kReportMs      = 5;     // 200 Hz per stream. If the gyro freezes while
+                                           // accel keeps streaming, drop to 10 (the dongle's
+                                           // starvation signature; see README)
+constexpr uint32_t kInitRetryMs   = 250;
+constexpr uint32_t kStatusMs      = 1000;
+constexpr uint32_t kFlushMaxMs    = 10;    // bound latency of a partially-filled tx buffer
+constexpr uint8_t  kKindAccel     = 1;
+constexpr uint8_t  kKindGyro      = 2;
+constexpr uint8_t  kKindStatus    = 3;
+constexpr size_t   kRecordBytes   = 20;
+constexpr size_t   kTxRecords     = 16;    // 320 B: one CDC burst
 
 BNO08x imu;
 bool imuReady = false;
+uint8_t foundSda = 0, foundScl = 0;
 uint32_t lastInitAttemptMs = 0;
 bool resetSinceStatus = false;
 
 uint8_t  txBuf[kTxRecords * kRecordBytes];
-size_t   txFill = 0;          // bytes buffered
+size_t   txFill = 0;           // bytes buffered
 uint32_t txFirstPendingMs = 0;
 
 uint16_t seq = 0;
@@ -58,17 +73,29 @@ uint32_t lastStatusMs = 0;
 
 void enableReports() {
   imu.enableAccelerometer(kReportMs);  // calibrated, m/s^2
-  imu.enableGyro(kReportMs);            // calibrated, rad/s
+  imu.enableGyro(kReportMs);           // calibrated, rad/s
 }
 
+// Walk the candidate pin pairs and I2C addresses until the BNO085 answers.
+// Retried from loop() — the chip can need >100 ms after power-on.
 bool tryInitImu() {
   if (imuReady) return true;
-  if (!imu.begin(kImuAddr, Wire, kImuIntPin)) {
-    return false;  // the BNO085 can need >100 ms after power-on; retried from loop()
+  for (const ImuBus& bus : kBusCandidates) {
+    Wire.end();
+    Wire.begin(bus.sda, bus.scl);
+    Wire.setClock(kI2cHz);
+    for (const uint8_t addr : kImuAddrs) {
+      if (imu.begin(addr, Wire, kImuIntPin)) {
+        enableReports();
+        imuReady = true;
+        foundSda = bus.sda;
+        foundScl = bus.scl;
+        return true;
+      }
+    }
   }
-  enableReports();
-  imuReady = true;
-  return true;
+  Wire.end();  // nothing found; reopen on the next attempt
+  return false;
 }
 
 // One record into the tx buffer; flush when full (or from loop() when stale).
@@ -126,9 +153,7 @@ void serviceImu() {
 }
 
 void setup() {
-  Serial.begin(115200);  // USB CDC on boot (see README: CDCOnBoot=cdc)
-  Wire.begin(kSdaPin, kSclPin);
-  Wire.setClock(kI2cHz);
+  Serial.begin(115200);  // USB CDC on boot (default on the waveshare_esp32_s3_zero FQBN)
   tryInitImu();
 }
 
@@ -139,6 +164,11 @@ void loop() {
       lastInitAttemptMs = now;
       tryInitImu();
     }
+    // Still emit status while probing: z = 0 means "not found yet".
+    if (now - lastStatusMs >= kStatusMs) {
+      lastStatusMs = now;
+      emitRecord(kKindStatus, 0, (float)emitted, (float)dropped, 0.0f);
+    }
     return;
   }
   serviceImu();
@@ -148,7 +178,8 @@ void loop() {
   if (now - lastStatusMs >= kStatusMs) {
     lastStatusMs = now;
     emitRecord(kKindStatus, resetSinceStatus ? 1 : 0,
-               (float)emitted, (float)dropped, 0.0f);
+               (float)emitted, (float)dropped,
+               (float)(foundSda * 100 + foundScl));
     resetSinceStatus = false;
   }
 }

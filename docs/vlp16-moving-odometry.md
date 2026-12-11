@@ -24,7 +24,7 @@ BNO085 ──I2C── ESP32-S3 ──USB CDC──►───┘            �
   (`embedded/can-dongle-firmware`), so the SH-2 recipe is proven: I2C @0x4B,
   `SparkFun_BNO08x` 1.0.6, power-on retry loop, report-starvation signature.
 - **Controller:** Waveshare ESP32-S3-Zero (native USB CDC; no Wi-Fi in the data path).
-- **Firmware:** [`firmware/bno085-streamer`](../firmware/bno085-streamer/README.md) —
+- **Firmware:** [`firmware/bno085_streamer`](../firmware/bno085_streamer/README.md) —
   SH-2 calibrated accelerometer + gyroscope at 200 Hz per stream, timestamped at drain,
   streamed as fixed 20-byte records (kind/flags/seq/ts_us/xyz) over USB CDC. A 1 Hz
   status record carries emitted/dropped counters and self-reset flags.

@@ -10,7 +10,7 @@
 //   u32 zero
 //   u32 zero
 //
-// Record (20 bytes, little-endian) — matches firmware/bno085-streamer's USB CDC
+// Record (20 bytes, little-endian) — matches firmware/bno085_streamer's USB CDC
 // stream and the raw-capture wire envelope (docs/protocol-v1.md § raw capture):
 //   u8  kind   1 = accelerometer (m/s²), 2 = gyroscope (rad/s), 3 = device status
 //   u8  flags  0 in v1 (bit 0 reserved for PPS/clock-health)
