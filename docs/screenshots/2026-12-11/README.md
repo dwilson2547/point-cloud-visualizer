@@ -10,6 +10,9 @@ Windows-side UDP relay into WSL2.
   walking through the room during this capture — the frame mode exists precisely to
   make that kind of thing visible against the accumulation)
 - `split.png` — both at once, shared camera
+- `session-sidebar.png` — the session sidebar (added the same day): live sessions pinned
+  to the top with a badge, click-to-switch. Shown during a synthetic live session
+  (`synthetic-live-test`) alongside the day's three lidar sessions.
 
 Compare future captures against this directory to see the viewer and the fusion change
 over time.

@@ -34,6 +34,28 @@
       #controls input.num { width: 64px; margin-right: 10px; }
       #controls input[type="checkbox"] { width: auto; margin-right: 10px; vertical-align: middle; }
       #controls .sep { display: inline-block; width: 12px; }
+      #sidebar-toggle { position: fixed; top: 12px; right: 12px; background: #1b2740;
+        border: 1px solid #2a3550; color: #cdd6e4; border-radius: 5px; padding: 4px 10px;
+        font: inherit; cursor: pointer; }
+      #sidebar-toggle:hover { background: #24345a; }
+      #sidebar { position: fixed; top: 48px; right: 12px; width: 264px; max-height: calc(100vh - 110px);
+        overflow-y: auto; display: none; padding: 10px; background: rgba(14,18,26,0.78);
+        border: 1px solid #223; border-radius: 8px; backdrop-filter: blur(6px); }
+      #sidebar.open { display: block; }
+      #sidebar .head { font-size: 12px; font-weight: 600; letter-spacing: 0.04em;
+        color: #8fb7ff; text-transform: uppercase; margin: 0 0 6px; }
+      .session-item { display: block; width: 100%; text-align: left; background: transparent;
+        border: 1px solid transparent; border-radius: 5px; color: #cdd6e4; padding: 6px 8px;
+        font: inherit; cursor: pointer; margin-bottom: 2px; }
+      .session-item:hover { background: #1b2740; }
+      .session-item.current { border-color: #4a6db3; background: #1b2740; }
+      .session-item .name { display: block; overflow: hidden; text-overflow: ellipsis;
+        white-space: nowrap; }
+      .session-item .meta { display: flex; gap: 8px; align-items: center; color: #6b7891;
+        font-size: 11px; margin-top: 2px; }
+      .session-item .live { color: #57c77a; }
+      .session-item .live::before { content: ''; display: inline-block; width: 7px; height: 7px;
+        border-radius: 50%; background: #57c77a; margin-right: 4px; vertical-align: middle; }
       #split-labels { position: fixed; top: 12px; left: 0; right: 0; display: none;
         justify-content: space-around; pointer-events: none; }
       #split-labels .tag { padding: 2px 10px; background: rgba(14,18,26,0.78);
@@ -89,6 +111,11 @@
       <span class="tag">accumulated</span>
       <span class="tag">live frame</span>
     </div>
+    <button id="sidebar-toggle" title="show or hide the session list">sessions</button>
+    <aside id="sidebar" class="open">
+      <div class="head">sessions</div>
+      <div id="session-list"></div>
+    </aside>
     <script type="module" src="./viewer.js"></script>
   </body>
 </html>

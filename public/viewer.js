@@ -793,6 +793,72 @@ for (const input of [els.minHits, els.minRatio, els.overlayMax]) {
   });
 }
 
+// ------------------------------------------------------------- session sidebar
+// Sessions from GET /sessions, polled while the sidebar is open. A session counts as
+// live when it is not closed and was seen within LIVE_GRACE_MS — the closed flag
+// alone stays false forever after a publisher that died without a clean close, while
+// lastSeenAt freezes at its last accepted batch.
+const LIVE_GRACE_MS = 15_000;
+const sidebar = document.getElementById('sidebar');
+const sidebarToggle = document.getElementById('sidebar-toggle');
+const sessionList = document.getElementById('session-list');
+let sidebarOpen = sidebar.classList.contains('open');
+const compactPts = new Intl.NumberFormat('en', { notation: 'compact' }).format;
+
+function renderSessions(sessions, nowMs) {
+  const isLive = (s) => !s.closed && nowMs - Date.parse(s.lastSeenAt) < LIVE_GRACE_MS;
+  const bySeen = (a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt);
+  const live = sessions.filter(isLive).sort(bySeen);
+  const rest = sessions.filter((s) => !isLive(s)).sort(bySeen);
+  sessionList.replaceChildren(
+    ...[...live, ...rest].map((s) => {
+      const item = document.createElement('button');
+      item.className = 'session-item' + (s.sessionId === currentSession ? ' current' : '');
+      const name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = s.sessionId;
+      name.title = `${s.sessionId} — ${s.publisherId}`;
+      const meta = document.createElement('span');
+      meta.className = 'meta';
+      if (isLive(s)) {
+        const liveTag = document.createElement('span');
+        liveTag.className = 'live';
+        liveTag.textContent = 'live';
+        meta.append(liveTag, '·');
+      }
+      meta.append(`${compactPts(s.totalPoints)} pts`);
+      item.append(name, meta);
+      item.addEventListener('click', () => {
+        if (s.sessionId === currentSession) return;
+        firstData = true; // recenter onto the new session's bounds
+        sessionInput.value = s.sessionId;
+        connect(s.sessionId);
+      });
+      return item;
+    }),
+  );
+}
+
+async function refreshSessions() {
+  try {
+    const res = await fetch('/sessions');
+    if (!res.ok) return;
+    renderSessions(await res.json(), Date.now());
+  } catch {
+    // server unreachable: keep the last rendered list
+  }
+}
+
+sidebarToggle.addEventListener('click', () => {
+  sidebarOpen = !sidebarOpen;
+  sidebar.classList.toggle('open', sidebarOpen);
+  if (sidebarOpen) refreshSessions();
+});
+setInterval(() => {
+  if (sidebarOpen) refreshSessions();
+}, 2000);
+refreshSessions();
+
 // -------------------------------------------------------------- mode + frame controls
 function applyMode() {
   for (const btn of document.querySelectorAll('#controls button.mode')) {
