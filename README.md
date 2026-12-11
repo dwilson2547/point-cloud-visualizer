@@ -103,8 +103,10 @@ A TypeScript server (`src/`), a Three.js viewer (`public/`), Velodyne and synthe
 The write path appends each raw batch to the session log, then partitions its points into fixed
 world chunks and fuses them into bounded voxel representatives in memory. Chunk files are rewritten
 in the background by an incremental checkpoint, and anything not yet checkpointed is replayed from
-the log at startup. Everything has been exercised only against synthetic data and a bench-mounted
-VLP-16 (see the `vlp16-*` docs); no moving real capture has been run through alignment yet.
+the log at startup. Verified on a real walking capture (2026-12-11): a 780-spin handheld
+VLP-16 walk through KISS-ICP odometry, 821 batches aligned with 112 ICP-verified loop
+closures and a 0.60 m maximum drift correction, re-fused live (see
+`docs/screenshots/2026-12-11/`).
 
 ## Quickstart
 

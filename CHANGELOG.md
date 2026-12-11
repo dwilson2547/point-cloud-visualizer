@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0] — 2026-12-11
+
+First walking capture through the full pipeline: a 780-spin handheld VLP-16 walk (KISS-ICP
+odometry, full spins, zero UDP drops at rest) streamed as 821 batches, then aligned by the
+sidecar — 112 ICP-verified loop closures (best fitness 0.99, RMSE 7.5 cm), 0.60 m maximum
+drift correction, re-fused live into 91 chunks. This closes 0.1.0's biggest known gap.
+
+### Fixed
+
+- Alignment sidecar venvs built from an Anaconda interpreter cannot import Open3D
+  (RPATH drags in an old bundled libstdc++); rebuild with
+  `PYTHON=/usr/bin/python3 bash alignment/setup.sh`
+  ([`docs/issues/2026_12_11_alignment_venv_anaconda_libstdcxx_breaks_open3d.md`](docs/issues/2026_12_11_alignment_venv_anaconda_libstdcxx_breaks_open3d.md)).
+
 ## [0.1.0] — 2026-12-11
 
 First full end-to-end working sample: a live VLP-16 (tripod-mounted, 600 rpm) streaming
@@ -36,7 +50,6 @@ Screenshots: [`docs/screenshots/2026-12-11/`](docs/screenshots/2026-12-11/).
 
 ### Known gaps
 
-- No moving real capture has been run through the alignment pipeline yet.
 - `range_h264_v1` ingest is proposed only — spec'd, not implemented.
 - The VLP-16 client cannot resume a persisted session (the protocol's `resume_session`
   is server-side only), so a mid-capture server restart means a new session id.

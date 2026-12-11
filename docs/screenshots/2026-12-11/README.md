@@ -13,6 +13,9 @@ Windows-side UDP relay into WSL2.
 - `session-sidebar.png` — the session sidebar (added the same day): live sessions pinned
   to the top with a badge, click-to-switch. Shown during a synthetic live session
   (`synthetic-live-test`) alongside the day's three lidar sessions.
+- `walk-house-001-aligned.png` — the first walking capture, after the alignment sidecar
+  corrected it: 780 handheld VLP-16 spins through KISS-ICP odometry, 821 batches, 112
+  ICP-verified loop closures, 0.60 m maximum drift correction.
 
 Compare future captures against this directory to see the viewer and the fusion change
 over time.
