@@ -59,6 +59,10 @@ GPIO17, 18, 38–42, 45 (back) — leave those alone for this build.
 | SDA | 8 (GPIO8) |
 | SCL | 7 (GPIO9) |
 
+Either orientation works (SDA=7/SCL=8 too): the ESP32-S3's GPIO matrix makes I2C roles
+software-defined, and the sketch's autodetect tries both orders — the status record
+distinguishes them (z = 809 for SDA=8/SCL=7, z = 908 flipped).
+
 Mount the board rigidly to the lidar — bracket flex shows up directly in the gyro.
 
 **Pin autodetection.** The official diagram's numbering has a known ambiguity around
