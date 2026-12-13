@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.5.0] — 2026-12-14
+
+IMU-assisted deskew, live in the odometry path: the gyro stream is now consumed, not
+just banked. When a session declares `raw_capture.odometry.imu_deskew`
+(`yaw_axis`/`sign`/`offset_us` from `scripts/analyze-imu-sync.ts`), the server forwards
+gyro records to the Python worker, which integrates them per spin and undoes the rig's
+within-spin rotation before registration — replacing KISS-ICP's scan-matching-derived
+deskew with an independent measurement (the measured weakness of the walking captures).
+
+### Added
+
+- `clients/kiss-icp/pcv_kiss_icp/deskew.py`: gyro-buffering deskewer (u32-wrap-aware
+  IMU clock, trapezoid integration, ~1 min sample buffer, coverage + gap guards — an
+  uncovered spin falls back to raw registration rather than guessing).
+- Worker protocol: `{"type":"imu","n":K}` + K×20-byte record frames; spins carry their
+  sensor-clock window (`t0_us`/`duration_us`); the pose header reports per-spin
+  `imu_deskew`. With `imu_deskew` configured the worker sets KISS-ICP's
+  `config.data.deskew = False` — verified empirically that this neutralizes the
+  internal compensation bit-identically (no double correction; corollary: constant
+  timestamps with deskew *on* hard-abort the C++ extension).
+- `raw_capture.odometry.imu_deskew` config (requires `raw_capture.imu`); the raw
+  journal replays it, so deskew constants can be re-tuned offline against any capture.
+- `test/imu-deskew.test.ts` + recording stub worker: config propagation, gyro
+  forwarding and spin timing through the full server path.
+
+### Verified
+
+- Synthetic constant-rate rotation through the real venv worker (full pipe protocol,
+  30°/s, 100 ms spin): the static scene reconstructs to 4.5e-7 m over a 0.22 m raw
+  skew — including across a u32 clock wrap — and an uncovered window reports
+  `imu_deskew: false` and falls back. 50/51 TS tests pass (1 pre-existing skip).
+
 ## [0.4.0] — 2026-12-12
 
 IMU capture inlet: the first step of IMU-assisted KISS-ICP (`docs/vlp16-moving-odometry.md`).

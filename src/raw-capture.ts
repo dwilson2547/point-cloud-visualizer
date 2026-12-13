@@ -164,6 +164,8 @@ export class RawCapture {
       this.imuRecords += 1;
     }
     this.imuLog?.append(payload);
+    // Gyro samples for the configured deskew path (no-op when not configured).
+    this.worker.sendImu(payload);
     const now = Date.now();
     if (this.imuLastHealthMs === 0) {
       // Baseline for the rate estimate; the first health line comes 10 s in.
@@ -194,7 +196,10 @@ export class RawCapture {
   }
 
   private async publishSpin(spin: Spin): Promise<void> {
-    const result = await this.worker.registerSpin(spin.points, spin.timestamps);
+    const result = await this.worker.registerSpin(spin.points, spin.timestamps, {
+      t0Us: spin.timestampUs,
+      durationUs: spin.durationUs,
+    });
     const { payload, bounds } = encodeDeskewed(result.deskewed);
     const count = payload.byteLength / POINT_STRIDE_BYTES;
     if (count === 0) {

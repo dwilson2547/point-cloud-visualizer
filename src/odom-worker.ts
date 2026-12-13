@@ -3,8 +3,10 @@ import path from 'node:path';
 
 // Bridge to the Python KISS-ICP odometry worker (clients/kiss-icp/pcv_kiss_icp/odom_worker.py).
 // Framing on the child's stdin/stdout (see that file for the full protocol):
-//   stdin:  JSON line {"type":"spin","n":N} + N*3 float32 LE xyz + N float32 LE timestamps
-//   stdout: JSON line {"type":"pose",...,"deskewed_n":M} + M*3 float32 LE xyz
+//   stdin:  JSON line {"type":"spin","n":N,"t0_us":T0,"duration_us":D} + N*3 float32 LE xyz
+//           + N float32 LE timestamps
+//           JSON line {"type":"imu","n":K} + K*20-byte IMU records (deskew sessions only)
+//   stdout: JSON line {"type":"pose",...,"deskewed_n":M,"imu_deskew":B} + M*3 float32 LE xyz
 // The worker is single-threaded and replies strictly in order, so requests are chained
 // through one promise and each response resolves exactly one pending request.
 
@@ -12,6 +14,16 @@ export interface OdomPoseResult {
   translationM: [number, number, number];
   rotationXyzw: [number, number, number, number];
   deskewed: Float32Array; // (M*3), sensor frame, range-filtered and deskewed
+  // True when this spin's within-spin rotation was corrected from IMU gyro data
+  // (only meaningful when the worker was configured with imuDeskew).
+  imuDeskew: boolean;
+}
+
+// Fusion constants for the IMU-assisted deskew (RawCaptureConfig.odometry.imu_deskew).
+export interface ImuDeskewOptions {
+  yawAxis?: 'x' | 'y' | 'z';
+  sign?: number;
+  offsetUs?: number;
 }
 
 export class OdomWorker {
@@ -22,13 +34,29 @@ export class OdomWorker {
   private pendingReject: ((error: Error) => void) | null = null;
   private buffer = Buffer.alloc(0);
   private expectBytes = 0; // binary bytes still owed after the current pose header
-  private currentHeader: { translation_m: number[]; rotation_xyzw: number[]; deskewed_n: number } | null = null;
+  private currentHeader: {
+    translation_m: number[];
+    rotation_xyzw: number[];
+    deskewed_n: number;
+    imu_deskew: boolean;
+  } | null = null;
   private closed = false;
+
+  private readonly imuDeskew: ImuDeskewOptions | null;
 
   constructor(
     command: string[],
-    options: { cwd?: string; minRange: number; maxRange: number; voxelSize?: number },
+    options: {
+      cwd?: string;
+      minRange: number;
+      maxRange: number;
+      voxelSize?: number;
+      // When set, the worker gets an "imu" block in init and gyro records via
+      // sendImu, and disables KISS-ICP's internal deskew (see odom_worker.py).
+      imuDeskew?: ImuDeskewOptions;
+    },
   ) {
+    this.imuDeskew = options.imuDeskew ?? null;
     // libuv resolves a relative executable against the CHILD's cwd, not the parent's,
     // so a relative worker path must be absolutised against ours before spawning.
     const executable = command[0].includes('/') ? path.resolve(command[0]) : command[0];
@@ -67,6 +95,15 @@ export class OdomWorker {
         min_range: options.minRange,
         max_range: options.maxRange,
         ...(options.voxelSize !== undefined ? { voxel_size: options.voxelSize } : {}),
+        ...(this.imuDeskew
+          ? {
+              imu: {
+                yaw_axis: this.imuDeskew.yawAxis ?? 'z',
+                sign: this.imuDeskew.sign ?? 1,
+                offset_us: this.imuDeskew.offsetUs ?? 0,
+              },
+            }
+          : {}),
       }) + '\n',
     );
   }
@@ -117,6 +154,7 @@ export class OdomWorker {
               0,
               blob.length / 4,
             ),
+            imuDeskew: header.imu_deskew,
           });
         }
         continue;
@@ -135,6 +173,7 @@ export class OdomWorker {
         translation_m?: number[];
         rotation_xyzw?: number[];
         deskewed_n?: number;
+        imu_deskew?: boolean;
       };
       if (message.type === 'ready') {
         this.resolveReady?.();
@@ -147,6 +186,7 @@ export class OdomWorker {
           translation_m: message.translation_m ?? [0, 0, 0],
           rotation_xyzw: message.rotation_xyzw ?? [0, 0, 0, 1],
           deskewed_n: message.deskewed_n ?? 0,
+          imu_deskew: message.imu_deskew ?? false,
         };
         this.expectBytes = this.currentHeader.deskewed_n * 12;
         continue;
@@ -158,7 +198,13 @@ export class OdomWorker {
 
   // Register one spin; resolves with the worker's pose for it. Chained so spins are
   // always answered (and therefore published) in the order they were assembled.
-  registerSpin(points: Float64Array, timestamps: Float64Array): Promise<OdomPoseResult> {
+  // timing carries the spin's absolute sensor-clock window, which the worker needs
+  // to map points onto the IMU clock when deskew is configured.
+  registerSpin(
+    points: Float64Array,
+    timestamps: Float64Array,
+    timing?: { t0Us: number; durationUs: number },
+  ): Promise<OdomPoseResult> {
     const stdin = this.child.stdin;
     if (!stdin || this.closed) {
       return Promise.reject(new Error('odometry worker is not running'));
@@ -176,7 +222,15 @@ export class OdomWorker {
         new Promise<OdomPoseResult>((resolve, reject) => {
           this.pending = resolve;
           this.pendingReject = reject;
-          stdin.write(JSON.stringify({ type: 'spin', n: count }) + '\n');
+          stdin.write(
+            JSON.stringify({
+              type: 'spin',
+              n: count,
+              ...(timing && this.imuDeskew
+                ? { t0_us: timing.t0Us, duration_us: timing.durationUs }
+                : {}),
+            }) + '\n',
+          );
           stdin.write(wire);
         }),
     );
@@ -185,6 +239,18 @@ export class OdomWorker {
       () => undefined,
     );
     return request;
+  }
+
+  // Forward raw IMU records (already validated whole-record payloads) to the worker.
+  // Fire-and-forget: the worker just buffers gyro samples; stdin FIFO ordering keeps
+  // records that precede a spin ahead of that spin's message.
+  sendImu(records: Buffer): void {
+    const stdin = this.child.stdin;
+    if (!stdin || this.closed || !this.imuDeskew || records.byteLength === 0) {
+      return;
+    }
+    stdin.write(JSON.stringify({ type: 'imu', n: records.byteLength / 20 }) + '\n');
+    stdin.write(records);
   }
 
   close(): void {

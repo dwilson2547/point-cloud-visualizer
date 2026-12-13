@@ -29,6 +29,7 @@ export interface Spin {
   intensities: Uint8Array;
   timestamps: Float64Array; // normalised 0..1 across the spin (KISS-ICP deskew input)
   timestampUs: number; // absolute start of the spin, sensor clock (µs, rollover-corrected)
+  durationUs: number; // end - start on the same clock; 0 when the spin has no time spread
 }
 
 export function parseVlp16Firings(
@@ -220,7 +221,7 @@ export class SpinAssembler {
         timestamps[i] = i / count;
       }
     }
-    return { points, intensities, timestamps, timestampUs: start };
+    return { points, intensities, timestamps, timestampUs: start, durationUs: Math.max(duration, 0) };
   }
 
   private clear(): void {

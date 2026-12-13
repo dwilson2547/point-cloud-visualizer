@@ -150,3 +150,6 @@ data/
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+
+# Per-host sensor calibration (local only)
+vlp16-calibration.json

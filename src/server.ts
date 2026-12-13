@@ -618,6 +618,9 @@ function createRawCapture(
   if (config.imu && config.imu.format !== RAW_IMU_FORMAT) {
     throw new Error(`raw_capture imu format must be "${RAW_IMU_FORMAT}"`);
   }
+  if (config.odometry?.imu_deskew && !config.imu) {
+    throw new Error('raw_capture odometry.imu_deskew requires raw_capture.imu');
+  }
   const calibration = validateWireCalibration(config.calibration?.lasers);
   const odometry = config.odometry ?? {};
   // The raw journal records every received frame losslessly (src/raw-journal.ts)
@@ -630,11 +633,21 @@ function createRawCapture(
     odometry.worker_command ??
     [process.env.ODOM_WORKER_PYTHON ?? 'clients/kiss-icp/.venv/bin/python', '-m', 'pcv_kiss_icp.odom_worker'];
   const cwd = odometry.worker_cwd ?? path.resolve('clients/kiss-icp');
+  const imuDeskew = config.imu && odometry.imu_deskew
+    ? {
+        // raw_capture config keys are snake_case (wire format); the worker bridge
+        // interface is camelCase — map explicitly, optional props hide mismatches.
+        yawAxis: odometry.imu_deskew.yaw_axis ?? 'z',
+        sign: odometry.imu_deskew.sign ?? 1,
+        offsetUs: odometry.imu_deskew.offset_us ?? 0,
+      }
+    : undefined;
   const worker = new OdomWorker(command, {
     cwd,
     minRange: odometry.min_range ?? RAW_CAPTURE_DEFAULTS.minRange,
     maxRange: odometry.max_range ?? RAW_CAPTURE_DEFAULTS.maxRange,
     voxelSize: odometry.voxel_size,
+    ...(imuDeskew ? { imuDeskew } : {}),
   });
   return new RawCapture({
     sessionId: session.sessionId,

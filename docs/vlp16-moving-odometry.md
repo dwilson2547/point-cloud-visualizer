@@ -55,35 +55,43 @@ re-tuned on a logged capture without re-walking the house.
 
 ## Fusion plan (IMU-assisted KISS-ICP)
 
-Status: the capture inlet is verified live and the first synchronized motion capture is
-banked (`vlp16-imu-move3-2026-12-13`: 38,016 IMU records, 0 bad/0 gaps, against 987 spins
-across a 68.7° yaw at 39.2°/s peak — the IMU and the scan matcher agree on the motion in
-one session). Nothing consumes the sidecar yet. The next stage, in order of value per measured weakness:
+Status: **gyro deskew is implemented and synthetically verified** (v0.5.0). The capture
+inlet was verified live and the first synchronized motion capture is banked
+(`vlp16-imu-move3-2026-12-13`: 38,016 IMU records, 0 bad/0 gaps, against 987 spins across a
+68.7° yaw at 39.2°/s peak — the IMU and the scan matcher agree on the motion in one
+session). Remaining, in order of value per measured weakness:
 
 1. **Clock alignment.** The IMU's `ts_us` (ESP32 monotonic) and the VLP-16's top-of-hour µs
-   counter are unrelated clocks. Start with a constant-offset estimate from a stationary
-   capture (cross-correlate gyro magnitude with the scan matcher's estimated rotation), then
-   evaluate a shared PPS line as the final design. Deskew needs only *relative* IMU timing
-   within a spin (100 ms), so a coarse offset suffices for v1: phase error of ~5 ms at
-   100°/s is 0.5°.
-2. **Gyro deskew.** Rotate each point within a spin by the integrated gyro from its own
-   timestamp, in the worker, before registration. This replaces KISS-ICP's
-   scan-matching-derived deskew with an independent measurement. Implementation
-   notes:
-   - The pipe gains `{"type":"imu","n":K}` + K×20 raw record frames; the worker buffers
-     gyro samples (device µs) and deskews each spin before registration.
+   counter are unrelated clocks. A constant-offset estimate from a stationary/motion capture
+   (cross-correlate gyro magnitude with the scan matcher's estimated rotation —
+   `scripts/analyze-imu-sync.ts`) suffices for v1: deskew needs only *relative* IMU timing
+   within a spin (100 ms), and a phase error of ~5 ms at 100°/s is 0.5°. Evaluate a shared
+   PPS line as the final design later.
+2. **Gyro deskew — shipped.** Each point in a spin is rotated by the trapezoid-integrated
+   gyro from its own timestamp, in the worker, before registration
+   (`clients/kiss-icp/pcv_kiss_icp/deskew.py`). Implementation notes:
+   - The pipe carries `{"type":"imu","n":K}` + K×20 raw record frames; the worker buffers
+     gyro samples (device µs, u32-wrap-aware) and deskews each spin before registration.
+     Spins now carry their sensor-clock window (`t0_us`/`duration_us`) so points map onto
+     the IMU clock.
    - The offset convention: `imu_us = lidar_us + offset_us`, calibrated from
-     `scripts/analyze-imu-sync.ts` output; config rides `raw_capture.odometry.imu`
-     (yaw axis, sign, offset).
-   - **Open question to settle first:** KISS-ICP's `register_frame` deskews internally
-     from normalized timestamps and the previous spin's motion estimate
-     (`preprocess(frame, timestamps, last_delta)`). After IMU deskew, that estimate
-     must be neutralized (empirically determine what timestamp input yields no
-     compensation — or pre-deskew into a frame where `last_delta`'s yaw term is
-     factored out) or it will double-correct. Validate with a synthetic constant-rate
-     rotation before touching the fused path.
+     `scripts/analyze-imu-sync.ts` output; config rides `raw_capture.odometry.imu_deskew`
+     (`yaw_axis`, `sign`, `offset_us`) and requires `raw_capture.imu`.
+   - **The double-deskew question is settled empirically:** KISS-ICP's
+     `Preprocessor(deskew=...)` switch fully neutralizes its internal compensation —
+     with `config.data.deskew = False`, `preprocess` returns its input bit-identical for
+     any delta and any timestamps (verified against v0.4.1's wheel), while range filtering
+     still applies. When `imu_deskew` is configured the worker therefore disables
+     KISS-ICP's deskew wholesale; there is no double correction. (Corollary found on the
+     way: constant/all-zero timestamps with deskew *on* hard-abort the C++ extension —
+     never feed a degenerate timestamp vector with deskew enabled.)
+   - Validation: a synthetic constant-rate rotation through the real worker (venv, full
+     pipe protocol) reconstructs the static scene to 4.5e-7 m over a 0.22 m raw skew —
+     including across a u32 clock wrap — and an uncovered spin falls back to raw
+     registration with `imu_deskew: false` in the pose header.
    - Constants for this rig (from `vlp16-imu-move3-2026-12-13`): yaw = gyro z, |g| =
-     9.687 m/s²; sign and exact offset await a choreographed capture.
+     9.687 m/s²; sign and exact offset await a choreographed capture (a
+     `raw_capture.odometry.imu_deskew` config is already replayable from the journal).
 3. **Gravity alignment.** Low-pass the accelerometer for the gravity vector; constrain
    pitch/roll (and therefore Z-drift) instead of letting the scan matcher guess. This is
    also the input the Phase-4 floor/wall/ceiling labeling needs ("up" for free).

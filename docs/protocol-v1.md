@@ -170,8 +170,16 @@ forwarder also carries an external IMU — a BNO085 sampled by an ESP32
   20-byte records.
 - The server appends every record to the session's `.imu` sidecar (`src/imu-log.ts`: 16-byte
   versioned header, then records verbatim) and logs per-10 s health (record rate, sequence gaps,
-  malformed frames). Nothing consumes the records yet; fusion
-  ([`vlp16-moving-odometry.md`](vlp16-moving-odometry.md)) is the follow-up.
+  malformed frames).
+
+`raw_capture.odometry.imu_deskew` (requires `raw_capture.imu`) opts the session into gyro-based
+deskew: `{ "yaw_axis": "z", "sign": 1, "offset_us": -8760000 }` — the fusion constants from
+`scripts/analyze-imu-sync.ts`, with the clock convention `imu_us = lidar_us + offset_us`. The
+server then also streams the gyro records to the odometry worker, which integrates them per
+spin and undoes the rig's within-spin rotation before registration (KISS-ICP's internal deskew
+is disabled for these sessions; see [`vlp16-moving-odometry.md`](vlp16-moving-odometry.md)).
+Spins whose time window the gyro does not cover are registered raw, and each pose's batch is
+tagged accordingly — the config rides the raw journal, so captures replay identically.
 
 IMU record (20 bytes, little-endian — identical on the wire and in the sidecar):
 

@@ -60,10 +60,23 @@ export interface RawCaptureConfig {
     voxel_size?: number;
     minimum_points?: number;
     // Overrides the worker command (default: ODOM_WORKER_PYTHON or
-    // clients/kiss-icp/.venv/bin/python -m pcv_kiss_icp.odom_worker). Array form so
-    // tests can point at a stub.
+    // clients/kiss-icp/.venv/bin/python -m pcv_kiss_icp.odom_worker).
+    // Array form so tests can point at a stub.
     worker_command?: string[];
     worker_cwd?: string;
+    // IMU-assisted deskew: gyro records from the tagged IMU stream are integrated
+    // per spin and used to undo within-spin rotation before registration, and
+    // KISS-ICP's own (delta-extrapolated) deskew is disabled to avoid a double
+    // correction. Requires raw_capture.imu. Constants come from
+    // scripts/analyze-imu-sync.ts against a synchronised motion capture.
+    imu_deskew?: {
+      // Sensor axis whose gyro tracks yaw in the lidar frame (default 'z').
+      yaw_axis?: 'x' | 'y' | 'z';
+      // +1 or -1: multiplies the yaw-axis gyro to get lidar-frame yaw rate.
+      sign?: number;
+      // Clock offset: imu_us = lidar_us + offset_us.
+      offset_us?: number;
+    };
   };
   // External IMU carried alongside the packets. When present, binary frames are
   // tagged envelopes and every IMU record is appended to the session's .imu
