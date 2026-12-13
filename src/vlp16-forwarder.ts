@@ -8,6 +8,11 @@
 // BNO085 stream (firmware/bno085_streamer) alongside the packets: binary frames
 // become tagged envelopes ([u8 kind][payload]) and create_session declares
 // raw_capture.imu, so the server appends every record to the session's .imu sidecar.
+//
+// With all of --imu-deskew-yaw-axis/--imu-deskew-sign/--imu-deskew-offset-us (an IMU
+// source required) the session additionally enables gyro-based deskew: the server
+// streams gyro records to the odometry worker, which integrates them per spin
+// (docs/vlp16-moving-odometry.md). Constants come from scripts/analyze-imu-sync.ts.
 
 import fs from 'node:fs';
 import net from 'node:net';
@@ -32,6 +37,11 @@ interface Options {
   // a TCP endpoint (scripts/windows-imu-serial-relay.ps1 on the Windows side).
   imuSerial?: string;
   imuTcp?: string;
+  // IMU-assisted deskew (raw_capture.odometry.imu_deskew): gyro integration
+  // per spin in the worker. All three must be set together.
+  imuDeskewYawAxis?: 'x' | 'y' | 'z';
+  imuDeskewSign?: number;
+  imuDeskewOffsetUs?: number;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -50,6 +60,10 @@ function parseArgs(argv: string[]): Options {
     const value = values.get(flag);
     return value !== undefined && value !== '' ? Number(value) : undefined;
   };
+  const imuDeskewYawAxis = values.get('--imu-deskew-yaw-axis') || undefined;
+  if (imuDeskewYawAxis && !['x', 'y', 'z'].includes(imuDeskewYawAxis)) {
+    throw new Error(`--imu-deskew-yaw-axis must be x, y or z, got ${imuDeskewYawAxis}`);
+  }
   return {
     serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
     sessionId: need('--session-id'),
@@ -63,6 +77,11 @@ function parseArgs(argv: string[]): Options {
     minimumPoints: optional('--minimum-points'),
     imuSerial: values.get('--imu-serial') || undefined,
     imuTcp: values.get('--imu-tcp') || undefined,
+    // IMU-assisted deskew constants (scripts/analyze-imu-sync.ts); all three
+    // together enable deskew and require an IMU source above.
+    imuDeskewYawAxis: imuDeskewYawAxis as 'x' | 'y' | 'z' | undefined,
+    imuDeskewSign: optional('--imu-deskew-sign'),
+    imuDeskewOffsetUs: optional('--imu-deskew-offset-us'),
   };
 }
 
@@ -82,6 +101,15 @@ function main(): void {
   let lastSequence = 0;
   let closing = false;
   const hasImu = Boolean(options.imuSerial || options.imuTcp);
+  const hasDeskew = Boolean(
+    options.imuDeskewYawAxis || options.imuDeskewSign !== undefined || options.imuDeskewOffsetUs !== undefined,
+  );
+  if (hasDeskew && !hasImu) {
+    throw new Error('--imu-deskew-* requires --imu-serial or --imu-tcp');
+  }
+  if (hasDeskew && !(options.imuDeskewYawAxis && options.imuDeskewSign !== undefined && options.imuDeskewOffsetUs !== undefined)) {
+    throw new Error('deskew needs all three: --imu-deskew-yaw-axis, --imu-deskew-sign, --imu-deskew-offset-us');
+  }
 
   // IMU stream: the device-side source can open mid-record (the Windows serial
   // relay attaches to an already-streaming CDC port), so every connect starts at
@@ -203,6 +231,15 @@ function main(): void {
             ...(options.maxRange !== undefined ? { max_range: options.maxRange } : {}),
             ...(options.voxelSize !== undefined ? { voxel_size: options.voxelSize } : {}),
             ...(options.minimumPoints !== undefined ? { minimum_points: options.minimumPoints } : {}),
+            ...(hasDeskew
+              ? {
+                  imu_deskew: {
+                    yaw_axis: options.imuDeskewYawAxis,
+                    sign: options.imuDeskewSign,
+                    offset_us: options.imuDeskewOffsetUs,
+                  },
+                }
+              : {}),
           },
         },
       }),

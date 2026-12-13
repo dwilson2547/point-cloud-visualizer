@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.1] — 2026-12-14
+
+Capture-host ergonomics for the deskew path: the forwarder can now launch a deskew
+session, and the WSL2 bring-up that took hours to re-derive is written down.
+
+### Added
+
+- Forwarder `--imu-deskew-yaw-axis` / `--imu-deskew-sign` / `--imu-deskew-offset-us`
+  (all three together, IMU source required): sets `raw_capture.odometry.imu_deskew`
+  in the session, so live captures run gyro deskew without a hand-written
+  create_session.
+- `docs/wsl-capture-host.md`: the consolidated cold-start runbook for this dev box —
+  sensor NIC static IP, firewall rule + the Private-profile flip that actually
+  unlocks broadcast UDP, both Windows relays, server/forwarder commands (including
+  the deskew flags), verification order, the three WSL-restart side effects, and a
+  symptom→cause table linking the issue docs. Cross-linked from
+  `docs/vlp16-getting-started.md`.
+
 ## [0.5.0] — 2026-12-14
 
 IMU-assisted deskew, live in the odometry path: the gyro stream is now consumed, not

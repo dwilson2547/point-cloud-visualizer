@@ -101,7 +101,9 @@ the sensor ports to the WSL NAT address:
 
 Restart the relay if the WSL VM restarts (its NAT address changes). See
 `issues/2026_12_11_win10_no_mirrored_mode_udp_relay.md` for the measured details and the other
-WSL caveats this session reconfirmed.
+WSL caveats this session reconfirmed. **For this dev box's full cold-start sequence** (static
+IP, Private profile, both relays, server + forwarder, verification order, WSL-restart side
+effects), use the consolidated runbook: [`wsl-capture-host.md`](wsl-capture-host.md).
 
 ---
 
