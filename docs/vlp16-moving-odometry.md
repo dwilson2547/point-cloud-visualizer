@@ -55,7 +55,10 @@ re-tuned on a logged capture without re-walking the house.
 
 ## Fusion plan (IMU-assisted KISS-ICP)
 
-Nothing consumes the sidecar yet. The next stage, in order of value per measured weakness:
+Status: the capture inlet is verified live and the first synchronized motion capture is
+banked (`vlp16-imu-move3-2026-12-13`: 38,016 IMU records, 0 bad/0 gaps, against 987 spins
+across a 68.7° yaw at 39.2°/s peak — the IMU and the scan matcher agree on the motion in
+one session). Nothing consumes the sidecar yet. The next stage, in order of value per measured weakness:
 
 1. **Clock alignment.** The IMU's `ts_us` (ESP32 monotonic) and the VLP-16's top-of-hour µs
    counter are unrelated clocks. Start with a constant-offset estimate from a stationary

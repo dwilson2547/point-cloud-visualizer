@@ -40,6 +40,11 @@ tripod was lifted).
   the Windows-native COM port + TCP relay — and the Windows Public-profile broadcast
   suppression regressed after a firewall reset; a Profile-Any allow rule does not restore
   reception, only the Private profile does.
+- First synchronized motion capture (`vlp16-imu-move3-2026-12-13`): 38,016 IMU records
+  (0 bad, 0 seq gaps) alongside 987 spins across a 68.7° yaw — the IMU's 39.2°/s rotation
+  peak and the lidar's tracked yaw cross-validate in one session, and the lidar's ±0.8 m
+  Z wobble during rotation (the measured scan-matching weakness) is now paired with the
+  inertial truth that the fusion stage needs to correct it.
 
 ## [0.3.1] — 2026-12-11
 
