@@ -73,6 +73,29 @@ replayed twice via `replay-raw-capture.ts --no-imu-deskew`:
 | tracked yaw path | 399° | **566°** | 1138° (2.85× truth) |
 | tracked yaw net | 1.5° | 0.1° | 0.1° |
 
+**First full house walk, `vlp16-batterywalk3-2026-12-13`** — the fusion stack's first real
+test: ~6 min, 3,740 spins, 57.5 M points, 200k IMU records, the NUC relay on battery over
+WiFi. Deskew coverage 99.87 % (4,644/4,650 spins; the gyro-arrival hold of v0.6.2 made
+the difference on a latency link). A/B against the same journal replayed without deskew:
+
+| metric | gyro truth | deskew+gravity | gravity only |
+|---|---|---|---|
+| pose Z std | — | **1.73 m** | 5.82 m |
+| pose Z range | — | **9.7 m** | 22.8 m (−21 m floor loss) |
+| tracked yaw path | 4,306° | **7,103°** | 10,153° |
+
+Known follow-ups from this walk: the deskew hold pushed the spin queue past its drop
+cap in bursts (~800 of 4,540 spins dropped live — tune the margin/queue depth; the live
+result above is conservative), and net yaw still drifts ~1,000° without loop closure
+(the Point-LIO/optimization phase's job).
+
+| metric | gyro truth | deskew ON | deskew OFF (KISS-ICP only) |
+|---|---|---|---|
+| pose Z range | — | **1.18 m** | 1.72 m |
+| pose Z std | — | **0.178 m** | 0.240 m |
+| tracked yaw path | 399° | **566°** | 1138° (2.85× truth) |
+| tracked yaw net | 1.5° | 0.1° | 0.1° |
+
 Without deskew the tracking noise inflates the traversed rotation 2.85× and
 `analyze-imu-sync.ts` refuses the session outright; with deskew every metric improves and
 the deskew-on replay reproduces the live session bit-for-bit (journal replay is

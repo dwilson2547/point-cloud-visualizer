@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.6.2] — 2026-12-13
+
+The first full house walk (`vlp16-batterywalk3-2026-12-13`: ~6 min, 3,740 spins,
+57.5 M points, 200k IMU records, NUC relay on battery over WiFi) — and the
+gyro-arrival hold that made it possible.
+
+### Fixed
+
+- Spin registration held ~60 ms for gyro arrival skew (capped 150 ms): spins were
+  being registered the instant their last packet arrived, but the gyro covering the
+  spin's tail lands a few ms later on the same link — the coverage check rejected
+  ~half the spins over WiFi (diagnosed per-spin from the journal: windows ended
+  1–7 ms past the newest buffered gyro sample). Walk coverage: 99.87 %.
+
+### Walk results (A/B vs the same journal replayed without deskew)
+
+| metric | gyro truth | deskew+gravity | gravity only |
+|---|---|---|---|
+| pose Z std | — | **1.73 m** | 5.82 m |
+| pose Z range | — | **9.7 m** | 22.8 m (floor loss to −21 m) |
+| tracked yaw path | 4,306° | **7,103°** | 10,153° |
+
+Known follow-ups: the hold pushed the spin queue past its drop cap in bursts (~800 of
+4,540 spins dropped live — the live numbers above are conservative); tune the margin
+or queue depth. Net yaw drift (~1,000° over the walk) remains until loop closure /
+Point-LIO.
+
 ## [0.6.1] — 2026-12-13
 
 The NUC capture relay is born (first long-walk capture host), and the "flaky USB" saga
