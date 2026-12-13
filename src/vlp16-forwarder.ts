@@ -42,6 +42,9 @@ interface Options {
   imuDeskewYawAxis?: 'x' | 'y' | 'z';
   imuDeskewSign?: number;
   imuDeskewOffsetUs?: number;
+  // Gravity alignment (raw_capture.odometry.imu_gravity): accel EMA levels each
+  // spin's frame. Presence enables it.
+  imuGravityTauMs?: number;
 }
 
 function parseArgs(argv: string[]): Options {
@@ -82,6 +85,7 @@ function parseArgs(argv: string[]): Options {
     imuDeskewYawAxis: imuDeskewYawAxis as 'x' | 'y' | 'z' | undefined,
     imuDeskewSign: optional('--imu-deskew-sign'),
     imuDeskewOffsetUs: optional('--imu-deskew-offset-us'),
+    imuGravityTauMs: optional('--imu-gravity-tau-ms'),
   };
 }
 
@@ -106,6 +110,9 @@ function main(): void {
   );
   if (hasDeskew && !hasImu) {
     throw new Error('--imu-deskew-* requires --imu-serial or --imu-tcp');
+  }
+  if (options.imuGravityTauMs !== undefined && !hasImu) {
+    throw new Error('--imu-gravity-tau-ms requires --imu-serial or --imu-tcp');
   }
   if (hasDeskew && !(options.imuDeskewYawAxis && options.imuDeskewSign !== undefined && options.imuDeskewOffsetUs !== undefined)) {
     throw new Error('deskew needs all three: --imu-deskew-yaw-axis, --imu-deskew-sign, --imu-deskew-offset-us');
@@ -239,6 +246,9 @@ function main(): void {
                     offset_us: options.imuDeskewOffsetUs,
                   },
                 }
+              : {}),
+            ...(options.imuGravityTauMs !== undefined
+              ? { imu_gravity: { time_constant_ms: options.imuGravityTauMs } }
               : {}),
           },
         },

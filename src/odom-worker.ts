@@ -17,6 +17,10 @@ export interface OdomPoseResult {
   // True when this spin's within-spin rotation was corrected from IMU gyro data
   // (only meaningful when the worker was configured with imuDeskew).
   imuDeskew: boolean;
+  // True when this spin's frame was levelled to the gravity reference (only
+  // meaningful when the worker was configured with imuGravity and the filter
+  // is warm).
+  imuGravity: boolean;
 }
 
 // Fusion constants for the IMU-assisted deskew (RawCaptureConfig.odometry.imu_deskew).
@@ -24,6 +28,13 @@ export interface ImuDeskewOptions {
   yawAxis?: 'x' | 'y' | 'z';
   sign?: number;
   offsetUs?: number;
+}
+
+// Gravity alignment (RawCaptureConfig.odometry.imu_gravity): an accelerometer EMA
+// levels each spin's frame to the gravity vector before registration. Independent
+// of deskew (accel vs gyro) but shares the same forwarded record stream.
+export interface ImuGravityOptions {
+  timeConstantMs?: number;
 }
 
 export class OdomWorker {
@@ -39,10 +50,12 @@ export class OdomWorker {
     rotation_xyzw: number[];
     deskewed_n: number;
     imu_deskew: boolean;
+    imu_gravity: boolean;
   } | null = null;
   private closed = false;
 
   private readonly imuDeskew: ImuDeskewOptions | null;
+  private readonly imuGravity: ImuGravityOptions | null;
 
   constructor(
     command: string[],
@@ -54,9 +67,13 @@ export class OdomWorker {
       // When set, the worker gets an "imu" block in init and gyro records via
       // sendImu, and disables KISS-ICP's internal deskew (see odom_worker.py).
       imuDeskew?: ImuDeskewOptions;
+      // When set, the worker also gets an "imu_gravity" block in init and accel
+      // records via sendImu; each spin's frame is levelled to the gravity EMA.
+      imuGravity?: ImuGravityOptions;
     },
   ) {
     this.imuDeskew = options.imuDeskew ?? null;
+    this.imuGravity = options.imuGravity ?? null;
     // libuv resolves a relative executable against the CHILD's cwd, not the parent's,
     // so a relative worker path must be absolutised against ours before spawning.
     const executable = command[0].includes('/') ? path.resolve(command[0]) : command[0];
@@ -104,6 +121,7 @@ export class OdomWorker {
               },
             }
           : {}),
+        ...(this.imuGravity ? { imu_gravity: { tau_ms: this.imuGravity.timeConstantMs ?? 1500 } } : {}),
       }) + '\n',
     );
   }
@@ -119,6 +137,10 @@ export class OdomWorker {
   // capture to report per-spin coverage meaningfully).
   get imuDeskewConfigured(): boolean {
     return this.imuDeskew !== null;
+  }
+
+  get imuGravityConfigured(): boolean {
+    return this.imuGravity !== null;
   }
 
   private fail(error: Error): void {
@@ -161,6 +183,7 @@ export class OdomWorker {
               blob.length / 4,
             ),
             imuDeskew: header.imu_deskew,
+            imuGravity: header.imu_gravity,
           });
         }
         continue;
@@ -180,6 +203,7 @@ export class OdomWorker {
         rotation_xyzw?: number[];
         deskewed_n?: number;
         imu_deskew?: boolean;
+        imu_gravity?: boolean;
       };
       if (message.type === 'ready') {
         this.resolveReady?.();
@@ -193,6 +217,7 @@ export class OdomWorker {
           rotation_xyzw: message.rotation_xyzw ?? [0, 0, 0, 1],
           deskewed_n: message.deskewed_n ?? 0,
           imu_deskew: message.imu_deskew ?? false,
+          imu_gravity: message.imu_gravity ?? false,
         };
         this.expectBytes = this.currentHeader.deskewed_n * 12;
         continue;
@@ -248,11 +273,12 @@ export class OdomWorker {
   }
 
   // Forward raw IMU records (already validated whole-record payloads) to the worker.
-  // Fire-and-forget: the worker just buffers gyro samples; stdin FIFO ordering keeps
-  // records that precede a spin ahead of that spin's message.
+  // Fire-and-forget: the worker just buffers gyro/accel samples; stdin FIFO ordering
+  // keeps records that precede a spin ahead of that spin's message. Sent when either
+  // deskew (gyro) or gravity (accel) is configured — the worker picks what it needs.
   sendImu(records: Buffer): void {
     const stdin = this.child.stdin;
-    if (!stdin || this.closed || !this.imuDeskew || records.byteLength === 0) {
+    if (!stdin || this.closed || (!this.imuDeskew && !this.imuGravity) || records.byteLength === 0) {
       return;
     }
     stdin.write(JSON.stringify({ type: 'imu', n: records.byteLength / 20 }) + '\n');

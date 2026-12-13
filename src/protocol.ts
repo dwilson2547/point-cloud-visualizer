@@ -77,6 +77,15 @@ export interface RawCaptureConfig {
       // Clock offset: imu_us = lidar_us + offset_us.
       offset_us?: number;
     };
+    // Gravity alignment: low-pass the accelerometer into a gravity reference and
+    // level each spin's frame to it before registration (fights pitch/roll drift
+    // and Z-wobble, and gives scene labeling a consistent "up"). Independent of
+    // imu_deskew (accel vs gyro); requires raw_capture.imu.
+    imu_gravity?: {
+      // EMA time constant in ms (default 1500 — gravity is the slow reference;
+      // faster constants start tracking hand motion instead of gravity).
+      time_constant_ms?: number;
+    };
   };
   // External IMU carried alongside the packets. When present, binary frames are
   // tagged envelopes and every IMU record is appended to the session's .imu

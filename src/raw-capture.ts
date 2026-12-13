@@ -57,6 +57,7 @@ export class RawCapture {
   imuRecords = 0;
   imuGaps = 0;
   imuDeskewed = 0;
+  imuGravityAligned = 0;
 
   constructor(options: {
     sessionId: string;
@@ -179,8 +180,11 @@ export class RawCapture {
       const deskew = this.worker.imuDeskewConfigured
         ? `, imu deskew ${this.imuDeskewed}/${this.spins} spins`
         : '';
+      const gravity = this.worker.imuGravityConfigured
+        ? `, gravity ${this.imuGravityAligned}/${this.spins} spins`
+        : '';
       console.log(
-        `raw capture ${this.sessionId}: imu ${this.imuRecords} records (${rate}/s), ${this.imuGaps} gaps, ${this.malformedFrames} malformed frames${deskew}`,
+        `raw capture ${this.sessionId}: imu ${this.imuRecords} records (${rate}/s), ${this.imuGaps} gaps, ${this.malformedFrames} malformed frames${deskew}${gravity}`,
       );
       this.imuLastHealthMs = now;
     }
@@ -206,6 +210,9 @@ export class RawCapture {
     });
     if (result.imuDeskew) {
       this.imuDeskewed += 1;
+    }
+    if (result.imuGravity) {
+      this.imuGravityAligned += 1;
     }
     const { payload, bounds } = encodeDeskewed(result.deskewed);
     const count = payload.byteLength / POINT_STRIDE_BYTES;

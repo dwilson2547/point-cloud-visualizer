@@ -621,6 +621,9 @@ function createRawCapture(
   if (config.odometry?.imu_deskew && !config.imu) {
     throw new Error('raw_capture odometry.imu_deskew requires raw_capture.imu');
   }
+  if (config.odometry?.imu_gravity && !config.imu) {
+    throw new Error('raw_capture odometry.imu_gravity requires raw_capture.imu');
+  }
   const calibration = validateWireCalibration(config.calibration?.lasers);
   const odometry = config.odometry ?? {};
   // The raw journal records every received frame losslessly (src/raw-journal.ts)
@@ -642,12 +645,16 @@ function createRawCapture(
         offsetUs: odometry.imu_deskew.offset_us ?? 0,
       }
     : undefined;
+  const imuGravity = config.imu && odometry.imu_gravity
+    ? { timeConstantMs: odometry.imu_gravity.time_constant_ms ?? 1500 }
+    : undefined;
   const worker = new OdomWorker(command, {
     cwd,
     minRange: odometry.min_range ?? RAW_CAPTURE_DEFAULTS.minRange,
     maxRange: odometry.max_range ?? RAW_CAPTURE_DEFAULTS.maxRange,
     voxelSize: odometry.voxel_size,
     ...(imuDeskew ? { imuDeskew } : {}),
+    ...(imuGravity ? { imuGravity } : {}),
   });
   return new RawCapture({
     sessionId: session.sessionId,

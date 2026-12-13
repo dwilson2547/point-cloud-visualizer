@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.6.0] — 2026-12-13
+
+Gravity alignment: the accelerometer joins the fusion path. A device-time-ordered
+EMA (default τ = 1.5 s) produces the gravity reference and each spin's frame is
+levelled to it before registration — "up" becomes session-global instead of
+guessed per scan, and the Phase-4 floor/wall/ceiling labeling gets its vertical
+axis for free.
+
+### Added
+
+- `clients/kiss-icp/pcv_kiss_icp/gravity.py`: GravityAligner (u32-wrap-aware accel
+  EMA, minimal Rodrigues levelling, cold-filter and free-fall fallbacks); composes
+  with gyro deskew (deskew → level → register); pose header reports per-spin
+  `imu_gravity`, health line reports `gravity A/M spins`.
+- `raw_capture.odometry.imu_gravity {time_constant_ms}` (requires `raw_capture.imu`,
+  independent of `imu_deskew`); forwarder `--imu-gravity-tau-ms`;
+  `replay-raw-capture.ts --imu-gravity-tau-ms` injects it into journals captured
+  without (the A/B companion).
+- `measure-deskew-offset.ts --imu-serial <path>`: direct USB CDC source for capture
+  hosts that own the IMU device (the NUC relay), alongside the TCP listener path.
+
+### Verified
+
+- Synthetic through the real worker: 10°/25° tilts reconstruct the world scene to
+  float32 precision (5e-8 m), pure yaw is identity, cold-filter spins pass through
+  raw; direct aligner checks across ±roll/±pitch pass.
+- Live A/B on the `deskew2` journal (1578 spins): all-session pose Z std
+  0.178 → **0.090 m**, range 1.18 → **0.68 m**; the still window costs a touch of
+  roll jitter while the EMA warms (seed-with-average noted as the follow-up).
+
 ## [0.5.2] — 2026-12-13
 
 First gyro-deskew A/B on live data. Capture `vlp16-deskew2-2026-12-13` (157 s, 1578

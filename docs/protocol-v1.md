@@ -181,6 +181,12 @@ is disabled for these sessions; see [`vlp16-moving-odometry.md`](vlp16-moving-od
 Spins whose time window the gyro does not cover are registered raw, and each pose's batch is
 tagged accordingly — the config rides the raw journal, so captures replay identically.
 
+`raw_capture.odometry.imu_gravity` (requires `raw_capture.imu`) opts the session into gravity
+alignment: `{ "time_constant_ms": 1500 }` — an accelerometer EMA levels each spin's frame to
+the gravity vector before registration (independent of `imu_deskew`, composes with it: gyro
+deskew first, then levelling; see [`vlp16-moving-odometry.md`](vlp16-moving-odometry.md)).
+Cold-filter spins register raw with `imu_gravity: false` in the pose header.
+
 IMU record (20 bytes, little-endian — identical on the wire and in the sidecar):
 
 | Offset | Size | Field |

@@ -13,7 +13,11 @@
 //
 // Usage:
 //   npx tsx scripts/measure-deskew-offset.ts [--udp-port 2368] [--imu-port 9870] \
-//     [--yaw-axis z] [--sign 1] [--wait-secs 30] [--quiet]
+//     [--imu-serial /dev/ttyACM0] [--yaw-axis z] [--sign 1] [--wait-secs 30]
+//
+// The IMU source is either --imu-serial (direct USB CDC — the capture host owns the
+// device, e.g. the NUC relay) or the tcp listener (the WSL relay setup, where the
+// Windows serial relay dials in).
 //
 // --yaw-axis/--sign are the rig calibration constants (scripts/analyze-imu-sync.ts);
 // they persist across power cycles — only the offset is per-session. The offset is
@@ -22,12 +26,14 @@
 // not corrupt the session).
 
 import dgram from 'node:dgram';
+import fs from 'node:fs';
 import net from 'node:net';
 import process from 'node:process';
 
 interface Options {
   udpPort: number;
   imuPort: number;
+  imuSerial?: string;
   yawAxis: string;
   sign: number;
   waitSecs: number;
@@ -46,6 +52,7 @@ function parseArgs(argv: string[]): Options {
   return {
     udpPort: number('--udp-port', 2368),
     imuPort: number('--imu-port', 9870),
+    imuSerial: values.get('--imu-serial') || undefined,
     yawAxis: axis,
     sign: number('--sign', 1),
     waitSecs: number('--wait-secs', 30),
@@ -98,27 +105,42 @@ function main(): void {
   udp.bind(options.udpPort);
 
   let imuBuffer = Buffer.alloc(0);
-  const tcp = net.createServer((socket) => {
-    socket.on('data', (chunk: Buffer) => {
-      imuBuffer = Buffer.concat([imuBuffer, chunk]);
-      const phase = findRecordPhase(imuBuffer);
-      if (imu || phase === -1 || imuBuffer.byteLength < phase + 2 * 20) return;
-      imu = { tsUs: imuBuffer.readUInt32LE(phase + 4), wallUs: Date.now() * 1000 };
-      socket.destroy();
-      tcp.close();
-      check();
+  const consume = (chunk: Buffer): void => {
+    imuBuffer = Buffer.concat([imuBuffer, chunk]);
+    const phase = findRecordPhase(imuBuffer);
+    if (imu || phase === -1 || imuBuffer.byteLength < phase + 2 * 20) return;
+    imu = { tsUs: imuBuffer.readUInt32LE(phase + 4), wallUs: Date.now() * 1000 };
+    tcp?.close();
+    check();
+  };
+  let tcp: net.Server | null = null;
+  if (options.imuSerial) {
+    // USB CDC needs no baud configuration; the device file is just a byte pipe
+    // (same approach as the forwarder's --imu-serial path).
+    const stream = fs.createReadStream(options.imuSerial);
+    stream.on('open', () => console.log(`imu source: serial ${options.imuSerial}`));
+    stream.on('data', consume);
+    stream.on('error', (error: Error) => {
+      console.error(`imu serial error: ${error.message}`);
+      process.exit(3);
     });
-  });
-  tcp.on('error', (error: Error) => {
-    console.error(`tcp listen ${options.imuPort} failed: ${error.message} (is the forwarder already running?)`);
-    process.exit(1);
-  });
-  tcp.listen(options.imuPort, '0.0.0.0');
+  } else {
+    tcp = net.createServer((socket) => {
+      socket.on('data', consume);
+    });
+    tcp.on('error', (error: Error) => {
+      console.error(`tcp listen ${options.imuPort} failed: ${error.message} (is the forwarder already running?)`);
+      process.exit(1);
+    });
+    tcp.listen(options.imuPort, '0.0.0.0');
+  }
 
   console.log(
-    `waiting for one sensor packet (udp ${options.udpPort}) and one IMU record (tcp ${options.imuPort})…`,
+    `waiting for one sensor packet (udp ${options.udpPort}) and one IMU record (${options.imuSerial ? `serial ${options.imuSerial}` : `tcp ${options.imuPort}`})…`,
   );
-  console.log('if the IMU relay is stale, (re)start it now: it dials this tool until it exits');
+  if (!options.imuSerial) {
+    console.log('if the IMU relay is stale, (re)start it now: it dials this tool until it exits');
+  }
 
   const deadline = Date.now() + options.waitSecs * 1000;
   const timer = setInterval(() => {

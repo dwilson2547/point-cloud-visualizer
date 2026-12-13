@@ -115,7 +115,10 @@ test('a deskew-configured capture forwards gyro records and spin timing to the w
   const messages = messagesOf(ws);
   createSession(ws, {
     imu: { format: 'bno085_v1' },
-    odometry: { imu_deskew: { yaw_axis: 'z', sign: -1, offset_us: -8_760_000 } },
+    odometry: {
+      imu_deskew: { yaw_axis: 'z', sign: -1, offset_us: -8_760_000 },
+      imu_gravity: { time_constant_ms: 800 },
+    },
   });
   const ack = await messages.nextJson();
   assert.equal(ack.type, 'session_ack');
@@ -142,6 +145,7 @@ test('a deskew-configured capture forwards gyro records and spin timing to the w
   const init = events.find((event) => event.event === 'init');
   assert.ok(init, 'worker saw an init message');
   assert.deepEqual(init.imu, { yaw_axis: 'z', sign: -1, offset_us: -8_760_000 });
+  assert.deepEqual(init.imu_gravity, { tau_ms: 800 });
 
   const imu = events.find((event) => event.event === 'imu');
   assert.ok(imu, 'worker saw an imu message');

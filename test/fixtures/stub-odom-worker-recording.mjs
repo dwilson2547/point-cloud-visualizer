@@ -66,7 +66,13 @@ process.stdin.on('data', (chunk) => {
     const message = JSON.parse(line);
     if (message.type === 'init') {
       initImu = message.imu ?? null;
-      log({ event: 'init', min_range: message.min_range, max_range: message.max_range, imu: initImu });
+      log({
+        event: 'init',
+        min_range: message.min_range,
+        max_range: message.max_range,
+        imu: initImu,
+        imu_gravity: message.imu_gravity ?? null,
+      });
       process.stdout.write(JSON.stringify({ type: 'ready' }) + '\n');
       continue;
     }

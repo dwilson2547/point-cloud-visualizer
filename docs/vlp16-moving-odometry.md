@@ -112,9 +112,19 @@ an IMU record's ts vs wall; the runbook § 3 has the forwarder flags).
    - Constants for this rig (from `vlp16-imu-move3-2026-12-13`): yaw = gyro z, |g| =
      9.687 m/s²; sign and exact offset await a choreographed capture (a
      `raw_capture.odometry.imu_deskew` config is already replayable from the journal).
-3. **Gravity alignment.** Low-pass the accelerometer for the gravity vector; constrain
-   pitch/roll (and therefore Z-drift) instead of letting the scan matcher guess. This is
-   also the input the Phase-4 floor/wall/ceiling labeling needs ("up" for free).
+3. **Gravity alignment — shipped (v0.6.0).** An accelerometer EMA (default
+   τ = 1.5 s) produces the gravity reference; each spin's frame is levelled to it
+   after gyro deskew (`clients/kiss-icp/pcv_kiss_icp/gravity.py`), so "up" is
+   session-global instead of guessed per scan. Config:
+   `raw_capture.odometry.imu_gravity {time_constant_ms}` / forwarder
+   `--imu-gravity-tau-ms` (independent of deskew — accel vs gyro — and composes:
+   deskew first, then levelling). Validated synthetically (10°/25° tilts reconstruct
+   the world scene to float32 precision; cold-filter spins pass through raw with
+   `imu_gravity: false`) and on the `deskew2` journal A/B: all-session pose Z std
+   0.178 → **0.090 m**, range 1.18 → **0.68 m**. Cost during the still window is a
+   touch of roll jitter while the EMA warms (seed the filter with a first-window
+   average when it matters). This is also the input the Phase-4
+   floor/wall/ceiling labeling needs ("up" for free).
 
 The VLP-16's own top-of-spin timestamp jitter and the IMU's wrap-aware `ts_us`/`seq` are the
 two data-quality knobs to watch in the first fused capture.

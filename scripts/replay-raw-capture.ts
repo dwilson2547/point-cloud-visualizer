@@ -32,6 +32,9 @@ export interface ReplayOptions {
   // Strip raw_capture.odometry.imu_deskew from the journal's config: replay the
   // same bytes through KISS-ICP's own deskew instead of the gyro path.
   noImuDeskew?: boolean;
+  // Add raw_capture.odometry.imu_gravity to the journal's config (works on
+  // captures taken without it): the A/B companion for the gravity path.
+  imuGravityTauMs?: number;
 }
 
 export interface ReplayResult {
@@ -60,6 +63,11 @@ export async function replayRawCapture(options: ReplayOptions): Promise<ReplayRe
   if (options.noImuDeskew && rawCapture.odometry && (rawCapture.odometry as Record<string, unknown>).imu_deskew) {
     const odometry = { ...(rawCapture.odometry as Record<string, unknown>) };
     delete odometry.imu_deskew;
+    rawCapture.odometry = odometry;
+  }
+  if (options.imuGravityTauMs !== undefined) {
+    const odometry = { ...((rawCapture.odometry as Record<string, unknown>) ?? {}) };
+    odometry.imu_gravity = { time_constant_ms: options.imuGravityTauMs };
     rawCapture.odometry = odometry;
   }
   const ws = new WebSocket(options.serverUrl, { perMessageDeflate: false });
@@ -179,6 +187,7 @@ function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
     replaySessionId: values.get('--replay-session-id') ?? `${sessionId}-replay`,
     speed: values.get('--speed') ? Number(values.get('--speed')) : 1,
     noImuDeskew: argv.includes('--no-imu-deskew'),
+    ...(values.get('--imu-gravity-tau-ms') ? { imuGravityTauMs: Number(values.get('--imu-gravity-tau-ms')) } : {}),
     ...(workerCommand ? { workerCommand: [process.execPath, workerCommand] } : {}),
   };
 }
