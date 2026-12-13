@@ -27,6 +27,7 @@
 
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import net from 'node:net';
 import process from 'node:process';
 
@@ -116,7 +117,18 @@ function main(): void {
   let tcp: net.Server | null = null;
   if (options.imuSerial) {
     // USB CDC needs no baud configuration; the device file is just a byte pipe
-    // (same approach as the forwarder's --imu-serial path).
+    // (same approach as the forwarder's --imu-serial path) — but the tty's
+    // default termios has IXON on, which swallows 0x13/0x11 bytes in the binary
+    // stream (input pauses, records tear). Raw mode first, always.
+    if (process.platform !== 'win32') {
+      try {
+        execFileSync('stty', ['-F', options.imuSerial, 'raw', '-echo', '-ixon', '-ixoff'], {
+          stdio: 'ignore',
+        });
+      } catch (error) {
+        console.error(`imu serial: could not set raw termios (${(error as Error).message}) — continuing`);
+      }
+    }
     const stream = fs.createReadStream(options.imuSerial);
     stream.on('open', () => console.log(`imu source: serial ${options.imuSerial}`));
     stream.on('data', consume);

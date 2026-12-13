@@ -209,13 +209,14 @@ void serviceImu() {
 }
 
 void setup() {
-  // Compile with CDCOnBoot=cdc so the stream rides the tinyusb software CDC
-  // (Serial = USBCDC, PID 303a:822b, real ring buffers + backpressure). The S3's
-  // default "USB Serial/JTAG" ROM block (303a:1001) has a tiny no-flow-control
-  // FIFO: Windows usbser drains it cleanly, but Linux cdc_acm's lazier polling
-  // overflows it — silent byte drops that tear the 20-byte record stream (seen
-  // live on a Skull Canyon NUC across three ports and two kernels; also the real
-  // cause of the 0.4.0-era "usbipd CDC corruption").
+  // Serial rides the tinyusb software CDC when built with usb_mode=0
+  // (see firmware README: --build-property "build.usb_mode=0"), which adds real
+  // ring buffers and backpressure over the S3's ROM "USB Serial/JTAG" block.
+  // Hosts MUST read the port with raw termios (`stty -F <dev> raw -echo -ixon`):
+  // the default IXON software flow control treats 0x13/0x11 bytes in the binary
+  // stream as XOFF/XON — input pauses and records tear. That tty bug, not USB
+  // transport, was the cause of every "corrupt Linux serial" symptom on this rig
+  // (NUC relay, and the 0.4.0-era "usbipd CDC corruption" — usbipd was innocent).
   Serial.begin(115200);
   tryInitImu();
 }

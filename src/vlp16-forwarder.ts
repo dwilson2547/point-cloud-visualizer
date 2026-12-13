@@ -16,6 +16,7 @@
 
 import fs from 'node:fs';
 import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import process from 'node:process';
 import { WebSocket } from 'ws';
@@ -210,6 +211,19 @@ function main(): void {
     }
     if (options.imuSerial) {
       // USB CDC needs no baud configuration; the device file is just a byte pipe.
+      // The tty's default termios is NOT raw: IXON software flow control treats
+      // 0x13/0x11 bytes in the binary stream as XOFF/XON — input pauses and bytes
+      // drop wholesale (the "garbled Linux serial" trap; it also retroactively
+      // explains the 0.4.0-era "usbipd CDC corruption"). Raw mode first, always.
+      if (process.platform !== 'win32') {
+        try {
+          execFileSync('stty', ['-F', options.imuSerial, 'raw', '-echo', '-ixon', '-ixoff'], {
+            stdio: 'ignore',
+          });
+        } catch (error) {
+          console.error(`imu serial: could not set raw termios (${(error as Error).message}) — continuing`);
+        }
+      }
       const stream = fs.createReadStream(options.imuSerial);
       stream.on('open', () => console.log(`imu source: serial ${options.imuSerial}`));
       stream.on('data', (chunk) => onImuChunk(chunk as Buffer));
