@@ -46,6 +46,29 @@ tripod was lifted).
   Z wobble during rotation (the measured scan-matching weakness) is now paired with the
   inertial truth that the fusion stage needs to correct it.
 
+## [0.4.1] — 2026-12-13
+
+Fusion tooling, phase 1: the offline development loop for IMU-assisted KISS-ICP. The
+rig's constants now come from data (`scripts/analyze-imu-sync.ts`), and every capture
+taken from now on is re-runnable without the sensor.
+
+### Added
+
+- `scripts/analyze-imu-sync.ts`: yaw-axis (integral excursion — the robust call over
+  masked correlation, which locked a spurious axis on the short motion window),
+  sign, wall↔device clock lag, gyro bias and the gravity vector from a capture's
+  `.imu` sidecar + batch log. Run on the first motion capture: yaw = gyro z,
+  correlation 0.411 at −8.76 s, |g| = 9.687 m/s² — and it quantified the fusion
+  motivation: KISS-ICP's tracked yaw (+57.8°) diverged from the gyro's integrated
+  rotation (−23.9°) during fast mixed motion.
+- Raw capture journaling (`src/raw-journal.ts`): every frame a raw connection
+  receives is recorded losslessly to `<session>.raw` with its create_session config.
+- `scripts/replay-raw-capture.ts`: streams a journal through the raw inlet paced by
+  its recorded stamps (speed factor, worker override) — a capture re-runs against
+  new odometry/fusion code offline, and this is the basis of capture playback.
+  Verified end-to-end: a journaled capture replayed at 20× produces an identical
+  session (same batches and points, its own journal and `.imu` sidecar).
+
 ## [0.3.1] — 2026-12-11
 
 Walker shell (`SELF_MIN_RANGE_M`): points closer to the batch pose than the shell radius never

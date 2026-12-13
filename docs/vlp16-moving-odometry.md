@@ -68,7 +68,22 @@ one session). Nothing consumes the sidecar yet. The next stage, in order of valu
    100°/s is 0.5°.
 2. **Gyro deskew.** Rotate each point within a spin by the integrated gyro from its own
    timestamp, in the worker, before registration. This replaces KISS-ICP's
-   scan-matching-derived deskew with an independent measurement.
+   scan-matching-derived deskew with an independent measurement. Implementation
+   notes:
+   - The pipe gains `{"type":"imu","n":K}` + K×20 raw record frames; the worker buffers
+     gyro samples (device µs) and deskews each spin before registration.
+   - The offset convention: `imu_us = lidar_us + offset_us`, calibrated from
+     `scripts/analyze-imu-sync.ts` output; config rides `raw_capture.odometry.imu`
+     (yaw axis, sign, offset).
+   - **Open question to settle first:** KISS-ICP's `register_frame` deskews internally
+     from normalized timestamps and the previous spin's motion estimate
+     (`preprocess(frame, timestamps, last_delta)`). After IMU deskew, that estimate
+     must be neutralized (empirically determine what timestamp input yields no
+     compensation — or pre-deskew into a frame where `last_delta`'s yaw term is
+     factored out) or it will double-correct. Validate with a synthetic constant-rate
+     rotation before touching the fused path.
+   - Constants for this rig (from `vlp16-imu-move3-2026-12-13`): yaw = gyro z, |g| =
+     9.687 m/s²; sign and exact offset await a choreographed capture.
 3. **Gravity alignment.** Low-pass the accelerometer for the gravity vector; constrain
    pitch/roll (and therefore Z-drift) instead of letting the scan matcher guess. This is
    also the input the Phase-4 floor/wall/ceiling labeling needs ("up" for free).
