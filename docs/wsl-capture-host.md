@@ -92,16 +92,24 @@ npm run forward:vlp16 -- \
   --imu-tcp 0.0.0.0:9870
 ```
 
-With IMU-assisted deskew additionally on (constants from
-`scripts/analyze-imu-sync.ts`; all three flags together, IMU source required):
+With IMU-assisted deskew additionally on — **re-measure the clock offset first,
+every session** (both clocks reset independently and the ESP32's u32 counter wraps
+~every 71.6 min; the tool sniffs one packet and one IMU record against wall time and
+prints the flags). Run it before the forwarder, and restart the IMU relay after it
+prints "waiting" (the relay dials the tool's listener):
 
 ```bash
+npx tsx scripts/measure-deskew-offset.ts          # prints the three flags below
+
 npm run forward:vlp16 -- \
   --session-id vlp16-deskew-$(date +%F) \
   --calibration-file vlp16-calibration.json \
   --imu-tcp 0.0.0.0:9870 \
-  --imu-deskew-yaw-axis z --imu-deskew-sign -1 --imu-deskew-offset-us -8760000
+  --imu-deskew-yaw-axis z --imu-deskew-sign 1 --imu-deskew-offset-us <from-the-tool>
 ```
+
+The `--yaw-axis`/`--sign` rig constants persist across power cycles (from
+`scripts/analyze-imu-sync.ts`); only the offset is per-session.
 
 Every capture is journaled losslessly (`<session>.raw`), so sessions replay offline
 (`scripts/replay-raw-capture.ts`) — deskew constants can be re-tuned without the
