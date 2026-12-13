@@ -1,0 +1,191 @@
+// Replay a raw capture journal through the server's raw inlet — the offline
+// development loop for odometry/fusion changes (docs/vlp16-moving-odometry.md):
+// a journaled capture (src/raw-journal.ts) is re-run exactly as the live
+// forwarder ran it, without the sensor, so new deskew/alignment code can be
+// validated against the same bytes repeatedly.
+//
+// Usage:
+//   npx tsx scripts/replay-raw-capture.ts --session-id <id> [--data-dir data] \
+//     [--replay-session-id <id>] [--server-url ws://localhost:8080/ws/ingest] \
+//     [--speed 1] [--worker-command <path>]
+//
+// Frames are paced by their recorded wall-clock stamps (÷ speed); the
+// create_session block is rebuilt from the journal header, so the replay speaks
+// the same framing (tagged/bare) and odometry options as the original
+// connection. `--worker-command` overrides the odometry worker for tests or
+// experimental fusion builds.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import { WebSocket } from 'ws';
+
+import { readRawJournal } from '../src/raw-journal.js';
+
+export interface ReplayOptions {
+  journalPath: string;
+  serverUrl: string;
+  replaySessionId: string;
+  speed: number;
+  workerCommand?: string[];
+}
+
+export interface ReplayResult {
+  frames: number;
+  spinsAcked: number;
+  wallSeconds: number;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+export async function replayRawCapture(options: ReplayOptions): Promise<ReplayResult> {
+  const journal = readRawJournal(options.journalPath);
+  if (journal.truncatedBytes > 0) {
+    console.warn(`journal had ${journal.truncatedBytes} discarded tail/corrupt bytes`);
+  }
+  if (journal.frames.length === 0) {
+    throw new Error('journal contains no frames');
+  }
+  const rawCapture = { ...(journal.header.create_raw_capture as Record<string, unknown>) };
+  if (options.workerCommand) {
+    rawCapture.odometry = {
+      ...((rawCapture.odometry as Record<string, unknown>) ?? {}),
+      worker_command: options.workerCommand,
+    };
+  }
+  const ws = new WebSocket(options.serverUrl, { perMessageDeflate: false });
+  ws.binaryType = 'nodebuffer';
+  const started = Date.now();
+  let spinsAcked = 0;
+  let lastSequence = 0;
+
+  await new Promise<void>((resolve, reject) => {
+    ws.once('error', (error: Error) => reject(error));
+    ws.once('open', () => {
+      ws.send(
+        JSON.stringify({
+          type: 'create_session',
+          protocol_version: 1,
+          session_id: options.replaySessionId,
+          publisher_id: 'raw-replay',
+          started_at: new Date().toISOString(),
+          frame_id: 'raw_replay',
+          units: 'meters',
+          raw_capture: rawCapture as never,
+        }),
+      );
+      ws.on('message', (data: Buffer, isBinary: boolean) => {
+        if (isBinary) return;
+        const message = JSON.parse(data.toString()) as {
+          type: string;
+          sequence?: number;
+          server_sequence?: number;
+          message?: string;
+        };
+        if (message.type === 'session_ack') {
+          lastSequence = message.server_sequence ?? 0;
+          resolve();
+        } else if (message.type === 'point_batch_ack') {
+          spinsAcked += 1;
+          if (typeof message.sequence === 'number') {
+            lastSequence = message.sequence;
+          }
+        } else if (message.type === 'error') {
+          reject(new Error(`server error: ${message.message}`));
+        }
+      });
+    });
+    ws.once('close', () => reject(new Error('server closed the connection before ack')));
+  });
+
+  let lastWallUs = journal.frames[0].wallUs;
+  for (const frame of journal.frames) {
+    const deltaUs = Math.max(0, frame.wallUs - lastWallUs);
+    lastWallUs = frame.wallUs;
+    const delayMs = deltaUs / 1000 / options.speed;
+    if (delayMs > 0.5) {
+      await sleep(delayMs);
+    }
+    if (ws.readyState !== WebSocket.OPEN) {
+      throw new Error('connection lost during replay');
+    }
+    ws.send(frame.payload, { binary: true });
+  }
+
+  // Let the server drain in-flight spins, then close authoritatively.
+  await new Promise<void>((resolve) => {
+    ws.send(
+      JSON.stringify({
+        type: 'close_session',
+        session_id: options.replaySessionId,
+        publisher_id: 'raw-replay',
+        sequence: lastSequence + 1,
+      }),
+    );
+    const drain = (): void => {
+      if (spinsAckedKnownStable()) {
+        ws.close();
+        resolve();
+      } else {
+        setTimeout(drain, 100);
+      }
+    };
+    let acksSeen = spinsAcked;
+    const spinsAckedKnownStable = (): boolean => {
+      if (ws.readyState !== WebSocket.OPEN) {
+        return true;
+      }
+      if (spinsAcked === acksSeen) {
+        return true;
+      }
+      acksSeen = spinsAcked;
+      return false;
+    };
+    setTimeout(drain, 400);
+  });
+
+  return {
+    frames: journal.frames.length,
+    spinsAcked,
+    wallSeconds: (Date.now() - started) / 1000,
+  };
+}
+
+function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
+  const values = new Map<string, string>();
+  for (let i = 0; i < argv.length; i += 2) {
+    values.set(argv[i], argv[i + 1] ?? '');
+  }
+  const sessionId = values.get('--session-id');
+  if (!sessionId) {
+    throw new Error(
+      'usage: replay-raw-capture.ts --session-id <id> [--data-dir data] [--replay-session-id <id>] [--server-url <url>] [--speed 1] [--worker-command <path>]',
+    );
+  }
+  const dataDir = values.get('--data-dir') ?? 'data';
+  const workerCommand = values.get('--worker-command');
+  return {
+    journalPath: path.join(dataDir, 'log', `${sessionId}.raw`),
+    serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
+    replaySessionId: values.get('--replay-session-id') ?? `${sessionId}-replay`,
+    speed: values.get('--speed') ? Number(values.get('--speed')) : 1,
+    ...(workerCommand ? { workerCommand: [process.execPath, workerCommand] } : {}),
+  };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join('scripts', 'replay-raw-capture.ts'))) {
+  const options = parseArgs(process.argv.slice(2));
+  if (!fs.existsSync(options.journalPath)) {
+    throw new Error(`no journal at ${options.journalPath}`);
+  }
+  replayRawCapture(options)
+    .then((result) => {
+      console.log(
+        `replayed ${result.frames} frames -> ${result.spinsAcked} spins acked in ${result.wallSeconds.toFixed(1)}s (session ${options.replaySessionId})`,
+      );
+    })
+    .catch((error: Error) => {
+      console.error(error.message);
+      process.exit(1);
+    });
+}

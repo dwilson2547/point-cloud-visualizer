@@ -950,6 +950,12 @@ export class ChunkStore {
     return path.join(this.logsDir, `${sessionId}.imu`);
   }
 
+  // Raw capture journal for raw-capture connections (src/raw-journal.ts): the
+  // lossless frame record that makes a capture replayable offline.
+  sessionRawJournalPath(sessionId: string): string {
+    return path.join(this.logsDir, `${sessionId}.raw`);
+  }
+
   private correctionMap(sessionId: string): PoseCorrectionMap | null {
     let map = this.corrections.get(sessionId);
     if (map === undefined) {

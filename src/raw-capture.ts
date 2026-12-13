@@ -2,6 +2,7 @@ import type { LaserCalibration } from './vlp32-calibration.js';
 import { SpinAssembler, type Spin } from './spin-assembler.js';
 import { OdomWorker } from './odom-worker.js';
 import { ImuLogWriter, decodeImuRecord } from './imu-log.js';
+import type { RawJournalWriter } from './raw-journal.js';
 import type { Pose, PointBatchHeaderMessage, PoseUpdateMessage } from './protocol.js';
 import {
   POINT_FORMAT,
@@ -67,6 +68,11 @@ export class RawCapture {
     // When set, binary frames are tagged envelopes and IMU records go to this
     // sidecar (the server passes chunkStore.sessionImuLogPath(sessionId)).
     imuLogPath?: string;
+    // When set, the connection's raw capture journal (src/raw-journal.ts): every
+    // received frame is recorded losslessly for offline replay (the server passes
+    // chunkStore.sessionRawJournalPath(sessionId) with a header built from the
+    // create_session raw_capture block).
+    journal?: RawJournalWriter;
   }) {
     this.sessionId = options.sessionId;
     this.publisherId = options.publisherId;
@@ -75,12 +81,17 @@ export class RawCapture {
     this.assembler = new SpinAssembler(options.calibration, options.minimumPoints);
     this.worker = options.worker;
     this.imuLog = options.imuLogPath ? new ImuLogWriter(options.imuLogPath) : null;
+    this.journal = options.journal ?? null;
     this.worker.ready().catch((error: Error) => this.hooks.fail(error.message));
   }
 
+  private readonly journal: RawJournalWriter | null;
+
   // Entry point for every binary frame on the connection (server.ts). Tagged when
-  // an IMU stream was declared, bare packets otherwise.
+  // an IMU stream was declared, bare packets otherwise. Everything is journaled
+  // as received before routing — the replay must see exactly what the live path saw.
   addFrame(frame: Buffer): void {
+    this.journal?.writeFrame(frame, Date.now() * 1000);
     if (!this.imuLog) {
       this.addPacket(frame);
       return;
@@ -172,6 +183,7 @@ export class RawCapture {
   close(): void {
     this.worker.close();
     this.imuLog?.close();
+    this.journal?.close();
   }
 
   // Resolves when every already-queued spin has been published. The close path

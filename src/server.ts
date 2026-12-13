@@ -32,6 +32,7 @@ import { IggyConsumer } from './iggy-consumer.js';
 import type { LogRecord } from './batch-log.js';
 import type { CreateSessionMessage } from './protocol.js';
 import { RAW_IMU_FORMAT } from './protocol.js';
+import { RawJournalWriter } from './raw-journal.js';
 import { RawCapture, RAW_CAPTURE_DEFAULTS } from './raw-capture.js';
 import { OdomWorker } from './odom-worker.js';
 import type { LaserCalibration } from './vlp32-calibration.js';
@@ -619,6 +620,12 @@ function createRawCapture(
   }
   const calibration = validateWireCalibration(config.calibration?.lasers);
   const odometry = config.odometry ?? {};
+  // The raw journal records every received frame losslessly (src/raw-journal.ts)
+  // so the capture can be replayed offline (scripts/replay-raw-capture.ts).
+  const journal = new RawJournalWriter(chunkStore.sessionRawJournalPath(session.sessionId), {
+    create_raw_capture: config as unknown as Record<string, unknown>,
+    tagged: Boolean(config.imu),
+  });
   const command =
     odometry.worker_command ??
     [process.env.ODOM_WORKER_PYTHON ?? 'clients/kiss-icp/.venv/bin/python', '-m', 'pcv_kiss_icp.odom_worker'];
@@ -637,6 +644,7 @@ function createRawCapture(
     minimumPoints: odometry.minimum_points ?? RAW_CAPTURE_DEFAULTS.minimumPoints,
     worker,
     ...(config.imu ? { imuLogPath: chunkStore.sessionImuLogPath(session.sessionId) } : {}),
+    journal,
     hooks: {
       applyPose: (message) => {
         const updated = sessionStore.applyPoseUpdate(message);
