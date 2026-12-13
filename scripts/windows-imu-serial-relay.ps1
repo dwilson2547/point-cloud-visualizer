@@ -46,6 +46,10 @@ $serial = New-Object System.IO.Ports.SerialPort($ComPort, 115200)
 $serial.ReadBufferSize = 1048576
 $serial.DtrEnable = $true   # some CDC firmwares only stream once DTR is asserted
 $serial.Open()
+$serial.DiscardInBuffer()   # drop pre-connect bytes so the stream starts fresh
+                              # (the forwarder still resyncs the record phase on
+                              #  connect — src/vlp16-forwarder.ts — so a partial
+                              #  first record is handled even if the buffer refills)
 
 $client = New-Object System.Net.Sockets.TcpClient
 $client.NoDelay = $true

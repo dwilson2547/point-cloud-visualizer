@@ -189,7 +189,9 @@ autodetected on.
 
 The forwarder takes `--imu-serial <path>` (USB CDC device, e.g. `/dev/ttyACM0` — no baud
 needed) or `--imu-tcp <host:port>` (it listens; on the WSL2 NAT setup
-`scripts/windows-imu-serial-relay.ps1` bridges the Windows COM port into it).
+`scripts/windows-imu-serial-relay.ps1` bridges the Windows COM port into it). Because a
+source can open mid-record, the forwarder resyncs the record phase on connect before
+forwarding whole records; the server validates only record-multiple frame lengths.
 
 ### `session_ack`
 

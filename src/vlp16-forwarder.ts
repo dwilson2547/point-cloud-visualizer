@@ -83,16 +83,59 @@ function main(): void {
   let closing = false;
   const hasImu = Boolean(options.imuSerial || options.imuTcp);
 
-  // IMU stream: chunks from the device are arbitrary; hold back a remainder so
-  // only whole 20-byte records ever cross the wire.
+  // IMU stream: the device-side source can open mid-record (the Windows serial
+  // relay attaches to an already-streaming CDC port), so every connect starts at
+  // an unknown byte phase. Resync before forwarding: scan the phase 0-19 for a
+  // run of structurally valid consecutive records (kind 1-3, flags ≤3, seq +1,
+  // finite floats), then forward whole records from that boundary on.
   let imuRemainder: Buffer = Buffer.alloc(0);
+  let imuSynced = false;
+
+  function validRecordAt(buffer: Buffer, offset: number): boolean {
+    const kind = buffer[offset];
+    if (kind < 1 || kind > 3 || buffer[offset + 1] > 3) return false;
+    if (
+      !Number.isFinite(buffer.readFloatLE(offset + 8)) ||
+      !Number.isFinite(buffer.readFloatLE(offset + 12)) ||
+      !Number.isFinite(buffer.readFloatLE(offset + 16))
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function resyncImu(): void {
+    // Need at least two candidate records to validate seq continuity.
+    while (imuRemainder.byteLength >= 2 * IMU_RECORD_BYTES) {
+      for (let phase = 0; phase < IMU_RECORD_BYTES; phase += 1) {
+        if (
+          validRecordAt(imuRemainder, phase) &&
+          validRecordAt(imuRemainder, phase + IMU_RECORD_BYTES) &&
+          imuRemainder.readUInt16LE(phase + 2) ===
+            ((imuRemainder.readUInt16LE(phase + IMU_RECORD_BYTES + 2) - 1) & 0xffff)
+        ) {
+          imuRemainder = imuRemainder.subarray(phase);
+          imuSynced = true;
+          return;
+        }
+      }
+      // No phase matched: drop all but a tail that can still complete a record.
+      imuRemainder = imuRemainder.subarray(imuRemainder.byteLength - IMU_RECORD_BYTES);
+    }
+  }
+
   function onImuChunk(chunk: Buffer): void {
     if (ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    imuRemainder = imuRemainder.byteLength
-      ? Buffer.concat([imuRemainder, chunk])
-      : Buffer.from(chunk);
+    imuRemainder = Buffer.concat([imuRemainder, chunk]);
+    if (!imuSynced) {
+      resyncImu();
+      if (!imuSynced) {
+        return;
+      }
+      console.log('imu source: record stream synced');
+    }
     const whole = imuRemainder.byteLength - (imuRemainder.byteLength % IMU_RECORD_BYTES);
     if (whole === 0) {
       return;

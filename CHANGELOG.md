@@ -28,9 +28,18 @@ tripod was lifted).
 - `src/imu-log.ts`: versioned `.imu` sidecar (16-byte header + 20-byte records),
   writer with batched flushes and a full reader.
 - Forwarder `--imu-serial` / `--imu-tcp` IMU sources (whole-record framing; the capture
-  host listens for the Windows relay to dial in).
+  host listens for the Windows relay to dial in), with connect-time record-phase resync
+  (the source can open mid-record; the forwarder scans for a valid consecutive-record run
+  before forwarding, so the sidecar starts at a record boundary).
 - `scripts/windows-imu-serial-relay.ps1`: COM→TCP bridge for the WSL2 NAT setup,
-  mirroring the UDP relay.
+  mirroring the UDP relay; stale-buffer discard on open.
+- First synchronized captures, verified live: 92 s with 579 spins acked (8.6 M points)
+  and 22,079 IMU records at 0.005 % loss over the relay path, gravity 9.68 m/s² on a
+  stationary rig. Two transport issues recorded on the way: usbipd's CDC path corrupts
+  the byte stream under concurrent load (vhci_hcd -ECONNRESET flood) — the IMU now rides
+  the Windows-native COM port + TCP relay — and the Windows Public-profile broadcast
+  suppression regressed after a firewall reset; a Profile-Any allow rule does not restore
+  reception, only the Private profile does.
 
 ## [0.3.1] — 2026-12-11
 
