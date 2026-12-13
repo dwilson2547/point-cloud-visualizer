@@ -28,6 +28,15 @@ const MAX_QUEUED_SPINS = 20;
 const IMU_HEALTH_INTERVAL_MS = 10_000;
 const SEQ_MODULUS = 0x1_0000;
 const SEQ_GAP_CEILING = 0x8000; // a "gap" larger than this is a wrap artifact, not a drop
+// Gyro records covering a spin's tail arrive AFTER the packets that completed the
+// spin (same link, a few ms of arrival skew — worse over WiFi). Hold each spin
+// this long before registration so the worker's gyro buffer covers its window;
+// the cap bounds the hold when the IMU stream is dead (the spin then falls back
+// to raw registration, reported in the health line).
+const DESKEW_IMU_ARRIVAL_MARGIN_MS = 60;
+const DESKEW_IMU_ARRIVAL_CAP_MS = 150;
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface RawCaptureHooks {
   // sessionStore.applyPoseUpdate (+ the storage sync the WS path performs)
@@ -51,6 +60,7 @@ export class RawCapture {
   private readonly imuLog: ImuLogWriter | null;
   private imuLastSeq: number | null = null;
   private imuLastHealthMs = 0;
+  private imuLastWallMs = 0; // wall time of the last IMU payload (drives the deskew hold)
   malformedPackets = 0;
   malformedFrames = 0;
   spins = 0;
@@ -168,6 +178,7 @@ export class RawCapture {
     this.imuLog?.append(payload);
     // Gyro samples for the configured deskew path (no-op when not configured).
     this.worker.sendImu(payload);
+    this.imuLastWallMs = Date.now();
     const now = Date.now();
     if (this.imuLastHealthMs === 0) {
       // Baseline for the rate estimate; the first health line comes 10 s in.
@@ -204,6 +215,15 @@ export class RawCapture {
   }
 
   private async publishSpin(spin: Spin): Promise<void> {
+    // With gyro deskew configured, give the IMU stream time to cover the spin's
+    // tail (see DESKEW_IMU_ARRIVAL_MARGIN_MS) before the worker integrates.
+    if (this.worker.imuDeskewConfigured && this.imuLastWallMs > 0) {
+      const target = Date.now() + DESKEW_IMU_ARRIVAL_MARGIN_MS;
+      const cap = target - DESKEW_IMU_ARRIVAL_MARGIN_MS + DESKEW_IMU_ARRIVAL_CAP_MS;
+      while (this.imuLastWallMs < target && Date.now() < cap) {
+        await sleep(10);
+      }
+    }
     const result = await this.worker.registerSpin(spin.points, spin.timestamps, {
       t0Us: spin.timestampUs,
       durationUs: spin.durationUs,
