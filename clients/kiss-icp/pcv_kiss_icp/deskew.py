@@ -49,7 +49,8 @@ class GyroDeskewer:
         self._sign = float(sign)
         self._offset_us = float(offset_us)
         self._times: list[float] = []  # raw u32 µs, arrival order
-        self._rates: list[float] = []  # yaw-axis gyro, rad/s
+        self._rates: list[float] = []  # yaw-axis gyro, rad/s (deskew)
+        self._all_rates: list[tuple[float, float, float]] = []  # full 3-axis (estimator prior)
 
     @property
     def buffered(self) -> int:
@@ -64,10 +65,18 @@ class GyroDeskewer:
             return
         self._times.extend(float(t) for t in gyro["ts_us"])
         self._rates.extend(float(r) for r in gyro["xyz"[self._axis]])
+        # The full 3-axis rates: all axes share the calibrated sign (the right-handed
+        # BNO085 frame matches the lidar frame — the yaw calibration pins z, and x/y
+        # follow from the rigid, axis-aligned mount).
+        self._all_rates.extend(
+            (self._sign * float(r[0]), self._sign * float(r[1]), self._sign * float(r[2]))
+            for r in zip(gyro["x"], gyro["y"], gyro["z"])
+        )
         excess = len(self._times) - _MAX_BUFFERED_RECORDS
         if excess > 0:
             del self._times[:excess]
             del self._rates[:excess]
+            del self._all_rates[:excess]
 
     # Returns the rotation-corrected points (spin-start frame), or None when the
     # buffered gyro does not cover the spin's time window (or the window is empty).
@@ -129,3 +138,40 @@ class GyroDeskewer:
         corrected[:, 0] = x * cos_t - y * sin_t
         corrected[:, 1] = x * sin_t + y * cos_t
         return corrected
+
+    # Rotation accumulated between two absolute sensor-clock times (µs), in the
+    # body frame of the first time — the IMU-propagated prior the estimator uses
+    # between spins. Full 3-axis strapdown integral (handheld rigs tilt, not just
+    # yaw); the rotation vector is integrated with the trapezoid rule, accurate
+    # for the per-spin windows (~100 ms, a few degrees) this serves.
+    # Returns a rotation vector (rad), or None when the gyro does not cover the
+    # window (caller falls back to the constant-velocity prior).
+    def rotation_between(self, t_a_us: float, t_b_us: float) -> np.ndarray | None:
+        if t_b_us <= t_a_us or len(self._times) < 2:
+            return None
+        raw = np.asarray(self._times, dtype=np.float64)
+        rates = np.asarray(self._all_rates, dtype=np.float64)
+        steps_us = np.diff(raw) % _TS_MODULUS
+        unwrapped = np.empty_like(raw)
+        unwrapped[0] = 0.0
+        np.cumsum(steps_us, out=unwrapped[1:])
+
+        a = (t_a_us + self._offset_us - raw[0]) % _TS_MODULUS
+        b = (t_b_us + self._offset_us - raw[0]) % _TS_MODULUS
+        a = a - _TS_MODULUS if a > _TS_MODULUS / 2 else a
+        b = b - _TS_MODULUS if b > _TS_MODULUS / 2 else b
+        if a < 0 or b > unwrapped[-1]:
+            return None
+
+        # Per-sample trapezoid integrals of all three axes over the unwrapped clock.
+        dt = steps_us / 1e6
+        integral = np.empty((len(raw), 3), dtype=np.float64)
+        integral[0] = 0.0
+        np.cumsum(
+            0.5 * (rates[:-1] + rates[1:]) * dt[:, None],
+            axis=0,
+            out=integral[1:],
+        )
+        ia = np.array([np.interp(a, unwrapped, integral[:, k]) for k in range(3)])
+        ib = np.array([np.interp(b, unwrapped, integral[:, k]) for k in range(3)])
+        return ib - ia

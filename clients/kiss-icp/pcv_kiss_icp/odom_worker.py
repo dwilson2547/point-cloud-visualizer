@@ -42,6 +42,7 @@ import numpy as np
 
 from .deskew import IMU_RECORD_BYTES, GyroDeskewer
 from .gravity import GravityAligner
+from .imu_prior import register_frame_with_prior, rodrigues
 from .publisher import matrix_to_pose
 
 
@@ -70,6 +71,10 @@ def main() -> None:
     odometry: KissICP | None = None
     deskewer: GyroDeskewer | None = None
     aligner: GravityAligner | None = None
+    prior_enabled = False
+    gate_angle_deg = 20.0
+    gate_translation_m = 0.5
+    prev_spin_end_us: float | None = None
 
     while True:
         try:
@@ -97,6 +102,13 @@ def main() -> None:
                 )
             else:
                 deskewer = None
+            if imu:
+                # The gyro integral between spin ends becomes the ICP prior, and
+                # gross ICP corrections are rejected (coast on the prediction) —
+                # the divergence guard KISS-ICP's stock pipeline lacks.
+                prior_enabled = True
+                gate_angle_deg = float(imu.get("gate_angle_deg", 20.0))
+                gate_translation_m = float(imu.get("gate_translation_m", 0.5))
             gravity = message.get("imu_gravity")
             aligner = (
                 GravityAligner(tau_ms=float(gravity.get("tau_ms", 1500.0))) if gravity else None
@@ -141,19 +153,47 @@ def main() -> None:
                 if aligned is not None:
                     frame = aligned
                     imu_gravity = True
-            deskewed, _ = odometry.register_frame(frame, timestamps.astype(np.float64))
+            # IMU-propagated prior: rotation from the gyro integral between the
+            # previous and current spin ends; translation carried from the last
+            # accepted motion. Falls back to KISS-ICP's constant velocity when the
+            # gyro does not cover the window.
+            gated = False
+            if prior_enabled and odometry is not None:
+                spin_end_us = float(message.get("t0_us", 0.0)) + float(message.get("duration_us", 0.0))
+                rotation = (
+                    deskewer.rotation_between(prev_spin_end_us, spin_end_us)
+                    if deskewer is not None and prev_spin_end_us is not None
+                    else None
+                )
+                imu_delta = None
+                if rotation is not None:
+                    imu_delta = np.eye(4)
+                    imu_delta[:3, :3] = rodrigues(rotation)
+                    imu_delta[:3, 3] = odometry.last_delta[:3, 3]
+                frame, _, gated = register_frame_with_prior(
+                    odometry,
+                    frame,
+                    timestamps.astype(np.float64),
+                    imu_delta,
+                    gate_angle_deg=gate_angle_deg,
+                    gate_translation_m=gate_translation_m,
+                )
+                prev_spin_end_us = spin_end_us
+            else:
+                frame, _ = odometry.register_frame(frame, timestamps.astype(np.float64))
             translation, rotation = matrix_to_pose(odometry.last_pose)
             header = {
                 "type": "pose",
                 "translation_m": translation,
                 "rotation_xyzw": rotation,
-                "deskewed_n": int(deskewed.shape[0]),
+                "deskewed_n": int(frame.shape[0]),
                 "imu_deskew": imu_deskew,
                 "imu_gravity": imu_gravity,
+                "gated": gated,
             }
             stdout.write((json.dumps(header) + "\n").encode("utf-8"))
-            if deskewed.shape[0]:
-                stdout.write(np.ascontiguousarray(deskewed, dtype="<f4").tobytes())
+            if frame.shape[0]:
+                stdout.write(np.ascontiguousarray(frame, dtype="<f4").tobytes())
             stdout.flush()
             continue
 

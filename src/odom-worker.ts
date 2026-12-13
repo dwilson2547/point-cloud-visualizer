@@ -21,6 +21,9 @@ export interface OdomPoseResult {
   // meaningful when the worker was configured with imuGravity and the filter
   // is warm).
   imuGravity: boolean;
+  // True when the ICP correction was rejected by the IMU-prior gate and the
+  // spin was placed at the prediction instead (coast mode).
+  gated: boolean;
 }
 
 // Fusion constants for the IMU-assisted deskew (RawCaptureConfig.odometry.imu_deskew).
@@ -51,6 +54,7 @@ export class OdomWorker {
     deskewed_n: number;
     imu_deskew: boolean;
     imu_gravity: boolean;
+    gated: boolean;
   } | null = null;
   private closed = false;
 
@@ -184,6 +188,7 @@ export class OdomWorker {
             ),
             imuDeskew: header.imu_deskew,
             imuGravity: header.imu_gravity,
+            gated: header.gated,
           });
         }
         continue;
@@ -204,6 +209,7 @@ export class OdomWorker {
         deskewed_n?: number;
         imu_deskew?: boolean;
         imu_gravity?: boolean;
+        gated?: boolean;
       };
       if (message.type === 'ready') {
         this.resolveReady?.();
@@ -218,6 +224,7 @@ export class OdomWorker {
           deskewed_n: message.deskewed_n ?? 0,
           imu_deskew: message.imu_deskew ?? false,
           imu_gravity: message.imu_gravity ?? false,
+          gated: message.gated ?? false,
         };
         this.expectBytes = this.currentHeader.deskewed_n * 12;
         continue;

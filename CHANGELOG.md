@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.7.0] — 2026-12-14
+
+The IMU moves inside the odometry loop: the worker now uses the gyro as a
+3-axis rotation prior between spins (replacing KISS-ICP's constant-velocity
+initial guess), gates gross ICP corrections, and coasts on prediction when a
+match is rejected — the divergence guard stock KISS-ICP lacks.
+
+### Added
+
+- `pcv_kiss_icp/imu_prior.py`: `register_frame_with_prior()` — the KISS-ICP
+  registration loop with the IMU delta as initial guess. A correction is
+  rejected when it exceeds `gate_angle_deg` (20°) or `gate_translation_m`
+  (0.5 m); the pose then coasts on prediction and the local map is still
+  updated at the predicted pose so the next spin matches against where we
+  believe we are, not where a bad match dragged us.
+- `GyroDeskewer.rotation_between()`: trapezoid integral of all three gyro axes
+  over the unwrapped sensor clock — a full 3-axis rotation vector between two
+  timestamps (per-axis `np.interp`, which is what killed the first replays:
+  `np.interp` refuses 2-D `fp`, crashing the worker mid-walk at spin 1202).
+- `gated` flag on worker pose headers, surfaced as a `gated N` counter in the
+  raw-capture health line.
+- `init.imu.gate_angle_deg` / `gate_translation_m` config knobs.
+
+### Walk results (`batterywalk3-prior4`, same journal, gyro path truth 4306°)
+
+| metric | const-velocity (0.6.2) | IMU prior (0.7.0) |
+|---|---|---|
+| yaw path | 7103° | 4348° |
+| yaw net error vs gyro | 987° | 439° |
+| z std | 1.73 m | 3.26 m |
+| z min–max | −6.3 … 3.5 m | −0.1 … 9.4 m |
+| gross divergence | floor lost (−21 m un-deskewed variant) | none — 12 gates tripped, each coasted |
+
+Yaw path now tracks the gyro within 1 % (4348° vs 4306°): rotation is
+essentially solved. The 0.6.2 z std looked better than it was — its yaw error
+(7103° of spin vs 4306° actual) was cancelling against translation drift.
+Post-alignment: 75 loop closures, max correction 10.12 m. Still ahead: gravity
+constraint on pitch/roll and ray-cleared occupancy to finish the floor
+separation.
+
 ## [0.6.2] — 2026-12-13
 
 The first full house walk (`vlp16-batterywalk3-2026-12-13`: ~6 min, 3,740 spins,
