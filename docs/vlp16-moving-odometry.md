@@ -55,11 +55,31 @@ re-tuned on a logged capture without re-walking the house.
 
 ## Fusion plan (IMU-assisted KISS-ICP)
 
-Status: **gyro deskew is implemented and synthetically verified** (v0.5.0). The capture
-inlet was verified live and the first synchronized motion capture is banked
+Status: **gyro deskew is implemented, synthetically verified (v0.5.0) and now measured on
+live data (v0.5.2)**. First synchronized motion capture banked
 (`vlp16-imu-move3-2026-12-13`: 38,016 IMU records, 0 bad/0 gaps, against 987 spins across a
 68.7° yaw at 39.2°/s peak — the IMU and the scan matcher agree on the motion in one
 session). Remaining, in order of value per measured weakness:
+
+**Live A/B, `vlp16-deskew2-2026-12-13`** (157 s, 1578 spins, 25.2 M points, IMU 0 gaps,
+100 % deskew coverage after relay connect; rig waved around handheld — oscillatory, so
+correlation-lag constants are unreliable on it, use the pinned ones below). Same journal
+replayed twice via `replay-raw-capture.ts --no-imu-deskew`:
+
+| metric | gyro truth | deskew ON | deskew OFF (KISS-ICP only) |
+|---|---|---|---|
+| pose Z range | — | **1.18 m** | 1.72 m |
+| pose Z std | — | **0.178 m** | 0.240 m |
+| tracked yaw path | 399° | **566°** | 1138° (2.85× truth) |
+| tracked yaw net | 1.5° | 0.1° | 0.1° |
+
+Without deskew the tracking noise inflates the traversed rotation 2.85× and
+`analyze-imu-sync.ts` refuses the session outright; with deskew every metric improves and
+the deskew-on replay reproduces the live session bit-for-bit (journal replay is
+deterministic). Constants pinned for this power-cycle: yaw = gyro z, sign +1,
+offset_us +2,724,560,322 — **but both clocks reset independently (sensor at power-up,
+ESP32 at boot), so re-measure per capture session** (sniff a packet's sensor ts vs wall,
+an IMU record's ts vs wall; the runbook § 3 has the forwarder flags).
 
 1. **Clock alignment.** The IMU's `ts_us` (ESP32 monotonic) and the VLP-16's top-of-hour µs
    counter are unrelated clocks. A constant-offset estimate from a stationary/motion capture

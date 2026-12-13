@@ -7,13 +7,14 @@
 // Usage:
 //   npx tsx scripts/replay-raw-capture.ts --session-id <id> [--data-dir data] \
 //     [--replay-session-id <id>] [--server-url ws://localhost:8080/ws/ingest] \
-//     [--speed 1] [--worker-command <path>]
+//     [--speed 1] [--worker-command <path>] [--no-imu-deskew]
 //
 // Frames are paced by their recorded wall-clock stamps (÷ speed); the
 // create_session block is rebuilt from the journal header, so the replay speaks
 // the same framing (tagged/bare) and odometry options as the original
 // connection. `--worker-command` overrides the odometry worker for tests or
-// experimental fusion builds.
+// experimental fusion builds. `--no-imu-deskew` strips the deskew constants from
+// the rebuilt config — the A/B companion replay for measuring what deskew bought.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +29,9 @@ export interface ReplayOptions {
   replaySessionId: string;
   speed: number;
   workerCommand?: string[];
+  // Strip raw_capture.odometry.imu_deskew from the journal's config: replay the
+  // same bytes through KISS-ICP's own deskew instead of the gyro path.
+  noImuDeskew?: boolean;
 }
 
 export interface ReplayResult {
@@ -52,6 +56,11 @@ export async function replayRawCapture(options: ReplayOptions): Promise<ReplayRe
       ...((rawCapture.odometry as Record<string, unknown>) ?? {}),
       worker_command: options.workerCommand,
     };
+  }
+  if (options.noImuDeskew && rawCapture.odometry && (rawCapture.odometry as Record<string, unknown>).imu_deskew) {
+    const odometry = { ...(rawCapture.odometry as Record<string, unknown>) };
+    delete odometry.imu_deskew;
+    rawCapture.odometry = odometry;
   }
   const ws = new WebSocket(options.serverUrl, { perMessageDeflate: false });
   ws.binaryType = 'nodebuffer';
@@ -169,6 +178,7 @@ function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
     serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
     replaySessionId: values.get('--replay-session-id') ?? `${sessionId}-replay`,
     speed: values.get('--speed') ? Number(values.get('--speed')) : 1,
+    noImuDeskew: argv.includes('--no-imu-deskew'),
     ...(workerCommand ? { workerCommand: [process.execPath, workerCommand] } : {}),
   };
 }

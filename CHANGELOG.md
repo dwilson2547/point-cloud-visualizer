@@ -1,6 +1,35 @@
 # Changelog
 
-## [0.5.1] — 2026-12-14
+## [0.5.2] — 2026-12-13
+
+First gyro-deskew A/B on live data. Capture `vlp16-deskew2-2026-12-13` (157 s, 1578
+spins, 25.2 M points, IMU 0 gaps, 100 % deskew coverage after relay connect; the rig
+was waved around handheld pending the thin client), replayed through the journal with
+and without deskew:
+
+- pose Z range 1.72 m → **1.18 m**, Z std 0.240 → **0.178 m**
+- tracked yaw path 1138° → **566°** against a gyro truth of 399° (without deskew the
+  tracking noise is 2.85× the true rotation — `analyze-imu-sync.ts` refuses that replay)
+- the deskew-on replay reproduces the live session bit-for-bit (replay determinism on a
+  157k-frame journal)
+
+### Added
+
+- Per-spin deskew coverage in the raw capture's 10 s IMU health line
+  (`imu deskew N/M spins`) — a wrong clock offset shows up live instead of after replay.
+- `replay-raw-capture.ts --no-imu-deskew`: strips the deskew constants from the
+  journal's rebuilt config — the A/B companion replay.
+
+### Notes
+
+- Deskew clock constants are per-power-cycle (sensor and ESP32 clocks reset
+  independently): re-measure before each capture session (sniff one packet's sensor
+  ts and one IMU record's ts against wall time). This session: yaw = gyro z, sign +1,
+  offset_us +2,724,560,322.
+- Replay speed matters: at 20× the odometry worker falls behind and the spin queue
+  drops (verified the hard way — 7 of 1578 spins acked). Replays for analysis run at 1×.
+
+## [0.5.1] — 2026-12-13
 
 Capture-host ergonomics for the deskew path: the forwarder can now launch a deskew
 session, and the WSL2 bring-up that took hours to re-derive is written down.
@@ -18,7 +47,7 @@ session, and the WSL2 bring-up that took hours to re-derive is written down.
   symptom→cause table linking the issue docs. Cross-linked from
   `docs/vlp16-getting-started.md`.
 
-## [0.5.0] — 2026-12-14
+## [0.5.0] — 2026-12-13
 
 IMU-assisted deskew, live in the odometry path: the gyro stream is now consumed, not
 just banked. When a session declares `raw_capture.odometry.imu_deskew`

@@ -56,6 +56,7 @@ export class RawCapture {
   spins = 0;
   imuRecords = 0;
   imuGaps = 0;
+  imuDeskewed = 0;
 
   constructor(options: {
     sessionId: string;
@@ -175,8 +176,11 @@ export class RawCapture {
     if (now - this.imuLastHealthMs >= IMU_HEALTH_INTERVAL_MS) {
       const elapsedS = (now - this.imuLastHealthMs) / 1000;
       const rate = Math.round((this.imuRecords / elapsedS) * 10) / 10;
+      const deskew = this.worker.imuDeskewConfigured
+        ? `, imu deskew ${this.imuDeskewed}/${this.spins} spins`
+        : '';
       console.log(
-        `raw capture ${this.sessionId}: imu ${this.imuRecords} records (${rate}/s), ${this.imuGaps} gaps, ${this.malformedFrames} malformed frames`,
+        `raw capture ${this.sessionId}: imu ${this.imuRecords} records (${rate}/s), ${this.imuGaps} gaps, ${this.malformedFrames} malformed frames${deskew}`,
       );
       this.imuLastHealthMs = now;
     }
@@ -200,6 +204,9 @@ export class RawCapture {
       t0Us: spin.timestampUs,
       durationUs: spin.durationUs,
     });
+    if (result.imuDeskew) {
+      this.imuDeskewed += 1;
+    }
     const { payload, bounds } = encodeDeskewed(result.deskewed);
     const count = payload.byteLength / POINT_STRIDE_BYTES;
     if (count === 0) {

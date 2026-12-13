@@ -115,6 +115,12 @@ export class OdomWorker {
     return this.readyPromise;
   }
 
+  // True when this worker was configured for IMU-assisted deskew (used by the
+  // capture to report per-spin coverage meaningfully).
+  get imuDeskewConfigured(): boolean {
+    return this.imuDeskew !== null;
+  }
+
   private fail(error: Error): void {
     this.closed = true;
     this.pendingReject?.(error);
