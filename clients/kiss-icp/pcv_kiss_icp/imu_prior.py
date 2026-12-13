@@ -87,6 +87,12 @@ def register_frame_with_prior(
         correction_angle > np.deg2rad(gate_angle_deg)
         or correction_translation > gate_translation_m
     )
+    import os as _os
+    if _os.environ.get("PCV_PRIOR_DEBUG"):
+        import sys as _sys
+        _sys.stderr.write(
+            f"CORR {np.rad2deg(correction_angle):.3f} {correction_translation:.4f} {int(gated)}\n"
+        )
 
     if gated:
         # Trust the prediction, not the match: keep the local map consistent

@@ -578,6 +578,7 @@ function recenter() {
   const size = bounds.getSize(new THREE.Vector3()).length() || 1;
   controls.target.copy(center);
   camera.position.copy(center).add(new THREE.Vector3(size * 0.4, -size * 0.4, size * 0.3));
+  markDirty();
   controls.update();
 }
 
@@ -607,6 +608,7 @@ function connect(sessionId) {
   ws.onclose = () => setStatus('disconnected', false);
   ws.onerror = () => setStatus('error', false);
   ws.onmessage = (ev) => {
+    markDirty(); // new chunk/batch content: the next frame must show it
     if (typeof ev.data === 'string') {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'chunk_update' || msg.type === 'chunk_bootstrap' || msg.type === 'chunk_lod' || msg.type === 'chunk_delta') {
@@ -694,6 +696,7 @@ function sendView() {
 
 controls.addEventListener('change', () => {
   viewDirty = true;
+  markDirty();
 });
 // Throttle view updates to ~5 Hz: the base layer only needs to track the camera as it
 // settles, not every damped frame.
@@ -731,6 +734,19 @@ setInterval(() => {
 }, 1000);
 
 // --------------------------------------------------------------- render + wiring
+// Render on demand: a static scene must not burn the main thread at 60 fps —
+// with hundreds of chunk draw calls (×2 passes under EDL) that starves the
+// WebSocket ingest pump, which is why switching between big sessions used to
+// "take forever to load": each chunk message competed with a full-frame render
+// between arrivals. `renderDirty` is set by everything that can change what a
+// frame would show (camera motion via controls events, chunk ingest, HUD
+// knobs, resize); the loop still ticks every rAF so OrbitControls damping
+// settles, but skips the GPU work when nothing changed.
+let renderDirty = true;
+function markDirty() {
+  renderDirty = true;
+}
+
 function animate() {
   requestAnimationFrame(animate);
   const total = basePointCount + overlayFilled;
@@ -739,12 +755,16 @@ function animate() {
     recenter();
   }
   controls.update();
+  if (!renderDirty && !overlayDirty) {
+    return; // nothing changed since the last frame: no render, no DOM writes
+  }
   render();
   if (overlayDirty) {
     overlayPosAttr.clearUpdateRanges();
     overlayColAttr.clearUpdateRanges();
     overlayDirty = false;
   }
+  renderDirty = false;
   els.points.textContent = total.toLocaleString();
   els.batches.textContent = String(baseChunks.size);
   els.seq.textContent = String(stats.lastSeq);
@@ -753,12 +773,20 @@ function animate() {
 }
 animate();
 
+// Any render-affecting control: blanket delegation over the control panel is
+// cheap (one flag set) and future-proof — a knob that forgets to mark dirty
+// would freeze the view instead of silently costing a frame.
+const controlsPanel = document.getElementById('controls');
+controlsPanel?.addEventListener('input', markDirty);
+controlsPanel?.addEventListener('click', markDirty);
+
 window.addEventListener('resize', () => {
   updateCameraAspect();
   renderer.setSize(window.innerWidth, window.innerHeight);
   updateProjScale();
   resizeEdlTarget();
   viewDirty = true;
+  markDirty();
 });
 
 const sessionInput = document.getElementById('session');
