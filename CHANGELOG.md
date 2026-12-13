@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.6.1] — 2026-12-13
+
+The NUC capture relay is born (first long-walk capture host), and the "flaky USB" saga
+that chased it ends with one termios flag: binary IMU streams over USB serial garbled on
+every Linux host because the tty's default IXON software flow control pauses input at
+`0x13` (XOFF) bytes in the record stream and drops the overrun. Windows was always clean
+because `System.IO.Ports` defaults to no handshake. This also retroactively exonerates
+usbipd/vhci for the 0.4.0-era "CDC corruption" — the WSL tty was eating the stream
+(`issues/2026_12_13_tty_ixon_eats_binary_serial_streams.md`).
+
+### Fixed
+
+- Forwarder and `measure-deskew-offset.ts` set raw termios (`stty -F <dev> raw -echo
+  -ixon -ixoff`) before opening a serial IMU source — verified live on the NUC:
+  ~150 B/s of garbage → 9080 B/s at 100% record validity, sustained.
+- Firmware streamer: lossless flush retry (a partial write's tail stays buffered and is
+  retried; whole-record drops only when genuinely stuck, counted + seq-gapped) and the
+  stream rides the tinyusb software CDC (`build.usb_mode=0`, pinned in toolchain.env)
+  for its ring buffers and backpressure.
+
+### Added
+
+- `docs/nuc-capture-relay.md`: the walk-capture host runbook — netplan/portproxy
+  network setup, the measure-offset → launch → stop sequence, the lidar hour-rollover
+  deskew caveat, and links to the issue docs.
+- First NUC-relay captures: `vlp16-nucwalk2/3-2026-12-13` (deskew + gravity live; the
+  nucwalk3 short walk: 1877 spins, 30.6 M points, 81k IMU records, 0 malformed).
+
 ## [0.6.0] — 2026-12-13
 
 Gravity alignment: the accelerometer joins the fusion path. A device-time-ordered

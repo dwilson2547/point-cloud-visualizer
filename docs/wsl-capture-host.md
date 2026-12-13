@@ -5,6 +5,10 @@ machine: Windows 10 build 19045, WSL2 in **NAT** mode, the sensor on the motherb
 1 GbE port (the 40 GbE NIC is the LAN). Every step below was learned the hard way; the
 issue docs linked at the bottom hold the full triage for each failure.
 
+> For the **NUC walk relay** (sensor + IMU on the NUC's own ports, no Windows relays),
+> see [`nuc-capture-relay.md`](nuc-capture-relay.md) — a different host, a different
+> (simpler) recipe.
+
 **Read this first:** on this Windows build, mirrored networking does not exist
 (`.wslconfig` `networkingMode=mirrored` prints a warning and falls back to NAT), so
 there is no configuration that lets WSL receive the sensor's UDP directly. The design
