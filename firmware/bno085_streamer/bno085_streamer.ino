@@ -137,7 +137,19 @@ bool tryInitImu() {
 }
 
 // One record into the tx buffer; flush when full (or from loop() when stale).
+// Room check first: a stuck tail from a slow-draining host must never make this
+// overflow — if even a flush can't make room, this record is dropped whole (the
+// seq gap and the status record's counters make the loss visible upstream).
 void emitRecord(uint8_t kind, uint8_t flags, float x, float y, float z) {
+  if (txFill + kRecordBytes > sizeof(txBuf)) {
+    flushTx();
+    if (txFill + kRecordBytes > sizeof(txBuf)) {
+      dropped += 1;
+      seq += 1;
+      emitted += 1;
+      return;
+    }
+  }
   if (txFill == 0) txFirstPendingMs = millis();
   const size_t off = txFill;
   txBuf[off] = kind;
@@ -158,13 +170,19 @@ void emitRecord(uint8_t kind, uint8_t flags, float x, float y, float z) {
   if (txFill == sizeof(txBuf)) flushTx();
 }
 
+// Partial Serial.write() means the host is draining slowly (Linux cdc_acm polls
+// the bulk pipe far less eagerly than Windows usbser). The unwritten tail is NOT
+// discarded — it stays buffered and is retried on the next loop pass / flush, so
+// backpressure delays records instead of tearing them out of the stream.
 void flushTx() {
   if (txFill == 0) return;
   const size_t written = Serial.write(txBuf, txFill);
-  if (written < txFill) {
-    dropped += (txFill - written) / kRecordBytes;
+  if (written > 0 && written < txFill) {
+    memmove(txBuf, txBuf + written, txFill - written);
+    txFill -= written;
+  } else if (written == txFill) {
+    txFill = 0;
   }
-  txFill = 0;
 }
 
 void serviceImu() {
@@ -191,7 +209,14 @@ void serviceImu() {
 }
 
 void setup() {
-  Serial.begin(115200);  // USB CDC on boot (default on the waveshare_esp32_s3_zero FQBN)
+  // Compile with CDCOnBoot=cdc so the stream rides the tinyusb software CDC
+  // (Serial = USBCDC, PID 303a:822b, real ring buffers + backpressure). The S3's
+  // default "USB Serial/JTAG" ROM block (303a:1001) has a tiny no-flow-control
+  // FIFO: Windows usbser drains it cleanly, but Linux cdc_acm's lazier polling
+  // overflows it — silent byte drops that tear the 20-byte record stream (seen
+  // live on a Skull Canyon NUC across three ports and two kernels; also the real
+  // cause of the 0.4.0-era "usbipd CDC corruption").
+  Serial.begin(115200);
   tryInitImu();
 }
 
