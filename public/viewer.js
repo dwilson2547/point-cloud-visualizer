@@ -803,7 +803,8 @@ function isTypingTarget(target) {
 
 window.addEventListener('keydown', (ev) => {
   if (isTypingTarget(ev.target)) return;
-  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight'].includes(ev.code)) {
+  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyC', 'Space', 'ShiftLeft', 'ShiftRight'].includes(ev.code)) {
+    if (ev.code === 'Space') ev.preventDefault();
     keysDown.add(ev.code);
   }
 });
@@ -816,7 +817,9 @@ function applyWalkMovement(dtSec) {
   if (keysDown.size === 0) return;
   const fwd = (keysDown.has('KeyW') ? 1 : 0) - (keysDown.has('KeyS') ? 1 : 0);
   const strafe = (keysDown.has('KeyD') ? 1 : 0) - (keysDown.has('KeyA') ? 1 : 0);
-  const vert = (keysDown.has('KeyE') ? 1 : 0) - (keysDown.has('KeyQ') ? 1 : 0);
+  const vert =
+    (keysDown.has('KeyE') || keysDown.has('Space') ? 1 : 0) -
+    (keysDown.has('KeyQ') || keysDown.has('KeyC') ? 1 : 0);
   if (fwd === 0 && strafe === 0 && vert === 0) return;
 
   camera.getWorldDirection(navFwd);
