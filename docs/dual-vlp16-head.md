@@ -88,9 +88,11 @@ Prerequisites:
      to RAM only. `net.addr` does not take effect live on the Lite: it stages for the next reboot,
      so the sequence is POST `setting/net` + POST `setting/host` → `/cgi/save` → power-cycle →
      verify. This retroactively resolves the July `host.addr` revert issue (the save route was
-     never tried then). Both sensors' destinations are now flash-committed; per-boot
-     re-application is gone — `scripts/velodyne-bringup.sh check` verifies both, `save-a`
-     apply+commits the eno1 sensor if it ever needs it.
+     never tried then). Both sensors' destinations are now flash-committed and verified across power-cycles
+     (a 2026-12-15: boots at `192.168.1.201` streaming to `192.168.1.100:2368`; b: boots at
+     `192.168.2.201` streaming to `192.168.2.100:2369`) — per-boot re-application is gone.
+     `scripts/velodyne-bringup.sh check` verifies both, `save-a` re-applies+commits a if it
+     ever needs it.
    - Forwarders keep `--udp-bind-address` as defense-in-depth: a sensor that somehow reverts to
      broadcast is a clean empty channel, not cross-contamination.
    - Two forwarder instances, two session IDs (`<walk>-a` / `<walk>-b`), same walk; the raw-capture
