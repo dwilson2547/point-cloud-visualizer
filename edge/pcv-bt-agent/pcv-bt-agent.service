@@ -1,0 +1,15 @@
+[Unit]
+Description=pcv BLE control agent (phone wifi/capture/shutdown control)
+# After bluetooth.target so BlueZ's GATT manager exists when we register.
+After=bluetooth.target
+Requires=bluetooth.target
+
+[Service]
+ExecStart=/usr/bin/python3 -m pcv_bt_agent /etc/pcv/edge.conf
+# The agent writes /etc/netplan drop-ins and calls systemctl/shutdown:
+# it runs as root by design; the BLE surface reaches only the handlers.
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
