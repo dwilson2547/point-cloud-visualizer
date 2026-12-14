@@ -69,6 +69,11 @@ export interface SensorFov {
 export interface ObservationFilter {
   minHits: number;
   minRatio: number;
+  // Drop voxels named by the session's ray-traversal mask (data/poses/<id>.raymask.bin,
+  // written by scripts/clean-session-rays.py --out-mask) at serve time. The mask is
+  // non-destructive: it names only shot-through voxels, and the durable log and
+  // chunk files are untouched.
+  rayClean?: boolean;
 }
 
 export interface ChunkMetadata {
@@ -750,6 +755,105 @@ export class ChunkStore {
     return path.join(this.rootDir, 'poses', `${sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')}.trim.json`);
   }
 
+  private rayMaskPath(sessionId: string): string {
+    return path.join(this.rootDir, 'poses', `${sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')}.raymask.bin`);
+  }
+
+  // Serve-time ray-traversal mask (PCVR v1, written by scripts/clean-session-rays.py
+  // --out-mask): per-chunk sets of global fuse-grid voxel keys to drop when a viewer
+  // asks for rayClean. Cached per session with an mtime check so re-running the
+  // cleaner is picked up without a restart. A mask whose voxel size does not match
+  // this store's fuse grid is ignored (and warned once).
+  private rayMaskCache = new Map<string, { mtimeMs: number; voxelSize: number; chunks: Map<string, Set<string>> | null }>();
+
+  loadRayMask(sessionId: string): Map<string, Set<string>> | null {
+    const filePath = this.rayMaskPath(sessionId);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      this.rayMaskCache.delete(sessionId);
+      return null;
+    }
+    const cached = this.rayMaskCache.get(sessionId);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+      return cached.chunks;
+    }
+    let chunks: Map<string, Set<string>> | null = null;
+    try {
+      const buffer = fs.readFileSync(filePath);
+      if (buffer.byteLength < 20 || buffer.readUInt32LE(0) !== 0x52564350 || buffer.readUInt32LE(4) !== 1) {
+        throw new Error('not a PCVR v1 mask');
+      }
+      const voxelSize = buffer.readDoubleLE(8);
+      if (Math.abs(voxelSize - this.fuseVoxelMeters) > 1e-9) {
+        console.warn(
+          `ray mask for ${sessionId} has voxel size ${voxelSize} but the fuse grid is ${this.fuseVoxelMeters}; ignoring`,
+        );
+        chunks = null;
+      } else {
+        chunks = new Map();
+        let offset = 20;
+        const chunkCount = buffer.readUInt32LE(16);
+        for (let c = 0; c < chunkCount; c += 1) {
+          const keyLen = buffer[offset];
+          offset += 1;
+          const chunkKey = buffer.toString('utf8', offset, offset + keyLen);
+          offset += keyLen;
+          const voxelCount = buffer.readUInt32LE(offset);
+          offset += 4;
+          const set = new Set<string>();
+          for (let v = 0; v < voxelCount; v += 1) {
+            const x = buffer.readInt32LE(offset);
+            const y = buffer.readInt32LE(offset + 4);
+            const z = buffer.readInt32LE(offset + 8);
+            offset += 12;
+            set.add(`${x}_${y}_${z}`);
+          }
+          chunks.set(chunkKey, set);
+        }
+      }
+    } catch (error) {
+      console.warn(`failed to read ray mask for ${sessionId}: ${(error as Error).message}`);
+      chunks = null;
+    }
+    this.rayMaskCache.set(sessionId, { mtimeMs: stat.mtimeMs, voxelSize: this.fuseVoxelMeters, chunks });
+    return chunks;
+  }
+
+  // Combine the hits-filter pass flags with the ray mask: a masked voxel's fine
+  // representative is derived from the point position on the fuse grid, so this
+  // works identically on the .bin fast path and the resident/.acc path. Returns
+  // the original pass when no mask exists (or the mask names no voxel of this
+  // chunk), and a merged array otherwise.
+  private applyRayMask(
+    sessionId: string,
+    chunkKey: string,
+    buffer: Buffer,
+    pass: Uint8Array | null,
+    count: number,
+  ): Uint8Array | null {
+    const mask = this.loadRayMask(sessionId);
+    const set = mask?.get(chunkKey);
+    if (!set || set.size === 0) {
+      return pass;
+    }
+    const merged = pass ?? new Uint8Array(count).fill(1);
+    const size = this.fuseVoxelMeters;
+    for (let i = 0; i < count; i += 1) {
+      if (pass && !pass[i]) {
+        continue; // already dropped by the hits filter
+      }
+      const o = i * POINT_STRIDE_BYTES;
+      const key = `${Math.floor(buffer.readFloatLE(o) / size)}_${Math.floor(buffer.readFloatLE(o + 4) / size)}_${Math.floor(buffer.readFloatLE(o + 8) / size)}`;
+      if (set.has(key)) {
+        merged[i] = 0;
+      }
+    }
+    return merged;
+  }
+
+
   getSessionTrim(sessionId: string): SessionTrim | null {
     let trim = this.trims.get(sessionId);
     if (trim === undefined) {
@@ -1303,7 +1407,13 @@ export class ChunkStore {
       return { points: Buffer.alloc(0), version: 0, total: 0 };
     }
     const since = sinceVersion ?? 0;
-    const { buffer, pass, count } = fine;
+    let { buffer, pass, count } = fine;
+    if (filter?.rayClean) {
+      pass = this.applyRayMask(sessionId, chunkKey, buffer, pass, count);
+      if (pass && !pass.some((v) => v === 1)) {
+        return { points: Buffer.alloc(0), version: count, total: 0 };
+      }
+    }
 
     if (level >= this.numLevels - 1) {
       let total = 0;

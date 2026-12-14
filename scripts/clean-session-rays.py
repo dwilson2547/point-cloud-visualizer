@@ -7,6 +7,12 @@ later ray shoots *through* a voxel to hit a surface behind it), and reports the
 hit/pass-through histogram. Optionally writes a cleaned session (--out-session)
 or PLY (--out-ply) keeping only voxels with:
     hits >= min_hits  AND  pass_throughs <= hits * max_pass_ratio
+
+--out-mask additionally writes a compact binary mask of the shot-through voxels
+(PCVR v1: global-grid i32 x,y,z per voxel, grouped by chunk) that the server
+applies at SERVE time behind the viewer's ray-clean toggle — the durable log,
+chunk files, and PLY/log exports are untouched. Serve-time masking requires
+--voxel-size to match the server's fuse voxel grid (0.04 m default).
 """
 
 from __future__ import annotations
@@ -133,6 +139,13 @@ def main() -> None:
     parser.add_argument("--max-ray-range", type=float, default=15.0, help="Max ray length in meters (default: 15.0)")
     parser.add_argument("--out-ply", help="Optional output ASCII/binary PLY path")
     parser.add_argument("--out-log", help="Optional cleaned .log path (filters original batches)")
+    parser.add_argument(
+        "--out-mask",
+        help="Optional non-destructive serve-time mask path (e.g. <data-dir>/poses/<session>.raymask.bin). "
+        "Masked voxels are dropped by the server at serve time behind the viewer's ray-clean toggle; "
+        "the .log and chunk files are never modified. Requires --voxel-size to equal the server's "
+        "fuse voxel size (0.04 m).",
+    )
     args = parser.parse_args()
 
     t_start = time.time()
@@ -275,6 +288,55 @@ def main() -> None:
                 out_f.write(hdr_bytes)
                 out_f.write(new_payload)
         print(f"  Wrote cleaned log: {out_log} ({total_out:,} / {total_in:,} points kept)")
+
+    if args.out_mask:
+        # Non-destructive serve-time mask: the voxels removed by the SHOT-THROUGH
+        # rule only (min_hits stays a live serve-time knob, so the mask and the
+        # hits filter compose). PCVR v1 layout (little-endian):
+        #   u32 magic 'PCVR' | u32 version 1 | f64 voxel_size_m
+        #   u32 chunk_count | per chunk: u8 key_len, key bytes, u32 voxel_count,
+        #   then voxel_count * (i32 x, i32 y, i32 z) on the global fuse grid.
+        # The server re-derives its per-chunk voxel keys from the same grid.
+        shot = (hit_counts >= args.min_hits) & ~keep
+        if shot.any():
+            removed_ijk = np.stack(
+                [
+                    (uniq_keys[shot] >> 42 & 0x1FFFFF).astype(np.int64) - (1 << 20),
+                    (uniq_keys[shot] >> 21 & 0x1FFFFF).astype(np.int64) - (1 << 20),
+                    (uniq_keys[shot] & 0x1FFFFF).astype(np.int64) - (1 << 20),
+                ],
+                axis=1,
+            )
+        else:
+            removed_ijk = np.empty((0, 3), dtype=np.int64)
+        # Group by the server's 2 m chunk keys: floor(world coord / 2) per axis.
+        chunk_of = np.floor(removed_ijk * vsz / 2.0).astype(np.int64)
+        packed = chunk_of[:, 0] * (1 << 42) + (chunk_of[:, 1] + (1 << 20)) * (1 << 21) + (chunk_of[:, 2] + (1 << 20))
+        order = np.argsort(packed, kind="stable")
+        packed = packed[order]
+        removed_ijk = removed_ijk[order]
+        chunk_of = chunk_of[order]
+        uniq_packed, starts = np.unique(packed, return_index=True)
+        starts = list(starts) + [len(packed)]
+        out_mask = Path(args.out_mask)
+        out_mask.parent.mkdir(parents=True, exist_ok=True)
+        with out_mask.open("wb") as mf:
+            mf.write(struct.pack("<IId", 0x52564350, 1, vsz))
+            mf.write(struct.pack("<I", len(uniq_packed)))
+            for k in range(len(uniq_packed)):
+                cx = int(chunk_of[starts[k], 0])
+                cy = int(chunk_of[starts[k], 1])
+                cz = int(chunk_of[starts[k], 2])
+                vox = removed_ijk[starts[k] : starts[k + 1]]
+                key = f"{cx}_{cy}_{cz}".encode("utf-8")
+                mf.write(struct.pack("<B", len(key)))
+                mf.write(key)
+                mf.write(struct.pack("<I", len(vox)))
+                mf.write(vox.astype("<i4").tobytes())
+        print(
+            f"  Wrote serve-time mask: {out_mask} ({len(removed_ijk):,} shot-through voxels "
+            f"in {len(uniq_packed)} chunks, voxel={vsz}m)"
+        )
 
 
 if __name__ == "__main__":

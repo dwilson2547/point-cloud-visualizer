@@ -1330,10 +1330,11 @@ function toObservationFilter(message: ViewerViewMessage): ObservationFilter | un
   if (!Number.isFinite(minRatio) || minRatio < 0 || minRatio > 1) {
     throw new Error('viewer_view filter.min_ratio must be within [0, 1]');
   }
-  if (minHits === 1 && minRatio === 0) {
+  const rayClean = raw.ray_clean === true;
+  if (minHits === 1 && minRatio === 0 && !rayClean) {
     return undefined;
   }
-  return { minHits, minRatio };
+  return { minHits, minRatio, ...(rayClean ? { rayClean } : {}) };
 }
 
 function toOverlayCap(message: ViewerViewMessage): number {
@@ -1351,7 +1352,7 @@ function sameFilter(a?: ObservationFilter, b?: ObservationFilter): boolean {
   if (!a || !b) {
     return !a && !b;
   }
-  return a.minHits === b.minHits && a.minRatio === b.minRatio;
+  return a.minHits === b.minHits && a.minRatio === b.minRatio && a.rayClean === b.rayClean;
 }
 
 function toViewCamera(message: ViewerViewMessage): ViewCamera {

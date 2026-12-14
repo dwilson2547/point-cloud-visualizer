@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.9.4] — 2026-12-15
+
+### Ray cleaning is now a live serve-time filter
+
+The ray-traversal cleaner is no longer export-only. `--out-mask` writes a
+non-destructive `data/poses/<id>.raymask.bin` (PCVR v1: shot-through voxels on
+the 0.04 m fuse grid, grouped by chunk), and the server drops masked voxels at
+derive time when a viewer checks **ray clean**. Tracing rays live at fuse time
+was measured as far too slow (10 Hz ingest vs ~100 ms/batch of DDA in JS), so
+the split is: the offline cleaner does the ray marching (numpy, once), the
+server does the filtering (instant, cached, mtime-checked).
+
+- `scripts/clean-session-rays.py --out-mask` — run at the server's fuse voxel
+  size (`--voxel-size 0.04`); a mismatched size is ignored with a warning.
+- The mask names only shot-through voxels — `min_hits` stays an independent
+  live knob, so the two filters compose.
+- `filter.ray_clean` on `viewer_view`; `#ray-clean` checkbox in the viewer.
+- The `.log`, chunk files, and PLY/log exports are untouched: delete the mask
+  file (or uncheck) and the raw view is back.
+- Verified live on `vlp16-batterywalk3-fixed`: 749k → 586k points in view
+  (−21.8 %, matching the cleaner's shot-through rate).
+
 ## [0.9.3] — 2026-12-15
 
 ### Estimator re-baseline on chirality-fixed data (no code change)

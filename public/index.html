@@ -100,6 +100,8 @@
       <input id="min-hits" type="number" min="1" step="1" value="1" class="num" />
       <label for="min-ratio" title="hide voxels whose hits / opportunities ratio is below this">min ratio</label>
       <input id="min-ratio" type="number" min="0" max="1" step="0.05" value="0" class="num" />
+      <label for="ray-clean" title="drop voxels the ray-traversal cleaner marked as shot-through (run scripts/clean-session-rays.py --out-mask; no-op without a mask)">ray clean</label>
+      <input id="ray-clean" type="checkbox" />
       <span class="sep"></span>
       <label for="overlay" title="stream the newest batches, culled to this view">overlay</label>
       <input id="overlay" type="checkbox" checked />

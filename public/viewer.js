@@ -724,6 +724,7 @@ function sendView() {
       filter: {
         min_hits: Math.max(1, Number.parseInt(els.minHits.value, 10) || 1),
         min_ratio: Math.min(1, Math.max(0, Number.parseFloat(els.minRatio.value) || 0)),
+        ray_clean: rayCleanInput.checked,
       },
       // Live overlay: the server culls each batch to this view; the cap thins it further
       // for slow links (0 = uncapped). The live-frame modes need whole batches, so they
@@ -944,7 +945,8 @@ for (const input of [splatScaleInput, edlInput, edlStrengthInput]) {
 }
 applyRenderControls();
 
-for (const input of [els.minHits, els.minRatio, els.overlayMax]) {
+const rayCleanInput = document.getElementById('ray-clean');
+for (const input of [els.minHits, els.minRatio, els.overlayMax, rayCleanInput]) {
   input.addEventListener('change', () => {
     viewDirty = true; // next view update carries the new filter; the server re-sends
   });

@@ -167,6 +167,9 @@ export interface ViewerViewMessage {
   filter?: {
     min_hits?: number;
     min_ratio?: number;
+    // Drop voxels named by the session's ray-traversal mask (written by
+    // scripts/clean-session-rays.py --out-mask). No-op when no mask exists.
+    ray_clean?: boolean;
   };
   // Live overlay control. `overlay: false` stops chunk_update entirely for this
   // viewer; otherwise each batch is culled to the points inside this view and, when
