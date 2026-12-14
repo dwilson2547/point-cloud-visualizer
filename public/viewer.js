@@ -789,8 +789,62 @@ function markDirty() {
   renderDirty = true;
 }
 
+// ------------------------------------------------------------ WASD / walk nav
+let walkMode = false;
+const keysDown = new Set();
+const navFwd = new THREE.Vector3();
+const navRight = new THREE.Vector3();
+const navMove = new THREE.Vector3();
+let lastFrameMs = performance.now();
+
+function isTypingTarget(target) {
+  return target instanceof HTMLElement && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA');
+}
+
+window.addEventListener('keydown', (ev) => {
+  if (isTypingTarget(ev.target)) return;
+  if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight'].includes(ev.code)) {
+    keysDown.add(ev.code);
+  }
+});
+window.addEventListener('keyup', (ev) => {
+  keysDown.delete(ev.code);
+});
+window.addEventListener('blur', () => keysDown.clear());
+
+function applyWalkMovement(dtSec) {
+  if (keysDown.size === 0) return;
+  const fwd = (keysDown.has('KeyW') ? 1 : 0) - (keysDown.has('KeyS') ? 1 : 0);
+  const strafe = (keysDown.has('KeyD') ? 1 : 0) - (keysDown.has('KeyA') ? 1 : 0);
+  const vert = (keysDown.has('KeyE') ? 1 : 0) - (keysDown.has('KeyQ') ? 1 : 0);
+  if (fwd === 0 && strafe === 0 && vert === 0) return;
+
+  camera.getWorldDirection(navFwd);
+  if (!walkMode) {
+    navFwd.z = 0;
+  }
+  if (navFwd.lengthSq() < 1e-6) navFwd.set(0, 1, 0);
+  navFwd.normalize();
+  navRight.crossVectors(navFwd, camera.up).normalize();
+
+  const speed = (keysDown.has('ShiftLeft') || keysDown.has('ShiftRight') ? 8.0 : 2.5) * dtSec;
+  navMove.set(0, 0, 0);
+  navMove.addScaledVector(navFwd, fwd * speed);
+  navMove.addScaledVector(navRight, strafe * speed);
+  navMove.z += vert * speed;
+
+  camera.position.add(navMove);
+  controls.target.add(navMove);
+  viewDirty = true;
+  markDirty();
+}
+
 function animate() {
   requestAnimationFrame(animate);
+  const nowMs = performance.now();
+  const dtSec = Math.min(0.1, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
+  lastFrameMs = nowMs;
+  applyWalkMovement(dtSec);
   if (timelineActive && timelinePlaying && timelineBatches.length > 0) {
     const now = performance.now();
     if (now - timelineLastStepMs >= 100) {
@@ -851,6 +905,24 @@ document.getElementById('connect').addEventListener('click', () => {
   connect(sessionInput.value.trim());
 });
 document.getElementById('recenter').addEventListener('click', recenter);
+const navModeBtn = document.getElementById('nav-mode');
+navModeBtn.addEventListener('click', () => {
+  walkMode = !walkMode;
+  navModeBtn.textContent = walkMode ? 'walk' : 'orbit';
+  navModeBtn.classList.toggle('active', walkMode);
+  camera.getWorldDirection(navFwd);
+  if (walkMode) {
+    // Place orbit target 0.25 m ahead so left-drag looks around in-place.
+    controls.target.copy(camera.position).addScaledVector(navFwd, 0.25);
+    controls.rotateSpeed = -0.45;
+  } else {
+    controls.target.copy(camera.position).addScaledVector(navFwd, 4.0);
+    controls.rotateSpeed = 1.0;
+  }
+  controls.update();
+  viewDirty = true;
+  markDirty();
+});
 const splatScaleInput = document.getElementById('splat-scale');
 const edlInput = document.getElementById('edl');
 const edlStrengthInput = document.getElementById('edl-strength');
