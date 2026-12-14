@@ -22,6 +22,7 @@
 // the silkscreen-numbered wiring, flashing and calibration gotchas.
 
 #include <Wire.h>
+#include <Preferences.h>
 #include "SparkFun_BNO08x_Arduino_Library.h"
 
 // The S3-Zero's edge pads are labeled with their GPIO numbers ("7" = GPIO7,
@@ -75,22 +76,92 @@ uint32_t emitted = 0;
 uint32_t dropped = 0;
 uint32_t lastStatusMs = 0;
 
-// Gyro source probe chain, best first: RAW (0x15, fully unprocessed) →
-// UNCALIBRATED (0x07, no dynamic bias/gain correction, no opaque bias steps
-// mid-walk — the calibrated channel's re-estimation reads as fake rotation to
-// our gyro integration, and its low-pass softens fast handheld swings the
-// deskew then under-corrects) → CALIBRATED (0x02, the always-works fallback).
+// Gyro source: runtime-switchable for A/B, persisted in NVS, controlled by
+// text lines on the USB CDC port (`PCVSRC=CAL|UNCAL|RAW`, applied immediately
+// and stored for the next boot; the forwarder never writes to the port, so
+// input lines cannot collide with the record stream — replies stay binary:
+// an immediate status record reports the new active source). Default CAL:
+// measured on this rig the calibrated channel's parked bias is -0.001 deg/s
+// against the uncalibrated +0.112 deg/s (a 76.7 deg yaw error over an
+// 11-minute walk the estimator then has to chase); the server's ZUPT bias
+// estimator (pcv 0.9.8) subtracts whatever residual bias remains on either
+// channel and logs it per batch, so the calibrated channel's dynamic bias
+// re-estimation is visible in the data instead of opaque. UNCAL/RAW remain
+// selectable for A/B (their advertised advantages: no hub low-pass softening
+// fast swings, no in-flight bias steps).
 // Hub firmwares vary in what they actually deliver (this BNO085 accepts the
-// raw request but never ships a record), so each source is probed for ~1 s and
-// the chain advances on silence. The status record reports the active source
-// (flags: 0x04 = raw, 0x08 = uncalibrated, neither = calibrated). Bias in the
-// uncalibrated channels is constant and irrelevant at our ~100 ms integration
-// windows (0.5 deg/s * 0.1 s = 0.005 deg per window).
+// raw request but never ships a record), so each source is probed for ~1 s
+// and the chain advances on silence: the pinned source is the probe START,
+// never skipped. The status record reports the active source (flags:
+// 0x04 = raw, 0x08 = uncalibrated, neither = calibrated).
 enum GyroSource : uint8_t { GYRO_SRC_RAW, GYRO_SRC_UNCAL, GYRO_SRC_CAL };
-GyroSource gyroSource = GYRO_SRC_RAW;
+GyroSource gyroSource = GYRO_SRC_CAL;
 bool gyroSeen = false;
 uint32_t gyroProbeStartMs = 0;
 constexpr uint32_t kGyroProbeTimeoutMs = 1000;
+
+// Serial command line: "PCVSRC=<CAL|UNCAL|RAW>" switches + persists the gyro
+// source. Buffer sized for the longest command plus slack; overflow resets.
+char cmdBuf[24];
+uint8_t cmdLen = 0;
+
+Preferences prefs;
+
+// Switch the gyro source immediately (disable the old report, enable the new,
+// restart the probe) and persist it for the next boot. Emits a status record
+// so the change is visible in the record stream (and hence the .imu journal)
+// the moment it happens.
+void applyGyroSource(GyroSource src, bool persist) {
+  if (imuReady) {
+    disableGyroSource();  // uses the CURRENT gyroSource for the right disable
+    gyroSource = src;
+    enableGyroSource();
+  } else {
+    gyroSource = src;
+  }
+  if (persist) prefs.putUChar("gyrosrc", (uint8_t)src);
+  resetSinceStatus = false;  // don't conflate the switch with a hub reset flag
+  const uint8_t flags = (runningSlowBus ? 0x02 : 0x00)
+                      | (gyroSource == GYRO_SRC_RAW ? 0x04 : 0x00)
+                      | (gyroSource == GYRO_SRC_UNCAL ? 0x08 : 0x00);
+  emitRecord(kKindStatus, flags, (float)emitted, (float)dropped,
+             (float)(foundSda * 100 + foundScl));
+  flushTx();
+}
+
+// Drain USB CDC input lines. Only "PCVSRC=<CAL|UNCAL|RAW>" is recognised; junk
+// lines are dropped silently (the host side sends nothing else today). Applies
+// immediately when the IMU is up; when it is not, the pin is still persisted
+// and tryInitImu() will enable it on bring-up.
+void serviceCommands() {
+  while (Serial.available() > 0) {
+    const char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      cmdBuf[cmdLen] = '\0';
+      if (strncmp(cmdBuf, "PCVSRC=", 7) == 0) {
+        const char* arg = cmdBuf + 7;
+        GyroSource src;
+        if (strcmp(arg, "CAL") == 0 || strcmp(arg, "0x02") == 0) src = GYRO_SRC_CAL;
+        else if (strcmp(arg, "UNCAL") == 0) src = GYRO_SRC_UNCAL;
+        else if (strcmp(arg, "RAW") == 0) src = GYRO_SRC_RAW;
+        else src = gyroSource;  // unknown arg: emit status only (a no-op ack)
+        if (strcmp(arg, "CAL") == 0 || strcmp(arg, "UNCAL") == 0 || strcmp(arg, "RAW") == 0) {
+          applyGyroSource(src, true);
+        } else {
+          applyGyroSource(src, false);  // query/no-op: report the current source
+        }
+      }
+      cmdLen = 0;
+      continue;
+    }
+    if (cmdLen < sizeof(cmdBuf) - 1) {
+      cmdBuf[cmdLen++] = c;
+    } else {
+      cmdLen = 0;  // overflow: drop the line
+    }
+  }
+}
 
 void disableGyroSource() {
   switch (gyroSource) {
@@ -273,11 +344,14 @@ void setup() {
   // transport, was the cause of every "corrupt Linux serial" symptom on this rig
   // (NUC relay, and the 0.4.0-era "usbipd CDC corruption" — usbipd was innocent).
   Serial.begin(115200);
+  prefs.begin("pcv", false);
+  gyroSource = (GyroSource)prefs.getUChar("gyrosrc", (uint8_t)GYRO_SRC_CAL);
   tryInitImu();
 }
 
 void loop() {
   const uint32_t now = millis();
+  serviceCommands();
   if (!imuReady) {
     if (now - lastInitAttemptMs >= kInitRetryMs) {
       lastInitAttemptMs = now;
