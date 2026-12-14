@@ -39,12 +39,33 @@ sides displayed 138208), persistent authenticated+encrypted bond, silent
 re-encryption on reconnect, 1 Hz status notifications rendering in the app,
 IMU re-serve through the daemon.
 
-**Known blocker (next session)**: characteristic reads/writes are rejected
-with "GATT operation failed for unknown reason"; logcat's last line is the
-lead — `BluetoothGatt: GATT_WRITE is not allowed` — Android's stale cached
-GATT table from an early firmware flash. Fix candidates recorded in
-`docs/phone-control.md` (unpair to drop the cache; add a Service Changed
-characteristic; the ESP32 `_dbg` relay proves whether requests ever arrive).
+**Known blocker → resolved**: characteristic reads/writes were rejected
+with "GATT operation failed for unknown reason" — Android's stale cached
+GATT table from an early firmware flash; root cause and cache-drop fix in
+`docs/issues/2026_12_14_ble_phone_control_triage.md` §3.
+
+### Fixed — triage docs for the BLE bring-up cycle costs
+
+Written up after the fact so the next radio/firmware fight starts from
+evidence instead of re-deriving it
+(`docs/issues/2026_12_14_ble_phone_control_triage.md` covers the BlueZ 5.64
+flag/advert bugs, the Intel 8260's peripheral-connection failure, the Android
+GATT cache, and the `wlan0`→`wlp3s0` config):
+
+- [`2026_12_15_dbus_fast_variant_ay_requires_bytes.md`](docs/issues/2026_12_15_dbus_fast_variant_ay_requires_bytes.md)
+  — dbus-fast 2.x requires `bytes` for `ay`; the agent crashed the moment a
+  phone subscribed, killing pairing mid-handshake.
+- [`2026_12_15_nimble26_api_signature_drift_silently_disables_callbacks.md`](docs/issues/2026_12_15_nimble26_api_signature_drift_silently_disables_callbacks.md)
+  — wrong-named NimBLE 2.6 overrides compile as new methods and never run;
+  includes the `.ino` auto-prototype/`GyroSource` ordering trap.
+- [`2026_12_15_ble_ssp_fixed_passkey_never_engages_with_phone.md`](docs/issues/2026_12_15_ble_ssp_fixed_passkey_never_engages_with_phone.md)
+  — `DISPLAY_ONLY` × a phone is always Just Works, so the 471802 passkey was
+  dead; numeric comparison with headless auto-accept, forced
+  `startSecurity` (Android never elevates on its own), and the phone app
+  waits for the first notify instead of racing a read.
+- [`2026_12_15_nimble_enc_char_properties_rejected_at_stack_level.md`](docs/issues/2026_12_15_nimble_enc_char_properties_rejected_at_stack_level.md)
+  — per-char `*_ENC` flags rejected writes at the stack level even bonded
+  and encrypted; plain properties + bond-enforced encryption instead.
 
 ## [0.9.12] — 2026-12-15
 
