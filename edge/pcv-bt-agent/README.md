@@ -12,6 +12,9 @@ sudo apt install -y bluez rfkill
 sudo systemctl enable --now bluetooth
 rfkill list                      # confirm bluetooth is "unblocked"
 sudo mkdir -p /etc/pcv /opt/pcv-bt-agent
+# venv must live where the systemd unit expects it:
+python3 -m venv /opt/pcv-bt-agent/venv
+/opt/pcv-bt-agent/venv/bin/pip install dbus-fast
 sudo cp -r pcv_bt_agent /opt/pcv-bt-agent/
 sudo cp pcv-bt-agent.service /etc/systemd/system/
 ```
