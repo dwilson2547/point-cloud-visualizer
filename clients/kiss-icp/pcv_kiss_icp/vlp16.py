@@ -128,7 +128,7 @@ def parse_packet(
                 points.append(
                     [
                         xy * math.cos(azimuth),
-                        xy * math.sin(azimuth),
+                        -xy * math.sin(azimuth),
                         distance * math.sin(vertical),
                     ]
                 )

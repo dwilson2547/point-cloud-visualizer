@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.9.1] — 2026-12-14
+
+Fixed three root causes behind severe wall drift/smearing in indoor and moving
+captures:
+
+### Fixed
+
+- **VLP-16 clockwise azimuth (right-handed frame)**: the VLP-16 sweeps
+  clockwise when viewed from above, but `src/spin-assembler.ts`,
+  `src/vlp16-packet.ts`, and `clients/kiss-icp/pcv_kiss_icp/vlp16.py` computed
+  `(cos(az), sin(az))` (CCW), mirror-flipping every scan (`y -> -y`). That
+  reflection negated LiDAR X and Z angular velocities relative to the BNO085
+  (`diag(-1, +1, -1)`), causing 3-axis gyro deskew to double within-spin
+  roll/yaw skew and the IMU prior to predict opposite X/Z rotations. Negated
+  `y = -xy * sin(az)` across all three parsers so LiDAR and IMU align to `+I`.
+- **Indoor voxel resolution & min-range**: `odom_worker.py` defaulted
+  `mapping.voxel_size` to `max_range / 100 = 1.0 m` (highway scale) and
+  `src/raw-capture.ts` defaulted `DEFAULT_MIN_RANGE` to `1.5 m` (dropping 65%
+  of room points in `roomwave2-3axisb`). Capped default `voxel_size` at
+  `min(0.25, max_range / 100.0)` and restored `DEFAULT_MIN_RANGE = 0.5`
+  (use `--min-range 1.5` for handheld walks with the operator behind the rig).
+- **Spin-start prior & deskew queue hold**: `odom_worker.py` now integrates
+  `rotation_between(prev_t0_us, spin_start_us)` to match `deskew()`'s
+  spin-start frame, and `src/raw-capture.ts` anchors the
+  `DESKEW_IMU_ARRIVAL_MARGIN_MS` wait to spin arrival time rather than
+  `Date.now()`, eliminating the ~11% spin drop on `roomwave2-3axisb`.
+
+### roomwave2-3axisb replay (`--min-range 0.5`, 1x)
+
+| metric | before (0.9.0) | after (0.9.1) |
+|---|---|---|
+| batches acked / spins | 1,380 / 1,551 | **1,551 / 1,551** (0 dropped) |
+| end pose `[x, y, z]` | `[0.41, -0.42, 0.95]` m | **`[0.04, -0.01, 0.00]` m** |
+| stationary wall error (med / p90) | 1.071 / 1.596 m | **0.035 / 0.115 m** |
+
 ## [0.9.0] — 2026-12-14
 
 Pitch and roll join the estimator. The room-wave captures ("a dodecahedron

@@ -36,6 +36,7 @@ test('parseVlp16Firings produces points and monotonic timestamps', () => {
   }
   const first = firings[0];
   assert.ok(Math.abs(first.points[0] - Math.cos((10 * Math.PI) / 180)) < 1e-9);
+  assert.ok(Math.abs(first.points[1] + Math.sin((10 * Math.PI) / 180)) < 1e-9);
 });
 
 test('the assembler discards the partial first spin, then emits complete spins', () => {

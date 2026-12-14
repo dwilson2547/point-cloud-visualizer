@@ -71,7 +71,7 @@ export function parseVlp16Packet(packet: Buffer, calibration: LaserCalibration[]
         const verticalRadians = degreesToRadians(calibrationEntry.verticalDegrees);
         const xy = distanceMeters * Math.cos(verticalRadians);
         const x = xy * Math.cos(azimuthRadians);
-        const y = xy * Math.sin(azimuthRadians);
+        const y = (-xy * Math.sin(azimuthRadians)) || 0;
         const z = distanceMeters * Math.sin(verticalRadians);
         const intensity = packet[channelOffset + 2];
 

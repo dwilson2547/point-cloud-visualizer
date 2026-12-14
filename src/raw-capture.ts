@@ -26,7 +26,7 @@ import {
 // the rig, and those self-returns, rigid with the sensor, bias ICP consistently
 // and smear into the fused scene. Cuts past ~1.75 m start removing the wall
 // geometry registration needs as constraints, so 1.5 keeps both sides.
-const DEFAULT_MIN_RANGE = 1.5;
+const DEFAULT_MIN_RANGE = 0.5;
 const DEFAULT_MAX_RANGE = 100.0;
 const DEFAULT_MINIMUM_POINTS = 1_000;
 const MAX_QUEUED_SPINS = 20;
@@ -148,9 +148,10 @@ export class RawCapture {
         );
         continue;
       }
+      const arrivalWallMs = Date.now();
       this.queued += 1;
       this.tail = this.tail
-        .then(() => this.publishSpin(spin))
+        .then(() => this.publishSpin(spin, arrivalWallMs))
         .catch((error: unknown) => {
           this.hooks.fail(error instanceof Error ? error.message : String(error));
         })
@@ -221,12 +222,12 @@ export class RawCapture {
     return this.tail;
   }
 
-  private async publishSpin(spin: Spin): Promise<void> {
+  private async publishSpin(spin: Spin, arrivalWallMs: number): Promise<void> {
     // With gyro deskew configured, give the IMU stream time to cover the spin's
     // tail (see DESKEW_IMU_ARRIVAL_MARGIN_MS) before the worker integrates.
     if (this.worker.imuDeskewConfigured && this.imuLastWallMs > 0) {
-      const target = Date.now() + DESKEW_IMU_ARRIVAL_MARGIN_MS;
-      const cap = target - DESKEW_IMU_ARRIVAL_MARGIN_MS + DESKEW_IMU_ARRIVAL_CAP_MS;
+      const target = arrivalWallMs + DESKEW_IMU_ARRIVAL_MARGIN_MS;
+      const cap = arrivalWallMs + DESKEW_IMU_ARRIVAL_CAP_MS;
       while (this.imuLastWallMs < target && Date.now() < cap) {
         await sleep(10);
       }

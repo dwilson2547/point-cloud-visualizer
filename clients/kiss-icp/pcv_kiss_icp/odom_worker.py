@@ -92,7 +92,7 @@ def main() -> None:
             min_range_m = config.data.min_range
             max_range_m = config.data.max_range
             config.mapping.voxel_size = float(
-                message.get("voxel_size") or config.data.max_range / 100.0
+                message.get("voxel_size") or min(0.25, config.data.max_range / 100.0)
             )
             imu = message.get("imu")
             if imu:
@@ -179,9 +179,9 @@ def main() -> None:
             # gyro does not cover the window.
             gated = False
             if prior_enabled and odometry is not None:
-                spin_end_us = float(message.get("t0_us", 0.0)) + float(message.get("duration_us", 0.0))
+                spin_start_us = float(message.get("t0_us", 0.0))
                 rotation = (
-                    deskewer.rotation_between(prev_spin_end_us, spin_end_us)
+                    deskewer.rotation_between(prev_spin_end_us, spin_start_us)
                     if deskewer is not None and prev_spin_end_us is not None
                     else None
                 )
@@ -211,7 +211,7 @@ def main() -> None:
                     gate_angle_deg=gate_angle_deg,
                     gate_translation_m=gate_translation_m,
                 )
-                prev_spin_end_us = spin_end_us
+                prev_spin_end_us = spin_start_us
             else:
                 frame, _ = odometry.register_frame(frame, timestamps.astype(np.float64))
             translation, rotation = matrix_to_pose(odometry.last_pose)

@@ -92,8 +92,9 @@ export function parseVlp16Firings(
         const azimuth = degreesToRadians(firingAzimuthDegrees + (laser.rotationalDegrees ?? 0));
         const vertical = degreesToRadians(laser.verticalDegrees);
         const xy = distance * Math.cos(vertical);
+        // VLP-16 azimuth sweeps clockwise from above; negate Y so the frame stays right-handed.
         points[count * 3] = xy * Math.cos(azimuth);
-        points[count * 3 + 1] = xy * Math.sin(azimuth);
+        points[count * 3 + 1] = -xy * Math.sin(azimuth);
         points[count * 3 + 2] = distance * Math.sin(vertical);
         intensities[count] = packet[channelOffset + 2];
         timestamps[count] =
