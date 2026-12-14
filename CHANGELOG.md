@@ -153,7 +153,8 @@ config-mismatch refused), and journal reopen cases in `test/raw-journal.test.ts`
 
 ### Pose-graph odometry stiffness floor, complementary gravity filter, and tilt restoration
 
-Diagnosed two remaining sources of steps and drift on `basement1-bias4`:
+Diagnosed two remaining sources of steps and drift on `basement1-bias4` — see
+[docs/issues/2026_12_15_pose_graph_weak_edge_tearing_and_gravity_tilt_drift.md](docs/issues/2026_12_15_pose_graph_weak_edge_tearing_and_gravity_tilt_drift.md):
 
 1. **Weak-edge tearing in `pcv-align`**: `IncrementalAligner` and `graph.py`
    scaled odometry-edge stiffness solely from `get_information_matrix_from_point_clouds`.
@@ -235,8 +236,9 @@ contract and extended to decode the quantised points back.
 
 ### Deskew-offset rescue: the 0.9.6 "warm-up" was a wrong offset, not a warm-up
 
-The first ~93 s of vlp16-basement1-2026-12-15 ran un-deskewed. Re-deriving the
-offset from the journal itself (last lidar packet sensor timestamp vs last gyro
+The first ~93 s of vlp16-basement1-2026-12-15 ran un-deskewed — see
+[docs/issues/2026_12_15_cdc_reopen_resets_esp32_and_invalidates_deskew_offset.md](docs/issues/2026_12_15_cdc_reopen_resets_esp32_and_invalidates_deskew_offset.md).
+Re-deriving the offset from the journal itself (last lidar packet sensor timestamp vs last gyro
 record, both wall-stamped) shows the true offset was stable at −13,481,337 µs
 across the whole journal — but the live configuration carried −106,795,212 µs,
 wrong by exactly +93.3 s. Suspected mechanism: the ESP32 CDC port resets when
