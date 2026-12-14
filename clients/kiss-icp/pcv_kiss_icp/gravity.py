@@ -18,6 +18,7 @@ from __future__ import annotations
 import numpy as np
 
 ACCEL_KIND = 1
+GYRO_KIND = 2
 _TS_MODULUS = 1 << 32
 
 
@@ -26,8 +27,9 @@ class GravityAligner:
         if tau_ms <= 0:
             raise ValueError(f"tau_ms must be positive, got {tau_ms}")
         self._tau_us = float(tau_ms) * 1000.0
-        self._g: np.ndarray | None = None  # EMA of the accel vector, m/s^2
-        self._last_ts: float | None = None  # raw u32 µs of the last applied sample
+        self._g: np.ndarray | None = None  # complementary-filtered gravity vector, m/s^2
+        self._last_accel_ts: float | None = None
+        self._last_gyro_ts: float | None = None
         self._seen_us = 0.0  # total accel stream time folded into the filter
 
     @property
@@ -38,24 +40,42 @@ class GravityAligner:
         if len(blob) % 20 != 0:
             return
         records = np.frombuffer(blob, dtype=_RECORD_DTYPE)
-        accel = records[records["kind"] == ACCEL_KIND]
-        if accel.size == 0:
-            return
-        for ts, x, y, z in zip(accel["ts_us"], accel["x"], accel["y"], accel["z"]):
+        for kind, ts, x, y, z in zip(
+            records["kind"], records["ts_us"], records["x"], records["y"], records["z"]
+        ):
+            kind = int(kind)
+            if kind != ACCEL_KIND and kind != GYRO_KIND:
+                continue
             ts = float(ts)
-            if self._g is None:
-                self._g = np.array([float(x), float(y), float(z)])
-                self._last_ts = ts
-                continue
-            dt = (ts - self._last_ts) % _TS_MODULUS
-            self._last_ts = ts
-            if dt <= 0 or dt > 1_000_000:  # drop absurd gaps instead of trusting them
-                continue
-            self._seen_us += dt
-            alpha = min(1.0, dt / self._tau_us)
-            self._g = (1.0 - alpha) * self._g + alpha * np.array(
-                [float(x), float(y), float(z)]
-            )
+            if kind == ACCEL_KIND:
+                a = np.array([float(x), float(y), float(z)])
+                if self._g is None or self._last_accel_ts is None:
+                    if self._g is None:
+                        self._g = a
+                    self._last_accel_ts = ts
+                    continue
+                dt = (ts - self._last_accel_ts) % _TS_MODULUS
+                self._last_accel_ts = ts
+                if dt <= 0 or dt > 1_000_000:
+                    continue
+                self._seen_us += dt
+                alpha = min(1.0, dt / self._tau_us)
+                self._g = (1.0 - alpha) * self._g + alpha * a
+            elif kind == GYRO_KIND and self._g is not None:
+                if self._last_gyro_ts is None:
+                    self._last_gyro_ts = ts
+                    continue
+                dt = (ts - self._last_gyro_ts) % _TS_MODULUS
+                self._last_gyro_ts = ts
+                if dt <= 0 or dt > 1_000_000:
+                    continue
+                # Rotate gravity vector opposite to sensor body rotation: g' = g - (w * dt) x g
+                w = np.array([float(x), float(y), float(z)]) * (dt / 1_000_000.0)
+                g_rot = self._g - np.cross(w, self._g)
+                norm_old = float(np.linalg.norm(self._g))
+                norm_new = float(np.linalg.norm(g_rot))
+                if norm_new > 1e-6 and norm_old > 1e-6:
+                    self._g = g_rot * (norm_old / norm_new)
 
     # Returns the gravity-levelled copy of `points`, or None while the filter is
     # still warming up (caller registers the raw frame instead).

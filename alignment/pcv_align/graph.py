@@ -47,6 +47,7 @@ class AlignConfig:
     max_loop_correction_m: float | None = None  # default: loop_radius_m
     refine_odometry: bool = False
     max_range_m: float | None = None
+    min_odom_info_diag: float = 5000.0
 
 
 @dataclass
@@ -225,6 +226,14 @@ def optimize(
                 transformation, information = init, _information(a, b, init, cfg)
         else:
             transformation, information = init, _information(a, b, init, cfg)
+        if cfg.min_odom_info_diag > 0:
+            information = information.copy()
+            for d in range(3):
+                if information[d, d] < cfg.min_odom_info_diag:
+                    information[d, d] = cfg.min_odom_info_diag
+            for d in range(3, 6):
+                if information[d, d] < cfg.min_odom_info_diag * 2.0:
+                    information[d, d] = cfg.min_odom_info_diag * 2.0
         graph.edges.append(
             o3d.pipelines.registration.PoseGraphEdge(
                 a.index, b.index, transformation, information, uncertain=False

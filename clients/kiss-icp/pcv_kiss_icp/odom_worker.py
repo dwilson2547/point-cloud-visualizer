@@ -74,8 +74,8 @@ def main() -> None:
     deskewer: GyroDeskewer | None = None
     aligner: GravityAligner | None = None
     prior_enabled = False
-    gate_angle_deg = 20.0
-    gate_translation_m = 0.5
+    gate_angle_deg = 8.0
+    gate_translation_m = 0.25
     prev_spin_end_us: float | None = None
     min_range_m = 0.0
     max_range_m = float("inf")
@@ -118,8 +118,8 @@ def main() -> None:
                 # gross ICP corrections are rejected (coast on the prediction) —
                 # the divergence guard KISS-ICP's stock pipeline lacks.
                 prior_enabled = True
-                gate_angle_deg = float(imu.get("gate_angle_deg", 20.0))
-                gate_translation_m = float(imu.get("gate_translation_m", 0.5))
+                gate_angle_deg = float(imu.get("gate_angle_deg", 8.0))
+                gate_translation_m = float(imu.get("gate_translation_m", 0.25))
             gravity = message.get("imu_gravity")
             aligner = (
                 GravityAligner(tau_ms=float(gravity.get("tau_ms", 1500.0))) if gravity else None
@@ -216,6 +216,7 @@ def main() -> None:
                     imu_delta,
                     gate_angle_deg=gate_angle_deg,
                     gate_translation_m=gate_translation_m,
+                    yaw_only=imu_gravity,
                 )
                 prev_spin_end_us = spin_start_us
             else:

@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.9.9] — 2026-12-15
+
+### Pose-graph odometry stiffness floor, complementary gravity filter, and tilt restoration
+
+Diagnosed two remaining sources of steps and drift on `basement1-bias4`:
+
+1. **Weak-edge tearing in `pcv-align`**: `IncrementalAligner` and `graph.py`
+   scaled odometry-edge stiffness solely from `get_information_matrix_from_point_clouds`.
+   Low-density doorway/stairwell keyframes (`kf 344->345` at batch 3694 with 2,797 pts,
+   `kf 351->352` at batch 3767) had information ~10× below median, so Open3D's
+   optimizer dumped loop-closure tension onto them (**1.185 m / 83.3°** and
+   **0.681 m / 49.0°** tears). Added `AlignConfig.min_odom_info_diag = 5000.0`
+   (2× on rotation) to floor odometry-edge information matrices. Re-aligning
+   `basement1-bias4` (`--min-fitness 0.45`, 209 loops) cut the worst alignment
+   discontinuity from **1.185 m** to **0.204 m** and closed the end pose to
+   `[-0.10, 0.01, 0.13] m`; regenerated `basement1-bias4.raymask.bin` (`457,080`
+   static voxels kept, `765,784` shot-throughs removed).
+2. **6-DOF roll/pitch drift and lagged gravity levelling in `pcv_kiss_icp`**:
+   `GravityAligner` used an accelerometer-only EMA (`tau 1500 ms`), which lagged
+   quick tilts by up to 20–30°, while `KissICP` solved unconstrained 6-DOF poses
+   with a `20° / 0.5 m` gate—accumulating up to **31.8° roll / 28.0° pitch** and
+   **~1.4 m Z drift** in `basement1-bias4.log`, plus single-spin **34° / 0.337 m**
+   ICP jumps. Updated `GravityAligner` (`gravity.py`) to a gyro + accel
+   complementary filter, added `_restore_gravity_tilt` (`imu_prior.py`, decays
+   residual tilt toward 0° and clamps to ±3° when `imu_gravity` is active), and
+   tightened the default ICP-vs-gyro gate to `8.0° / 0.25 m`.
+
 ## [0.9.8] — 2026-12-15
 
 ### Gyro-bias estimation: the sustained yaw drift was a +0.112 °/s raw-gyro bias

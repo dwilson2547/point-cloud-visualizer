@@ -61,7 +61,9 @@ publisher ──pose+batch──▶ server ──▶ log/<session>.log   (raw po
    keyframe's cloud is voxel-downsampled (`icp_voxel_m`, 0.1) with normals.
 2. **Odometry edges** between consecutive keyframes from the publisher's poses. `--refine-odometry`
    replaces each with ICP. Either way the edge's information matrix is measured from the two clouds
-   so odometry and loop edges are weighted on the same scale.
+   so odometry and loop edges are weighted on the same scale, with a diagonal floor
+   (`min_odom_info_diag`, default `5000.0`, 2× on rotation) so sparse doorway/stairwell keyframes
+   do not collapse and tear under loop-closure tension.
 3. **Loop candidates** (`find_loop_candidates`): for each keyframe, the nearest
    `loop_max_candidates` (2) earlier keyframes within `loop_radius_m` (3) and at least
    `loop_min_gap` (20) keyframes back. Odometry positions are used, so the radius must exceed the

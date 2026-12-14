@@ -46,6 +46,29 @@ def rodrigues(vec: np.ndarray) -> np.ndarray:
     return np.eye(3) + np.sin(theta) * kmat + (1.0 - np.cos(theta)) * (kmat @ kmat)
 
 
+def _restore_gravity_tilt(
+    rotation: np.ndarray, decay: float = 0.2, max_tilt_deg: float = 3.0
+) -> np.ndarray:
+    """Softly pull a rotation matrix's +z axis toward world +z without changing yaw."""
+    z_world = rotation[:, 2]
+    cos_t = float(np.clip(z_world[2], -1.0, 1.0))
+    theta = float(np.arccos(cos_t))
+    if theta < 1e-6:
+        return rotation
+    max_rad = float(np.deg2rad(max_tilt_deg))
+    target_theta = min(theta * (1.0 - decay), max_rad)
+    corr_angle = theta - target_theta
+    if corr_angle <= 1e-7:
+        return rotation
+    # Axis = z_world x [0, 0, 1] = [z_world[1], -z_world[0], 0]
+    axis = np.array([z_world[1], -z_world[0], 0.0])
+    axis_norm = float(np.linalg.norm(axis))
+    if axis_norm < 1e-9:
+        return rotation
+    axis /= axis_norm
+    return rodrigues(axis * corr_angle) @ rotation
+
+
 # A gated spin coasts on the prediction; the carried translation decays by this
 # factor per consecutive gated spin so a long gated stretch (corridor, stairwell)
 # cannot plow forward at a stale velocity forever.
@@ -57,8 +80,9 @@ def register_frame_with_prior(
     frame: np.ndarray,
     timestamps: np.ndarray,
     imu_delta: np.ndarray | None,
-    gate_angle_deg: float = 20.0,
-    gate_translation_m: float = 0.5,
+    gate_angle_deg: float = 8.0,
+    gate_translation_m: float = 0.25,
+    yaw_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
     # Motion compensation (identity when config.data.deskew is off — our gyro
     # deskew has already produced the frame).
@@ -78,6 +102,9 @@ def register_frame_with_prior(
         max_correspondance_distance=3 * sigma,
         kernel=sigma,
     )
+    if yaw_only:
+        new_pose = new_pose.copy()
+        new_pose[:3, :3] = _restore_gravity_tilt(new_pose[:3, :3])
 
     # Gate: how far did ICP move the pose away from the prediction?
     correction = np.linalg.inv(initial_guess) @ new_pose
