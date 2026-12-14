@@ -77,7 +77,7 @@ uint32_t lastStatusMs = 0;
 
 void enableReports() {
   imu.enableAccelerometer(reportMs);  // calibrated, m/s^2
-  imu.enableGyro(reportMs);           // calibrated, rad/s
+  imu.enableRawGyro(reportMs);        // raw MEMS gyro, see kRawGyroLsb below
 }
 
 bool probeAddr(uint8_t addr) {
@@ -199,9 +199,21 @@ void serviceImu() {
       case SENSOR_REPORTID_ACCELEROMETER:
         emitRecord(kKindAccel, 0, imu.getAccelX(), imu.getAccelY(), imu.getAccelZ());
         break;
-      case SENSOR_REPORTID_GYROSCOPE_CALIBRATED:
-        emitRecord(kKindGyro, 0, imu.getGyroX(), imu.getGyroY(), imu.getGyroZ());
+      case SENSOR_REPORTID_RAW_GYROSCOPE: {
+        // Raw MEMS gyro instead of the hub's calibrated channel. The calibrated
+        // report is dynamically bias-corrected by the CEVA hub, which (a) can
+        // step its bias estimate mid-walk — an opaque fake-rotation jump that
+        // goes straight into our gyro integration — and (b) low-passes the
+        // output, softening fast handheld swings the deskew then under-corrects.
+        // Raw bias is constant and irrelevant at our ~100 ms integration windows
+        // (0.5 deg/s bias * 0.1 s = 0.005 deg per window). Same Q9 rad/s format
+        // as the calibrated report (verify with a deliberate 360-deg rotation:
+        // the integral must read ~360 deg).
+        constexpr float kRawGyroLsb = 1.0f / 512.0f;  // Q9, rad/s
+        emitRecord(kKindGyro, 0, imu.getRawGyroX() * kRawGyroLsb,
+                   imu.getRawGyroY() * kRawGyroLsb, imu.getRawGyroZ() * kRawGyroLsb);
         break;
+      }
       default:
         break;  // other reports not requested; ignore if they appear
     }
