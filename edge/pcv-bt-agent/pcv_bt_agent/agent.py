@@ -38,8 +38,14 @@ from .pairing import PAIRING_AGENT_PATH, PairingAgent, load_or_create_passkey
 from .status import AgentConfig, build_status
 
 BLUEZ = "org.bluez"
+# The GATT application subtree (/org/pcv/edge) must contain ONLY GATT objects:
+# bluetoothd parses the app's ObjectManager tree during RegisterApplication
+# and chokes on non-GATT interfaces inside it (observed: registration with
+# the advert and pairing agent exported under the app path answered
+# "No valid service object found" even with a verified-correct GATT tree).
+# BlueZ's own examples export them at sibling paths, outside the app.
 AGENT_PATH = "/org/pcv/edge"
-ADVERT_PATH = "/org/pcv/edge/advert0"
+ADVERT_PATH = "/org/pcv/advert0"
 
 log = logging.getLogger("pcv-bt-agent")
 

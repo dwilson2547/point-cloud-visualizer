@@ -24,7 +24,8 @@ from pathlib import Path
 from dbus_fast.service import ServiceInterface, method
 
 BLUEZ = "org.bluez"
-PAIRING_AGENT_PATH = "/org/pcv/edge/agent0"
+# Outside the GATT app subtree — see the ADVERT_PATH note in agent.py.
+PAIRING_AGENT_PATH = "/org/pcv/agent0"
 PASSKEY_STORE = Path("/var/lib/pcv/pairing-passkey")
 
 log = logging.getLogger("pcv-bt-agent")
