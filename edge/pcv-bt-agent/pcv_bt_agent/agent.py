@@ -70,7 +70,7 @@ class Characteristic(ServiceInterface):
 
     @method()
     def ReadValue(self, options: "a{sv}") -> "ay":  # noqa: F821
-        return list(self.value)
+        return self.value  # bytes: dbus-fast rejects list() for BYTE arrays
 
     @method()
     def WriteValue(self, value: "ay", options: "a{sv}") -> None:  # noqa: F821
@@ -158,6 +158,10 @@ class Advertisement(ServiceInterface):
     def IncludeTxPower(self) -> "b":  # noqa: F821
         return True
 
+    @dbus_property(access=PropertyAccess.READ)
+    def Discoverable(self) -> "b":  # noqa: F821
+        return True
+
 
 class Agent:
     """Owns the bus, the GATT tree, the command worker and the status timer."""
@@ -241,7 +245,7 @@ class Agent:
                 signature="sa{sv}as",
                 body=[
                     f"{BLUEZ}.GattCharacteristic1",
-                    {"Value": Variant("ay", list(self.status_char.value))},
+                    {"Value": Variant("ay", self.status_char.value)},
                     [],
                 ],
             )
