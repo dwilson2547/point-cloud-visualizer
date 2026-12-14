@@ -75,9 +75,27 @@ uint32_t emitted = 0;
 uint32_t dropped = 0;
 uint32_t lastStatusMs = 0;
 
+// Gyro source: raw MEMS preferred (the calibrated channel is dynamically
+// bias-re-estimated by the CEVA hub — opaque fake-rotation steps mid-walk —
+// and low-passed, softening fast handheld swings the deskew under-corrects).
+// Some hub firmwares accept the raw-gyro request but never deliver a report,
+// so the raw request is probed and the streamer falls back to the calibrated
+// channel after a silent window. The status record reports the active source
+// (flags bit 0x04 = raw). Both channels share the Q9 rad/s wire format.
+bool gyroRawMode = true;
+bool rawGyroSeen = false;
+uint32_t rawProbeStartMs = 0;
+constexpr uint32_t kRawProbeTimeoutMs = 1000;
+
 void enableReports() {
   imu.enableAccelerometer(reportMs);  // calibrated, m/s^2
-  imu.enableRawGyro(reportMs);        // raw MEMS gyro, see kRawGyroLsb below
+  if (gyroRawMode) {
+    rawGyroSeen = false;
+    rawProbeStartMs = millis();
+    imu.enableRawGyro(reportMs);     // raw MEMS gyro, see kRawGyroLsb below
+  } else {
+    imu.enableGyro(reportMs);        // calibrated fallback, rad/s
+  }
 }
 
 bool probeAddr(uint8_t addr) {
@@ -200,20 +218,18 @@ void serviceImu() {
         emitRecord(kKindAccel, 0, imu.getAccelX(), imu.getAccelY(), imu.getAccelZ());
         break;
       case SENSOR_REPORTID_RAW_GYROSCOPE: {
-        // Raw MEMS gyro instead of the hub's calibrated channel. The calibrated
-        // report is dynamically bias-corrected by the CEVA hub, which (a) can
-        // step its bias estimate mid-walk — an opaque fake-rotation jump that
-        // goes straight into our gyro integration — and (b) low-passes the
-        // output, softening fast handheld swings the deskew then under-corrects.
-        // Raw bias is constant and irrelevant at our ~100 ms integration windows
-        // (0.5 deg/s bias * 0.1 s = 0.005 deg per window). Same Q9 rad/s format
-        // as the calibrated report (verify with a deliberate 360-deg rotation:
-        // the integral must read ~360 deg).
+        if (!gyroRawMode) break;  // stale raw report after the fallback switch
+        rawGyroSeen = true;
         constexpr float kRawGyroLsb = 1.0f / 512.0f;  // Q9, rad/s
         emitRecord(kKindGyro, 0, imu.getRawGyroX() * kRawGyroLsb,
                    imu.getRawGyroY() * kRawGyroLsb, imu.getRawGyroZ() * kRawGyroLsb);
         break;
       }
+      case SENSOR_REPORTID_GYROSCOPE_CALIBRATED:
+        if (!gyroRawMode) {  // only in fallback mode; raw is preferred
+          emitRecord(kKindGyro, 0, imu.getGyroX(), imu.getGyroY(), imu.getGyroZ());
+        }
+        break;
       default:
         break;  // other reports not requested; ignore if they appear
     }
@@ -248,12 +264,20 @@ void loop() {
     return;
   }
   serviceImu();
+  // The raw-gyro probe: if the hub took the request but delivered nothing while
+  // accel streams fine, it never will — switch to the calibrated channel.
+  if (gyroRawMode && !rawGyroSeen && millis() - rawProbeStartMs > kRawProbeTimeoutMs) {
+    gyroRawMode = false;
+    imu.enableRawGyro(0);  // best-effort disable; stale events are ignored above
+    imu.enableGyro(reportMs);
+  }
   if (txFill > 0 && now - txFirstPendingMs >= kFlushMaxMs) {
     flushTx();
   }
   if (now - lastStatusMs >= kStatusMs) {
     lastStatusMs = now;
-    const uint8_t flags = (resetSinceStatus ? 0x01 : 0x00) | (runningSlowBus ? 0x02 : 0x00);
+    const uint8_t flags = (resetSinceStatus ? 0x01 : 0x00) | (runningSlowBus ? 0x02 : 0x00)
+                        | (gyroRawMode ? 0x04 : 0x00);
     emitRecord(kKindStatus, flags,
                (float)emitted, (float)dropped,
                (float)(foundSda * 100 + foundScl));

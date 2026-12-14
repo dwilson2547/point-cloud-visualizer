@@ -61,9 +61,14 @@ Mount the board rigidly to the lidar — bracket flex shows up directly in the g
 ## Build and flash
 
 Pinned toolchain (same core/library generation as the canstream dongle — see
-[`toolchain.env`](./toolchain.env)). The dedicated board definition
-`esp32:esp32:waveshare_esp32_s3_zero` defaults to Hardware CDC + USB CDC on boot, which
-this firmware needs (the stream is binary on `Serial`):
+[`toolchain.env`](./toolchain.env)). The board-definition defaults are what the
+firmware needs — do **not** add `:CDCOnBoot=cdc` to the FQBN: on this board
+definition that menu value *disables* USB CDC on boot (the port enumerates but
+streams zero bytes — the trap that cost an hour on 2026-12-14). The
+`--build-property "build.usb_mode=0"` selects the TinyUSB software CDC with real
+ring buffers (the IXON-session fix): the sketch builds ~406 KB with it vs ~349 KB
+without — that size delta confirms the property applied, and the device then
+enumerates as `303a:822b Waveshare ESP32-S3-Zero` instead of the ROM JTAG unit.
 
 ```bash
 arduino-cli config init --overwrite            # once
@@ -73,7 +78,7 @@ arduino-cli core install esp32:esp32@3.3.8
 arduino-cli lib install "SparkFun BNO08x Cortex Based IMU"@1.0.6
 
 FQBN="esp32:esp32:waveshare_esp32_s3_zero"
-arduino-cli compile --fqbn "$FQBN" firmware/bno085_streamer
+arduino-cli compile --fqbn "$FQBN" --build-property "build.usb_mode=0" firmware/bno085_streamer
 arduino-cli upload  --fqbn "$FQBN" --port /dev/ttyACM0 firmware/bno085_streamer
 ```
 
