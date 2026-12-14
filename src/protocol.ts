@@ -128,6 +128,12 @@ export interface PointBatchHeaderMessage {
     min: [number, number, number];
     max: [number, number, number];
   };
+  // Worker state for this batch (raw-capture odometry only): the IMU paths that
+  // actually ran and whether the prior gated ICP. Logged per batch so pipeline
+  // health is inspectable offline, not just on the live health line.
+  imu_deskew?: boolean;
+  imu_gravity?: boolean;
+  gated?: boolean;
 }
 
 export interface CloseSessionMessage {

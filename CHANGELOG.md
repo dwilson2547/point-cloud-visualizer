@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.9.0] — 2026-12-14
+
+Pitch and roll join the estimator. The room-wave captures ("a dodecahedron
+rather than a box") exposed that the within-spin deskew only ever corrected
+yaw — while the motion profile of a hand-waved rig is almost entirely pitch
+and roll — and that the 3-axis prior fought the gravity leveller (the leveller
+flattens each frame's tilt, the prior re-injects it, ICP cleans up the
+difference badly every spin).
+
+### Fixed
+
+- **3-axis within-spin deskew**: per-point Rodrigues rotation from the
+  trapezoid integral of all three gyro axes (validated synthetically on all
+  axes at 0.05 mm; the yaw path is bit-identical for pure-yaw motion). The
+  uncalibrated-gyro buffer built for the prior already carried all axes.
+- **Prior/leveller coherence**: with gravity levelling active the IMU prior is
+  projected onto the yaw axis — two levelled frames can only differ in yaw.
+  The full 3-axis prior is only coherent without levelling.
+- **Worker state is now durable**: `imu_deskew`, `imu_gravity`, `gated` are on
+  the point-batch header and the batch-log record (absent in older logs) —
+  pipeline health is inspectable offline, not only on the live health line.
+  This was the tooling gap behind a wrong "deskew never ran" diagnosis (the
+  old log schema never stored those flags; a known-good session read the same
+  way).
+
+### roomwave2 A/B (same journal, pitch/roll-heavy wave + deliberate 360°)
+
+| metric | live (yaw-only deskew) | replay (3-axis) |
+|---|---|---|
+| pose yaw path (gyro truth 481°) | 866° | 750° |
+| trajectory z | −0.82…1.07 m | −0.13…1.09 m |
+| fused z extent | −4…8 m | −4…6 m |
+| deskew coverage | n/a (not logged) | 100.0% |
+
+Still not a crisp box — the remaining smear is within-spin **translation**
+during fast waving (hand oscillation the gyro cannot see; needs the
+accelerometer in the loop — Point-LIO) and ICP rotation wobble (partial-gain
+fusion, next).
+
 ## [0.8.0] — 2026-12-14
 
 The range gate that was configured all along is finally applied — and the sweep

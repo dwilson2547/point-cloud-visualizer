@@ -41,6 +41,36 @@ _RECORD_DTYPE = np.dtype(
 )
 
 
+# Rodrigues rotation of many points, each by its own rotation vector: the
+# deskew applies per-point rotations (one per timestamp within the spin), so the
+# axis-angle expansion is vectorised rather than built as N 3x3 matrices.
+def _rotate_points(vec: np.ndarray, points: np.ndarray) -> np.ndarray:
+    angle = np.linalg.norm(vec, axis=1)
+    out = points.astype(np.float64, copy=True)
+    small = angle < 1e-12
+    if small.all():
+        return out
+    active = ~small
+    a = angle[active]
+    k = vec[active] / a[:, None]
+    p = points[active].astype(np.float64)
+    kxp = np.stack(
+        [
+            k[:, 1] * p[:, 2] - k[:, 2] * p[:, 1],
+            k[:, 2] * p[:, 0] - k[:, 0] * p[:, 2],
+            k[:, 0] * p[:, 1] - k[:, 1] * p[:, 0],
+        ],
+        axis=1,
+    )
+    kdp = np.einsum("ij,ij->i", k, p)
+    cos_a = np.cos(a)
+    sin_a = np.sin(a)
+    out[active] = (
+        p * cos_a[:, None] + kxp * sin_a[:, None] + k * kdp[:, None] * (1.0 - cos_a)[:, None]
+    )
+    return out
+
+
 class GyroDeskewer:
     def __init__(self, yaw_axis: str = "z", sign: float = 1.0, offset_us: float = 0.0):
         if yaw_axis not in "xyz":
@@ -91,7 +121,6 @@ class GyroDeskewer:
             return None
 
         raw = np.asarray(self._times, dtype=np.float64)
-        rates = np.asarray(self._rates, dtype=np.float64)
         # Unwrap relative to the first buffered sample (deltas are modulo-2^32).
         steps_us = np.diff(raw) % _TS_MODULUS
         unwrapped = np.empty_like(raw)
@@ -111,7 +140,14 @@ class GyroDeskewer:
         if first < 0 or last > span:
             return None
 
-        # Trapezoid integral of the yaw rate over the buffered samples.
+        # Trapezoid integral of ALL THREE gyro axes over the unwrapped clock —
+        # the rig's rotation vector since the buffer start (the yaw-only integral
+        # was the original deskew; handheld rigs pitch and roll within a spin as
+        # hard as they yaw, and every uncorrected tilt smeared its sweep into a
+        # facet of the fused scene — the "dodecahedron" room captures). The sign
+        # is applied at ingest (_all_rates), so the integral is the rig's own
+        # rotation; R(v) applied to the observed point recovers the spin-start
+        # frame (the same convention the yaw-only path used: Rz for pure yaw).
         dt = steps_us / 1e6
         if first == last:
             return points.copy()
@@ -119,25 +155,19 @@ class GyroDeskewer:
         hi = int(np.searchsorted(unwrapped, last, side="left")) + 1
         if dt[lo : max(lo + 1, hi - 1)].max() > _MAX_INNER_GAP_S:
             return None
-        integral = np.empty_like(unwrapped)
+        rates3 = np.asarray(self._all_rates, dtype=np.float64)  # (N, 3), sign included
+        integral = np.empty((len(raw), 3), dtype=np.float64)
         integral[0] = 0.0
-        np.cumsum(0.5 * (rates[:-1] + rates[1:]) * dt, out=integral[1:])
-
-        # Rotation accumulated since the spin's first point, in the lidar frame.
-        theta = self._sign * np.interp(point_us, unwrapped, integral)
-        theta -= np.interp(first, unwrapped, integral)
-
-        cos_t = np.cos(theta)
-        sin_t = np.sin(theta)
-        corrected = points.copy()
-        x = points[:, 0]
-        y = points[:, 1]
-        # Rz(theta) * p: a static world point appears in the sensor frame rotated by
-        # -theta while the rig rotates +theta since the spin's first point, so the
-        # inverse rotation recovers the spin-start frame.
-        corrected[:, 0] = x * cos_t - y * sin_t
-        corrected[:, 1] = x * sin_t + y * cos_t
-        return corrected
+        np.cumsum(
+            0.5 * (rates3[:-1] + rates3[1:]) * dt[:, None],
+            axis=0,
+            out=integral[1:],
+        )
+        base = np.array([np.interp(first, unwrapped, integral[:, k]) for k in range(3)])
+        vec = np.empty((points.shape[0], 3), dtype=np.float64)
+        for k in range(3):
+            vec[:, k] = np.interp(point_us, unwrapped, integral[:, k]) - base[k]
+        return _rotate_points(vec, points)
 
     # Rotation accumulated between two absolute sensor-clock times (µs), in the
     # body frame of the first time — the IMU-propagated prior the estimator uses

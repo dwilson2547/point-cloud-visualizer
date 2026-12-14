@@ -28,6 +28,12 @@ export interface LogRecordHeader {
   point_count: number;
   pose: Pose;
   point_format?: string; // absent in records written before v2 formats: xyz_rgb_i_v1
+  // Worker state when the batch was registered (absent in pre-0.9.0 records and
+  // for non-odometry publishers): whether the IMU deskew/gravity paths actually
+  // ran for this spin, and whether the IMU prior gated ICP.
+  imu_deskew?: boolean;
+  imu_gravity?: boolean;
+  gated?: boolean;
 }
 
 export interface LogRecord {

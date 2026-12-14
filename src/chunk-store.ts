@@ -385,6 +385,9 @@ export class ChunkStore {
         point_count: accepted.header.point_count,
         pose: accepted.pose.pose,
         point_format: format,
+        ...(accepted.header.imu_deskew !== undefined ? { imu_deskew: accepted.header.imu_deskew } : {}),
+        ...(accepted.header.imu_gravity !== undefined ? { imu_gravity: accepted.header.imu_gravity } : {}),
+        ...(accepted.header.gated !== undefined ? { gated: accepted.header.gated } : {}),
       };
       const logOffset = state.endOffset;
       state.endOffset = writer.append(record, accepted.payload); // as sent, not decoded

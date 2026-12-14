@@ -277,6 +277,9 @@ export class RawCapture {
         compression: 'none',
         stride_bytes: POINT_STRIDE_BYTES,
         bounds_local: bounds,
+        imu_deskew: result.imuDeskew,
+        imu_gravity: result.imuGravity,
+        gated: result.gated,
       },
       payload,
     );

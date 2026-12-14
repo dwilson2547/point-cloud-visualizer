@@ -104,6 +104,7 @@ def main() -> None:
                     sign=float(imu.get("sign", 1.0)),
                     offset_us=float(imu.get("offset_us", 0.0)),
                 )
+                yaw_axis_idx = "xyz".index(str(imu.get("yaw_axis", "z")))
             else:
                 deskewer = None
             if imu:
@@ -186,6 +187,19 @@ def main() -> None:
                 )
                 imu_delta = None
                 if rotation is not None:
+                    # Gravity levelling flattens every frame's tilt away before
+                    # registration, so two levelled frames can only differ in
+                    # yaw — the prior must not re-inject the pitch/roll the
+                    # leveller removed (they fought, and ICP cleaned up the
+                    # difference badly per spin: the faceted "dodecahedron"
+                    # room captures). Project the gyro rotation onto the yaw
+                    # axis when the leveller runs; the full 3-axis prior is
+                    # only coherent without levelling.
+                    if aligner is not None:
+                        rotation = rotation.copy()
+                        for i in range(3):
+                            if i != yaw_axis_idx:
+                                rotation[i] = 0.0
                     imu_delta = np.eye(4)
                     imu_delta[:3, :3] = rodrigues(rotation)
                     imu_delta[:3, 3] = odometry.last_delta[:3, 3]
