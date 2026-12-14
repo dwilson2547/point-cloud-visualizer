@@ -38,15 +38,19 @@ NOMINAL_T_AB = np.array([-99.975, 0.0, -99.975]) / 1000.0  # |t| = 141.351 mm
 
 @dataclass
 class CalibrationResult:
-    x_ab: np.ndarray  # 4x4, pose of B in A's frame
+    x_ab: np.ndarray  # 4x4, pose of B in A's frame (rigidity-gated hand-eye)
     map_fitness: float
     map_rmse: float
-    ref_spread_deg: float
+    ref_spread_deg: float   # M-consistency spread over clean windows
     ref_spread_m: float
-    handeye_x_ab: np.ndarray | None
     handeye_axis_ratio: float
-    seed_offset_deg: float = 0.0  # A's pose at B's session start (0 = static rig)
+    seed_offset_deg: float = 0.0   # A's pose at B's session start (carried into nothing now)
     seed_offset_m: float = 0.0
+    map_fitness_pre: float = 0.0   # fitness under the motion-derived M before ICP
+    icp_correction_deg: float = 0.0  # ICP refinement of M: agreement check
+    icp_correction_mm: float = 0.0
+    clean_windows: int = 0
+    total_windows: int = 0
 
     def summary(self) -> str:
         lines = []
@@ -58,20 +62,16 @@ class CalibrationResult:
         lines.append(f"X_AB translation: [{t_mm[0]:.2f}, {t_mm[1]:.2f}, {t_mm[2]:.2f}] mm | "
                      f"|t| = {np.linalg.norm(self.x_ab[:3, 3]) * 1000:.2f} mm "
                      f"(nominal 141.35) | delta from nominal {np.linalg.norm(t_delta) * 1000:.2f} mm")
-        lines.append(f"map ICP: fitness {self.map_fitness:.3f}, inlier rmse {self.map_rmse * 1000:.1f} mm")
-        lines.append(f"reference-pose stability: {self.ref_spread_deg:.3f} deg / {self.ref_spread_m * 1000:.1f} mm spread")
-        lines.append(f"seed assumption (A at B's start): {self.seed_offset_deg:.1f} deg / "
-                     f"{self.seed_offset_m * 100:.0f} cm from identity — "
-                     + ("valid" if self.seed_offset_deg < 10 and self.seed_offset_m < 0.5
-                        else "RIG MOVED BETWEEN SESSION STARTS, ICP seed unreliable"))
-        if self.handeye_x_ab is not None:
-            he = self.handeye_x_ab
-            lines.append(f"hand-eye X_AB: agrees with map-based within "
-                         f"{np.rad2deg(rotation_delta(he[:3, :3], self.x_ab[:3, :3])):.3f} deg / "
-                         f"{np.linalg.norm(he[:3, 3] - self.x_ab[:3, 3]) * 1000:.1f} mm "
-                         f"(axis conditioning {self.handeye_axis_ratio:.2f})")
-        else:
-            lines.append(f"hand-eye: insufficient axis diversity (ratio {self.handeye_axis_ratio:.2f}) — map-based only")
+        lines.append(f"rigid windows: {self.clean_windows}/{self.total_windows} | "
+                     f"axis conditioning {self.handeye_axis_ratio:.2f}")
+        lines.append(f"M-consistency over clean windows: {self.ref_spread_deg:.3f} deg / "
+                     f"{self.ref_spread_m * 1000:.1f} mm spread")
+        lines.append(f"map verification: fitness {self.map_fitness_pre:.3f} (motion-derived M) -> "
+                     f"{self.map_fitness:.3f} after ICP, rmse {self.map_rmse * 1000:.1f} mm | "
+                     f"ICP wanted to correct M by {self.icp_correction_deg:.3f} deg / "
+                     f"{self.icp_correction_mm:.1f} mm")
+        lines.append(f"rig pose at B's start (A odometry): {self.seed_offset_deg:.1f} deg / "
+                     f"{self.seed_offset_m * 100:.0f} cm from identity")
         return "\n".join(lines)
 
 
@@ -188,52 +188,6 @@ def x_from_reference(m: np.ndarray, session_a, session_b, pairs) -> np.ndarray:
     return np.asarray(xs)
 
 
-def hand_eye(session_a, session_b, pairs, *,
-             min_rotation_deg: float = 5.0, gap: int = 10) -> tuple[np.ndarray, float] | None:
-    """X_AB from conjugate relative motions: D_A = X · D_B · X^-1.
-
-    Motions are accumulated over `gap` consecutive pairs (~1 s at 10 Hz) so slow
-    walks still produce rotations past the threshold. Rotation: log-maps conjugate
-    as vectors, w_A = R_X w_B, solved by Procrustes (H = wa^T wb -> R = U V^T
-    minimises ||R w_B - w_A||). Translation: from (R R_b R^T - I) t = R t_b - t_a
-    per motion, least squares. Returns (X_AB, axis_conditioning) or None if the
-    motions lack axis diversity.
-    """
-    motion = []
-    for k in range(len(pairs) - gap):
-        i0, j0, _ = pairs[k]
-        i1, j1, _ = pairs[k + gap]
-        if i1 > i0 and j1 > j0:
-            d_a = inv(session_a[i0][1]) @ session_a[i1][1]
-            d_b = inv(session_b[j0][1]) @ session_b[j1][1]
-            if np.rad2deg(rotation_angle(d_a[:3, :3])) >= min_rotation_deg:
-                motion.append((d_a, d_b))
-    if len(motion) < 3:
-        return None
-
-    wa = np.array([log_rotation(d[0][:3, :3]) for d in motion])  # w_A = R_X w_B
-    wb = np.array([log_rotation(d[1][:3, :3]) for d in motion])
-    norms = np.linalg.norm(np.vstack([wa, wb]), axis=0)
-    if norms.min() / norms.max() < 0.05:
-        return None
-    u, s, vt = np.linalg.svd(wa.T @ wb)
-    r_x = u @ vt
-    if np.linalg.det(r_x) < 0:
-        u[:, -1] *= -1
-        r_x = u @ vt
-
-    rows, rhs = [], []
-    for d_a, d_b in motion:
-        rb, tb_ = d_b[:3, :3], d_b[:3, 3]
-        ta_ = d_a[:3, 3]
-        rows.append(r_x @ rb @ r_x.T - np.eye(3))
-        rhs.append(r_x @ tb_ - ta_)
-    t_x, *_ = np.linalg.lstsq(np.vstack(rows), np.concatenate(rhs), rcond=None)
-    x_ab = se3(r_x, t_x)
-    conditioning = s[1] / s[0] if s[0] > 0 else 0.0
-    return x_ab, conditioning
-
-
 def active_pairs(session_a, session_b, pairs, *, window: int = 10,
                  min_speed: float = 0.05) -> list[tuple[int, int, float]]:
     """Pairs where both sensors are translating: over `window` batches (~1 s),
@@ -252,56 +206,149 @@ def active_pairs(session_a, session_b, pairs, *, window: int = 10,
     return keep
 
 
+def motion_windows(session_a, session_b, pairs, *, gap: int = 10):
+    """Relative motions over gap-spaced pairs: (D_A, D_B, T_A, T_B, pair index).
+    D_A = X D_B X^-1 must hold for the true extrinsic on every window."""
+    for k in range(len(pairs) - gap):
+        i0, j0, _ = pairs[k]
+        i1, j1, _ = pairs[k + gap]
+        if i1 > i0 and j1 > j0:
+            d_a = inv(session_a[i0][1]) @ session_a[i1][1]
+            d_b = inv(session_b[j0][1]) @ session_b[j1][1]
+            yield d_a, d_b, session_a[i0][1], session_b[j0][1], k
+
+
+def rigidity_filter(windows, *, max_rot_mismatch_deg: float = 3.0,
+                    max_trans_rel_mismatch: float = 0.25, min_trans: float = 0.05):
+    """Windows where both odometers agree the rig moved rigidly: rotation angles
+    equal (frame-independent on a rigid rig), translation magnitudes equal.
+    Divergence bursts on either side (measured: 174 deg claimed vs 0.9 deg real)
+    are dropped here instead of poisoning the solve."""
+    clean = []
+    for d_a, d_b, t_a, t_b, k in windows:
+        aa = rotation_angle(d_a[:3, :3])
+        ab = rotation_angle(d_b[:3, :3])
+        ta = float(np.linalg.norm(d_a[:3, 3]))
+        tb = float(np.linalg.norm(d_b[:3, 3]))
+        if abs(aa - ab) > np.deg2rad(max_rot_mismatch_deg):
+            continue
+        if max(ta, tb) > min_trans and abs(ta - tb) / max(ta, tb) > max_trans_rel_mismatch:
+            continue
+        clean.append((d_a, d_b, t_a, t_b, k))
+    return clean
+
+
+def hand_eye(windows, *, min_rotation_deg: float = 5.0) -> tuple[np.ndarray, float] | None:
+    """X_AB from conjugate relative motions: D_A = X · D_B · X^-1.
+
+    Rotation: log-maps conjugate as vectors, w_A = R_X w_B, solved by Procrustes
+    (H = wa^T wb -> R = U V^T minimises ||R w_B - w_A||). Translation: from
+    (R R_b R^T - I) t = R t_b - t_a per window, least squares. Returns
+    (X_AB, axis_conditioning) or None if the rotations lack axis diversity.
+    """
+    rotating = [w for w in windows
+                if np.rad2deg(rotation_angle(w[0][:3, :3])) >= min_rotation_deg]
+    if len(rotating) < 3:
+        return None
+    wa = np.array([log_rotation(w[0][:3, :3]) for w in rotating])  # w_A = R_X w_B
+    wb = np.array([log_rotation(w[1][:3, :3]) for w in rotating])
+    norms = np.linalg.norm(np.vstack([wa, wb]), axis=0)
+    if norms.min() / norms.max() < 0.05:
+        return None
+    u, s, vt = np.linalg.svd(wa.T @ wb)
+    r_x = u @ vt
+    if np.linalg.det(r_x) < 0:
+        u[:, -1] *= -1
+        r_x = u @ vt
+
+    rows, rhs = [], []
+    for d_a, d_b, *_ in windows:
+        rb, tb_ = d_b[:3, :3], d_b[:3, 3]
+        ta_ = d_a[:3, 3]
+        rows.append(r_x @ rb @ r_x.T - np.eye(3))
+        rhs.append(r_x @ tb_ - ta_)
+    t_x, *_ = np.linalg.lstsq(np.vstack(rows), np.concatenate(rhs), rcond=None)
+    x_ab = se3(r_x, t_x)
+    return x_ab, (s[1] / s[0] if s[0] > 0 else 0.0)
+
+
 def calibrate(session_a, session_b, *, stride: int = 2, voxel: float = 0.05,
               seed: np.ndarray | None = None) -> CalibrationResult:
+    """Hand-eye primary (rigidity-gated windows), map ICP verification.
+
+    Measured on the first two room captures: server-side odometry on a handheld
+    dual head diverges in bursts (no deskew on one or both channels), which makes
+    seeded map-to-map ICP the weak link — a boxy room under a bad seed converges
+    to symmetry flips. Rigidity-gated hand-eye uses only windows where both
+    odometers agree the rig moved rigidly, and needs no seed at all; the map
+    alignment M = T_A(t) · X · T_B(t)^-1 then must be constant over the clean
+    windows (its spread is the stability metric), and ICP against that M is a
+    geometric cross-check, not the estimator.
+    """
     if seed is None:
         seed = se3(NOMINAL_R_AB, NOMINAL_T_AB)
+
+    b_start = min(range(len(session_a)),
+                  key=lambda k: abs(session_a[k][0] - session_b[0][0]))
+    t0 = session_a[b_start][1]
+    seed_m = t0 @ seed
+
     pairs = active_pairs(session_a, session_b, pair_sessions(session_a, session_b))
     if not pairs:
         raise SystemExit("no paired-motion window found — the walk never overlaps both sessions")
 
-    # maps from the active window only (deduplicated indices, strided)
-    ia = sorted({i for i, _, _ in pairs})
-    ib = sorted({j for _, j, _ in pairs})
-    sub_a = [session_a[i] for i in ia]
-    sub_b = [session_b[j] for j in ib]
-    # pair indices into the sub-sessions
-    pos_a = {v: k for k, v in enumerate(ia)}
-    pos_b = {v: k for k, v in enumerate(ib)}
-    sub_pairs = [(pos_a[i], pos_b[j], 0.0) for i, j, _ in pairs]
+    windows = list(motion_windows(session_a, session_b, pairs))
+    clean = rigidity_filter(windows)
+    if len(clean) < 5:
+        raise SystemExit(f"only {len(clean)} rigid motion windows of {len(windows)} — "
+                         "recapture with slower, smoother motion")
 
-    map_a = build_map(sub_a, stride=stride, voxel=voxel)
-    map_b = build_map(sub_b, stride=stride, voxel=voxel)
-    m, fitness, rmse = icp_align(map_a, map_b, seed)
+    he = hand_eye(clean)
+    if he is None:
+        raise SystemExit("hand-eye refused: rotation axes too one-dimensional "
+                         "(yaw-only walk) and map ICP is untrustworthy on this data — "
+                         "recapture with pitch/roll variety")
+    x_ab, conditioning = he
 
-    # reference pairs, spread over the active window
-    mid = len(sub_pairs) // 6
-    ref = sub_pairs[mid: 5 * len(sub_pairs) // 6]
-    xs = x_from_reference(m, sub_a, sub_b, ref)
-    r_angles = [np.rad2deg(rotation_delta(x[:3, :3], xs[0][:3, :3])) for x in xs]
-    t_deltas = [np.linalg.norm(x[:3, 3] - xs[0][:3, 3]) for x in xs]
+    # world-alignment consistency: M = T_A · X · T_B^-1 must be constant over clean windows
+    ms = np.array([t_a @ x_ab @ inv(t_b) for _, _, t_a, t_b, _ in clean])
+    ref = np.median(ms, axis=0)
+    m_spread_deg = max(np.rad2deg(rotation_delta(m[:3, :3], ref[:3, :3])) for m in ms)
+    m_spread_m = max(float(np.linalg.norm(m[:3, 3] - ref[:3, 3])) for m in ms)
 
-    he = hand_eye(session_a, session_b, pairs)
-    he_x, cond = (he if he else (None, 0.0))
-
-    # seed-assumption check: the ICP seed presumes the rig was static between the
-    # two session starts, i.e. A's odometry pose at B's first batch is ~identity
-    b_start = min(range(len(session_a)),
-                  key=lambda k: abs(session_a[k][0] - session_b[0][0]))
-    t0 = session_a[b_start][1]
-    seed_deg = np.rad2deg(rotation_angle(t0[:3, :3]))
-    seed_m = float(np.linalg.norm(t0[:3, 3]))
+    # geometric verification: maps built from the active window, B-map under the
+    # motion-derived M, then ICP allowed to refine — a large refinement says the
+    # hand-eye X disagrees with the geometry
+    ia = sorted({p[0] for p in pairs})
+    ib = sorted({p[1] for p in pairs})
+    map_a = build_map([session_a[i] for i in ia], stride=stride, voxel=voxel)
+    map_b = build_map([session_b[j] for j in ib], stride=stride, voxel=voxel)
+    import open3d as o3d
+    def fitness_under(T):
+        source = o3d.geometry.PointCloud(); source.points = o3d.utility.Vector3dVector(map_b)
+        target = o3d.geometry.PointCloud(); target.points = o3d.utility.Vector3dVector(map_a)
+        ev = o3d.pipelines.registration.evaluate_registration(source, target, 0.06, T)
+        return ev.fitness
+    fit_pre = fitness_under(ref)
+    m_icp, fit_post, rmse = icp_align(map_a, map_b, ref)
+    corr = m_icp @ inv(ref)
+    icp_corr_deg = np.rad2deg(rotation_angle(corr[:3, :3]))
+    icp_corr_mm = float(np.linalg.norm(corr[:3, 3])) * 1000
 
     return CalibrationResult(
-        x_ab=inv(np.median(xs, axis=0)),
-        map_fitness=float(fitness),
+        x_ab=x_ab,
+        map_fitness=float(fit_post),
         map_rmse=float(rmse),
-        ref_spread_deg=float(max(r_angles[1:])),
-        ref_spread_m=float(max(t_deltas[1:])),
-        handeye_x_ab=he_x,
-        handeye_axis_ratio=float(cond),
-        seed_offset_deg=float(seed_deg),
-        seed_offset_m=seed_m,
+        ref_spread_deg=float(m_spread_deg),
+        ref_spread_m=float(m_spread_m),
+        handeye_axis_ratio=float(conditioning),
+        seed_offset_deg=float(np.rad2deg(rotation_angle(t0[:3, :3]))),
+        seed_offset_m=float(np.linalg.norm(t0[:3, 3])),
+        map_fitness_pre=float(fit_pre),
+        icp_correction_deg=float(icp_corr_deg),
+        icp_correction_mm=float(icp_corr_mm),
+        clean_windows=len(clean),
+        total_windows=len(windows),
     )
 
 
@@ -351,13 +398,14 @@ def synthetic_self_test() -> None:
     print("[self-test] recovered X_AB vs truth:")
     print(f"  rotation error {np.rad2deg(rotation_delta(result.x_ab[:3, :3], true_x_ab[:3, :3])):.4f} deg")
     print(f"  translation error {np.linalg.norm(result.x_ab[:3, 3] - true_x_ab[:3, 3]) * 1000:.2f} mm")
-    if result.handeye_x_ab is not None:
-        print(f"  hand-eye rotation error "
-              f"{np.rad2deg(rotation_delta(result.handeye_x_ab[:3, :3], true_x_ab[:3, :3])):.4f} deg")
-        print(f"  hand-eye translation error "
-              f"{np.linalg.norm(result.handeye_x_ab[:3, 3] - true_x_ab[:3, 3]) * 1000:.2f} mm")
+    print(f"  M-consistency spread: {result.ref_spread_deg:.4f} deg / {result.ref_spread_m * 1000:.2f} mm")
+    print(f"  map verification: ICP wanted to correct M by "
+          f"{result.icp_correction_deg:.4f} deg / {result.icp_correction_mm:.2f} mm "
+          f"(fitness {result.map_fitness_pre:.3f} -> {result.map_fitness:.3f})")
     assert np.rad2deg(rotation_delta(result.x_ab[:3, :3], true_x_ab[:3, :3])) < 0.5, "rotation recovery failed"
     assert np.linalg.norm(result.x_ab[:3, 3] - true_x_ab[:3, 3]) < 0.02, "translation recovery failed"
+    assert result.ref_spread_deg < 0.1 and result.ref_spread_m < 0.001, "M consistency failed"
+    assert result.icp_correction_deg < 0.2 and result.icp_correction_mm < 10, "map verification failed"
 
 
 def _axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
@@ -406,9 +454,9 @@ def main(argv: list[str] | None = None) -> int:
             json.dump({"x_ab": npose,
                        "map_fitness": result.map_fitness,
                        "map_rmse_m": result.map_rmse,
-                       "handeye": None if result.handeye_x_ab is None else {
-                           "translation_m": result.handeye_x_ab[:3, 3].tolist(),
-                           "rotation": result.handeye_x_ab[:3, :3].tolist()}}, f, indent=2)
+                       "m_consistency_spread_deg": result.ref_spread_deg,
+                       "clean_windows": result.clean_windows,
+                       "total_windows": result.total_windows}, f, indent=2)
     return 0
 
 
