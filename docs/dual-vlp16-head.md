@@ -76,11 +76,22 @@ current pipeline already produces per session.
 
 Prerequisites:
 
-1. **Dual capture.** The forwarder (`src/vlp16-forwarder.ts`) binds one UDP port and treats all
-   packets as one sensor. Simplest path: each VLP-16's web UI set to its own unicast host:port,
-   two forwarder instances, two sessions (A and B) recorded over the same walk. The raw-capture
-   journal (decisions/0010) then makes the walk replayable for both sensors. A single-session
-   variant with source-IP tagging is a later refinement if two sessions prove clumsy.
+1. **Dual capture.** Two sensors, two NICs, two subnets on the NUC capture host (planned; NUC state
+   verified 2026-12-15 — USB adapter present as `enxa0cec812adfa`, Realtek RTL8152):
+   - `eno1` → original sensor, host `192.168.1.100/24` (existing netplan), sensor stays at factory
+     `192.168.1.201`, forwarder binds `192.168.1.100:2368`.
+   - `enxa0cec812adfa` → second sensor on its own subnet: host `192.168.2.100/24`, sensor re-IP'd
+     to `192.168.2.201`, forwarder binds `192.168.2.100:2369`. Isolated subnets mean both sensors
+     shipping with the same factory IP (`192.168.1.201`) never conflict.
+   - The forwarder gained `--udp-bind-address` for this: a VLP-16's `host.addr` reverts to
+     broadcast on every power-cycle
+     ([issue](./issues/2026_07_17_vlp16_host_dest_not_persisted.md)), so per-boot the unicast
+     destination must be re-applied via the web API on *both* sensors anyway — and binding each
+     forwarder to its NIC address makes a missed re-application a clean empty channel instead of
+     two broadcast streams silently landing in one socket.
+   - Two forwarder instances, two session IDs (`<walk>-a` / `<walk>-b`), same walk; the raw-capture
+     journal (decisions/0010) makes both replayable. Data rate per VLP-16 is a few Mbit/s — the
+     cheap 10/100 USB adapter has ~25× headroom; watch the forwarder's drop counters for flake.
 2. **Per-sensor factory calibration files.** The repo's `vlp16-calibration.json` is nominal
    vertical angles; each unit has its own factory corrections downloadable from its web UI. Use
    one file per sensor, or the extrinsic estimate absorbs per-laser error it shouldn't.
