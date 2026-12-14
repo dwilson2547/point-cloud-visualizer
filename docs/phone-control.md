@@ -1,5 +1,15 @@
 # Phone control over BLE — plan
 
+> **Status (2026-12-15): phase 1 agent is LIVE on the NUC** — `pcv-bt-agent`
+> registers its GATT app and advertises as `pcv-edge` (verified via
+> `busctl … GetAll` on `org.bluez.LEAdvertisement1`). The blocker had been
+> BlueZ 5.64's `parse_chrc_flags()` rejecting the generic `encrypt-authenticated`
+> flag (journalctl: "Invalid characteristic flag") — directional
+> `encrypt-authenticated-read`/`-write` flags fixed it; the advertisement also
+> needed `@dbus_property` accessors rather than a `GetAll` method. Remaining for
+> phase 1: the first real phone pairing drill (numeric comparison UX, range).
+> The edge install record lives in `edge/pcv-bt-agent/README.md`.
+
 The edge rig (thin client eventually; the NUC today) must be usable in the
 field with nothing but a phone: pick a wifi network (often the phone's own
 hotspot), start and stop captures, shut the machine down, and open the live

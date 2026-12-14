@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.9.11] — 2026-12-15
+
+### pcv-bt-agent live: BlueZ 5.64 GATT registration root-caused
+
+The BLE control agent now registers and advertises on the NUC
+(`pcv-edge`, service `9c02f0aa-…-5b01`), verified via `busctl` against
+`org.bluez.LEAdvertisement1` with the unit active — the phone-control plan's
+phase 1 hardware milestone (`docs/phone-control.md` status note).
+
+Two defects in `edge/pcv-bt-agent` blocked `RegisterApplication`:
+
+1. **Directional security flags** — BlueZ 5.64's `parse_chrc_flags()` rejects
+   the generic `encrypt-authenticated` characteristic flag ("Invalid
+   characteristic flag" in `journalctl -u bluetooth`); the status/command
+   characteristics need `encrypt-authenticated-read` and
+   `encrypt-authenticated-write` respectively.
+2. **Advertisement as properties** — `org.bluez.LEAdvertisement1` members
+   (Type, ServiceUUIDs, LocalName, IncludeTxPower) served as `@dbus_property`
+   accessors, not a `GetAll` @method (which Properties.GetAll ignored,
+   returning an empty `a{sv}`).
+
+Agent tests: 18 passing. Next: the first real phone pairing drill
+(numeric-comparison UX, range), then phase 2 (`wifi_set` + capture control,
+pending the `pcv-forwarder.service` unit).
+
 ## [0.9.10] — 2026-12-15
 
 ### Forwarder outage buffering: SSD spool + raw-capture resume
