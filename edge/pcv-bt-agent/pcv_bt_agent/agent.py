@@ -142,14 +142,21 @@ class Advertisement(ServiceInterface):
     def Release(self) -> None:
         log.info("advertisement released by bluez")
 
-    @method()
-    def GetAll(self, interface: "s") -> "a{sv}":  # noqa: F821
-        return {
-            "Type": Variant("s", "peripheral"),
-            "ServiceUUIDs": Variant("as", [PCV_CONTROL_SERVICE]),
-            "LocalName": Variant("s", ADVERTISEMENT_LOCAL_NAME),
-            "IncludeTxPower": Variant("b", True),
-        }
+    @dbus_property(access=PropertyAccess.READ)
+    def Type(self) -> "s":  # noqa: F821
+        return "peripheral"
+
+    @dbus_property(access=PropertyAccess.READ)
+    def ServiceUUIDs(self) -> "as":  # noqa: F821
+        return [PCV_CONTROL_SERVICE]
+
+    @dbus_property(access=PropertyAccess.READ)
+    def LocalName(self) -> "s":  # noqa: F821
+        return ADVERTISEMENT_LOCAL_NAME
+
+    @dbus_property(access=PropertyAccess.READ)
+    def IncludeTxPower(self) -> "b":  # noqa: F821
+        return True
 
 
 class Agent:
@@ -169,11 +176,11 @@ class Agent:
         service_path = f"{AGENT_PATH}/service0"
         self.service = Service(PCV_CONTROL_SERVICE)
         self.status_char = Characteristic(
-            PCV_CHAR_STATUS, ["read", "notify", "encrypt-authenticated"],
+            PCV_CHAR_STATUS, ["read", "notify", "encrypt-authenticated-read"],
             f"{service_path}/char1", service_path,
         )
         self.command_char = Characteristic(
-            PCV_CHAR_COMMAND, ["write", "encrypt-authenticated"],
+            PCV_CHAR_COMMAND, ["write", "encrypt-authenticated-write"],
             f"{service_path}/char0", service_path,
             on_write=self._enqueue_command,
         )

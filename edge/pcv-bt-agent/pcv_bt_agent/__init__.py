@@ -15,10 +15,11 @@ run on the D-Bus event loop, so handlers are dispatched to a worker thread to
 keep the loop responsive (a netplan apply can take seconds).
 
 UUIDs: one 128-bit base with sequential low bytes. Flags include
-"encrypt-authenticated" on both characteristics: an unpaired phone gets
-nothing — pairing (once, in the field) is what protects the wifi password
-and the shutdown command. The BLE surface reaches exactly nmcli/netplan, one
-systemd unit, and shutdown(8); never a shell.
+"encrypt-authenticated-read" / "encrypt-authenticated-write" on the status and
+command characteristics respectively: an unpaired phone gets nothing — pairing
+(once, in the field) is what protects the wifi password and the shutdown
+command. The BLE surface reaches exactly nmcli/netplan, one systemd unit, and
+shutdown(8); never a shell.
 """
 
 from __future__ import annotations
