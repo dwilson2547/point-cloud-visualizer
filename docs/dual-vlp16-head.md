@@ -180,3 +180,29 @@ The lip that fixes the bolt alignment is still worth printing overnight, but it 
 improvement, not a blocker: with calibration in place the v1 head is usable now. A closer-to-nominal
 mount shrinks the correction the ICP has to find and keeps the seed valid if the head is ever
 bumped or rebuilt.
+
+## Calibration sessions — measured findings (2026-12-14)
+
+Three room-walk capture attempts against `pcv_align.dual_calibrate` (rigidity-gated hand-eye
+primary, map ICP verification — see its module docstring for the architecture, which these
+captures drove):
+
+| capture | channels | rigid windows | M-consistency | verdict |
+|---|---|---|---|---|
+| walk1 | A deskewed (suspect offset), B raw | ~none | 180°/1.7 m | A's odometry diverged: 174° claimed rotation vs 0.9° real on the same rig; 462 m of phantom path in 101 s. `analyze-imu-sync`: gyro alive (225° integrated yaw), 0.000 correlation with lidar motion — tracking broken, not the IMU |
+| walk3 | both raw | 24/268 | 21°/0.9 m | better but starved; tracking bursts on both sides (35° vs 3° windows) |
+| walk4 (deliberately slow) | both raw | 125/568 | 28°/0.8 m | pace doubled the clean yield; drift disagreement still ~28° over the walk |
+
+Conclusion: raw KISS-ICP on the dual head at room scale cannot produce calibration-grade
+trajectories — the 100 ms spin smear at 1–3 m wall distances breaks tracking in bursts, and the
+July single-sensor numbers (Z std 5.82 m raw vs 1.73 m deskewed) said the same thing. The CW
+chirality fix (0.9.1) is verified live in all three parsers (dist rebuilt after the fix, worker
+runs from repo source) and is mirror-invariant for single-sensor odometry anyway — not a factor.
+
+**Next step — offline deskew reprocessing:** one IMU stream, two sensor clock offsets measured
+offline (gyro-vs-scan-matcher cross-correlation per sensor), both raw journals replayed through
+deskewed odometry, then recalibrate. Walk1's raw + `.imu` journals are the development dataset.
+Production fixes this implies: (a) the CDC-reopen deskew-offset invalidation for A's live path
+(the measure tool → forwarder reopen sequence resets the ESP32 clock base), (b) B's live deskew
+from the same IMU server-side (the worker has both the IMU records and B's offset available in
+the raw-capture pipeline).
