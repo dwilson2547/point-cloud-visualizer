@@ -29,7 +29,7 @@ import { ChunkStore, DurableBatchError, type ObservationFilter, type RebuildResu
 import { validatePoseCorrections } from './pose-corrections.js';
 import { IggyHttpClient } from './iggy-http.js';
 import { IggyConsumer } from './iggy-consumer.js';
-import type { LogRecord } from './batch-log.js';
+import { replayLog, type LogRecord } from './batch-log.js';
 import type { CreateSessionMessage } from './protocol.js';
 import { RAW_IMU_FORMAT } from './protocol.js';
 import { RawJournalWriter } from './raw-journal.js';
@@ -38,6 +38,9 @@ import { OdomWorker } from './odom-worker.js';
 import type { LaserCalibration } from './vlp32-calibration.js';
 import {
   INGEST_FORMATS,
+  INGEST_FORMAT_Q4,
+  Q4_METERS,
+  Q4_STRIDE_BYTES,
   SERVE_FORMATS,
   SERVE_FORMAT_Q8,
   Q8_STEPS,
@@ -221,13 +224,16 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  const sessionResourceMatch = url.pathname.match(/^\/sessions\/([^/]+)\/(log|pose-corrections|rebuild)$/);
+  const sessionResourceMatch = url.pathname.match(
+    /^\/sessions\/([^/]+)\/(log|pose-corrections|rebuild|timeline|trim)$/,
+  );
   if (sessionResourceMatch) {
     void handleSessionResource(
       req,
       res,
+      url,
       decodeURIComponent(sessionResourceMatch[1]),
-      sessionResourceMatch[2] as 'log' | 'pose-corrections' | 'rebuild',
+      sessionResourceMatch[2] as 'log' | 'pose-corrections' | 'rebuild' | 'timeline' | 'trim',
     );
     return;
   }
@@ -248,8 +254,9 @@ const server = http.createServer((req, res) => {
 async function handleSessionResource(
   req: http.IncomingMessage,
   res: http.ServerResponse,
+  url: URL,
   sessionId: string,
-  resource: 'log' | 'pose-corrections' | 'rebuild',
+  resource: 'log' | 'pose-corrections' | 'rebuild' | 'timeline' | 'trim',
 ): Promise<void> {
   if (!sessionStore.hasSession(sessionId)) {
     res.writeHead(404, { 'content-type': 'application/json' });
@@ -288,10 +295,72 @@ async function handleSessionResource(
       fs.createReadStream(logPath, { start, end: stat.size - 1 }).pipe(res);
       return;
     }
+    if (resource === 'timeline' && req.method === 'GET') {
+      const logPath = chunkStore.sessionLogPath(sessionId);
+      if (!fs.existsSync(logPath)) {
+        res.writeHead(404).end('No batch log for this session');
+        return;
+      }
+      const strideParam = Number.parseInt(url.searchParams.get('stride') ?? '4', 10);
+      const stride = Number.isFinite(strideParam) ? Math.min(64, Math.max(1, strideParam)) : 4;
+      const poses = chunkStore.getSessionTimelinePoses(sessionId);
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      const fileHeader = Buffer.allocUnsafe(8);
+      fileHeader.writeUInt32LE(0x54564350, 0); // 'PCVT'
+      fileHeader.writeUInt32LE(1, 4);
+      res.write(fileHeader);
+      replayLog(logPath, 0, (record) => {
+        const format = record.header.point_format ?? POINT_FORMAT;
+        const srcStride = format === INGEST_FORMAT_Q4 ? Q4_STRIDE_BYTES : POINT_STRIDE_BYTES;
+        const total = Math.floor(record.payload.byteLength / srcStride);
+        const count = Math.ceil(total / stride);
+        const pose = poses.get(record.header.sequence) ?? record.header.pose;
+        const batchBuf = Buffer.allocUnsafe(44 + count * Q4_STRIDE_BYTES);
+        batchBuf.writeUInt32LE(record.header.sequence >>> 0, 0);
+        batchBuf.writeDoubleLE(Date.parse(record.header.timestamp) || 0, 4);
+        batchBuf.writeFloatLE(pose.translation_m[0], 12);
+        batchBuf.writeFloatLE(pose.translation_m[1], 16);
+        batchBuf.writeFloatLE(pose.translation_m[2], 20);
+        batchBuf.writeFloatLE(pose.rotation_xyzw[0], 24);
+        batchBuf.writeFloatLE(pose.rotation_xyzw[1], 28);
+        batchBuf.writeFloatLE(pose.rotation_xyzw[2], 32);
+        batchBuf.writeFloatLE(pose.rotation_xyzw[3], 36);
+        batchBuf.writeUInt32LE(count >>> 0, 40);
+        let outOffset = 44;
+        if (format === INGEST_FORMAT_Q4) {
+          for (let i = 0; i < total; i += stride) {
+            const src = i * Q4_STRIDE_BYTES;
+            record.payload.copy(batchBuf, outOffset, src, src + Q4_STRIDE_BYTES);
+            outOffset += Q4_STRIDE_BYTES;
+          }
+        } else {
+          for (let i = 0; i < total; i += stride) {
+            const src = i * POINT_STRIDE_BYTES;
+            const qx = Math.max(-32768, Math.min(32767, Math.round(record.payload.readFloatLE(src) / Q4_METERS)));
+            const qy = Math.max(-32768, Math.min(32767, Math.round(record.payload.readFloatLE(src + 4) / Q4_METERS)));
+            const qz = Math.max(-32768, Math.min(32767, Math.round(record.payload.readFloatLE(src + 8) / Q4_METERS)));
+            batchBuf.writeInt16LE(qx, outOffset);
+            batchBuf.writeInt16LE(qy, outOffset + 2);
+            batchBuf.writeInt16LE(qz, outOffset + 4);
+            batchBuf[outOffset + 6] = record.payload.readUInt16LE(src + 15) >> 8;
+            outOffset += Q4_STRIDE_BYTES;
+          }
+        }
+        res.write(batchBuf);
+      });
+      res.end();
+      return;
+    }
     if (resource === 'pose-corrections' && req.method === 'GET') {
       const corrections = chunkStore.getPoseCorrections(sessionId);
       res.writeHead(corrections ? 200 : 404, { 'content-type': 'application/json' });
       res.end(JSON.stringify(corrections ?? { error: 'No pose corrections installed' }));
+      return;
+    }
+    if (resource === 'trim' && req.method === 'GET') {
+      const trim = chunkStore.getSessionTrim(sessionId);
+      res.writeHead(trim ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(trim ? { session_id: sessionId, ...trim } : { error: 'No trim installed' }));
       return;
     }
     let rebuilt: RebuildResult;
@@ -301,6 +370,25 @@ async function handleSessionResource(
       rebuilt = chunkStore.setPoseCorrections(sessionId, corrections);
     } else if (resource === 'pose-corrections' && req.method === 'DELETE') {
       rebuilt = chunkStore.setPoseCorrections(sessionId, null);
+    } else if (resource === 'trim' && req.method === 'PUT') {
+      const body = (await readJsonBody(req, 64 * 1024)) as Record<string, unknown>;
+      const minSeq = body?.min_sequence;
+      const maxSeq = body?.max_sequence;
+      if (minSeq !== undefined && (typeof minSeq !== 'number' || !Number.isInteger(minSeq) || minSeq < 0)) {
+        throw new Error('trim.min_sequence must be a non-negative integer');
+      }
+      if (maxSeq !== undefined && (typeof maxSeq !== 'number' || !Number.isInteger(maxSeq) || maxSeq < 0)) {
+        throw new Error('trim.max_sequence must be a non-negative integer');
+      }
+      if (minSeq !== undefined && maxSeq !== undefined && minSeq > maxSeq) {
+        throw new Error('trim.min_sequence must be <= trim.max_sequence');
+      }
+      rebuilt = chunkStore.setSessionTrim(sessionId, {
+        ...(minSeq !== undefined ? { min_sequence: minSeq } : {}),
+        ...(maxSeq !== undefined ? { max_sequence: maxSeq } : {}),
+      });
+    } else if (resource === 'trim' && req.method === 'DELETE') {
+      rebuilt = chunkStore.setSessionTrim(sessionId, null);
     } else if (resource === 'rebuild' && req.method === 'POST') {
       rebuilt = chunkStore.rebuildSession(sessionId);
     } else {

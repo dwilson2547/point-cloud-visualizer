@@ -87,3 +87,23 @@ counting below exists.
   the primary path for the movable-vs-solid probability and for dynamic-object detection.
 - **Temporal decay** for dynamic scenes (a person walking through the room) rides on the ray
   evidence above (hit-then-cleared voxels are the movers), not on opportunity counting.
+
+## Offline ray-traversal cleaning (2026-12-14)
+
+`scripts/clean-session-rays.py` runs an offline pass-through analysis over a session's `.log`
+(respecting `.trim.json` and installed pose corrections): for each batch it casts rays from the
+sensor origin to `(endpoint - margin)` and counts how many times other rays shoot *through* an
+occupied voxel. Solid walls block rays; moving targets and window ghosts get shot through.
+
+Measured on trimmed `vlp16-batterywalk3-fixed` (`2,751` batches, `0.06 m` voxels, `--ray-stride 4`,
+`min_hits=2`, `max_pass_ratio=2.0`):
+- **Kept static voxels:** `205,156` of `332,069` (`61.8%`, `26.5M / 27.9M` points)
+- **Removed:** `45,442` below `min_hits` + `81,471` shot-through (`24.5%`)
+
+## Planned post-capture pipeline & goals
+
+- **Composable post-capture workflows:** Keep raw captures lossless, let the user trim bad
+  segments non-destructively (with UI undo/trim management outside timeline mode), and feed the
+  trimmed capture into selectable pipelines (loop-closure alignment, ray-traversal cleaning,
+  configurable histogram thresholding for consistent vs. transient returns, and surface/object
+  cleanup).

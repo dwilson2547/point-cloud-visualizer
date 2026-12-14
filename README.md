@@ -77,6 +77,10 @@ A TypeScript server (`src/`), a Three.js viewer (`public/`), Velodyne and synthe
 - `GET /sessions/:sessionId/log` for the raw batch log
 - `GET|PUT|DELETE /sessions/:sessionId/pose-corrections` and `POST /sessions/:sessionId/rebuild`
   for the alignment layer
+- `GET /sessions/:sessionId/timeline` and `GET|PUT|DELETE /sessions/:sessionId/trim` for
+  client-side timeline scrubbing and non-destructive session trimming (`data/poses/<id>.trim.json`)
+- `scripts/clean-session-rays.py` for offline ray-traversal cleaning (moving-target and window
+  ghost removal)
 - `WS /ws/ingest` for publisher connections
 - an optional Apache Iggy consumer as a second inlet (`IGGY_HTTP_URL`; [`docs/pubsub.md`](docs/pubsub.md))
 - `WS /ws/view` for viewer connections

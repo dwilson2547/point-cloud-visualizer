@@ -60,6 +60,17 @@
         justify-content: space-around; pointer-events: none; }
       #split-labels .tag { padding: 2px 10px; background: rgba(14,18,26,0.78);
         border: 1px solid #2a3550; border-radius: 5px; color: #8fb7ff; }
+      #timeline-bar { position: fixed; bottom: 56px; left: 12px; right: 12px; display: none;
+        align-items: center; gap: 10px; padding: 8px 12px; background: rgba(14,18,26,0.88);
+        border: 1px solid #2a3550; border-radius: 8px; backdrop-filter: blur(6px); }
+      #timeline-bar.open { display: flex; }
+      #timeline-bar button { background: #1b2740; border: 1px solid #2a3550; color: #cdd6e4;
+        border-radius: 5px; padding: 4px 10px; font: inherit; cursor: pointer; }
+      #timeline-bar button:hover { background: #24345a; }
+      #timeline-bar input[type="range"] { flex: 1; accent-color: #4a6db3; cursor: pointer; }
+      #timeline-bar select { background: #0b0e13; border: 1px solid #2a3550; color: #cdd6e4;
+        border-radius: 5px; padding: 3px 6px; font: inherit; }
+      #tl-info { color: #e6edf7; font-variant-numeric: tabular-nums; white-space: nowrap; }
     </style>
     <script type="importmap">
       { "imports": { "three": "./vendor/three.module.js" } }
@@ -106,6 +117,29 @@
       <input id="edl" type="checkbox" checked />
       <label for="edl-strength" title="eye-dome lighting strength">str</label>
       <input id="edl-strength" type="number" min="0" step="0.1" value="1" class="num" />
+      <span class="sep"></span>
+      <button id="timeline-toggle" title="load batch log and scrub through time">timeline</button>
+    </div>
+    <div id="timeline-bar">
+      <button id="tl-play">play</button>
+      <button id="tl-prev" title="previous batch">&lt;</button>
+      <button id="tl-next" title="next batch">&gt;</button>
+      <input id="tl-slider" type="range" min="0" max="0" value="0" />
+      <span id="tl-info">0 / 0</span>
+      <button id="tl-set-start" title="mark current batch as trim start">set start</button>
+      <button id="tl-set-end" title="mark current batch as trim end">set end</button>
+      <span id="tl-trim-info" style="color:#8fb7ff;white-space:nowrap;"></span>
+      <button id="tl-apply-trim" title="non-destructively rebuild fused chunks for this range">apply trim</button>
+      <button id="tl-clear-trim" title="remove trim and restore full session">clear trim</button>
+      <label for="tl-stride" title="point decimation stride (1 = all points, 4 = 1/4)">stride</label>
+      <select id="tl-stride">
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="4" selected>4</option>
+        <option value="8">8</option>
+        <option value="16">16</option>
+      </select>
+      <button id="tl-exit">exit</button>
     </div>
     <div id="split-labels">
       <span class="tag">accumulated</span>

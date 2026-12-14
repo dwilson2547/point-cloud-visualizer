@@ -198,8 +198,49 @@ function setEdl(enabled) {
 // frame. split: both at once as scissored halves sharing one camera, so the comparison
 // is apples-to-apples — accumulated on the left, live frame on the right.
 let mode = 'accumulated';
+let timelineActive = false;
+
+const timelineGeometry = new THREE.BufferGeometry();
+const timelineAccumPoints = new THREE.Points(timelineGeometry, splatMaterial(0.06));
+timelineAccumPoints.frustumCulled = false;
+timelineAccumPoints.visible = false;
+scene.add(timelineAccumPoints);
+
+const timelineFramePoints = new THREE.Points(timelineGeometry, splatMaterial(0.04));
+timelineFramePoints.frustumCulled = false;
+timelineFramePoints.visible = false;
+scene.add(timelineFramePoints);
+
+const timelineTrajGeometry = new THREE.BufferGeometry();
+const timelineTrajLine = new THREE.Line(
+  timelineTrajGeometry,
+  new THREE.LineBasicMaterial({ color: 0x57c77a }),
+);
+timelineTrajLine.frustumCulled = false;
+timelineTrajLine.visible = false;
+helperScene.add(timelineTrajLine);
+
+const timelineSensorAxes = new THREE.AxesHelper(0.5);
+timelineSensorAxes.visible = false;
+helperScene.add(timelineSensorAxes);
+
+let timelineBatches = [];
+let timelineIndex = 0;
+let timelinePlaying = false;
+let timelineLastStepMs = 0;
+let timelineVisiblePoints = 0;
 
 function applyVisibility(showFrame) {
+  if (timelineActive) {
+    frame.visible = false;
+    overlay.visible = false;
+    for (const entry of baseChunks.values()) entry.points.visible = false;
+    timelineAccumPoints.visible = !showFrame;
+    timelineFramePoints.visible = showFrame;
+    return;
+  }
+  timelineAccumPoints.visible = false;
+  timelineFramePoints.visible = false;
   frame.visible = showFrame;
   overlay.visible = !showFrame && els.overlay.checked;
   for (const entry of baseChunks.values()) entry.points.visible = !showFrame;
@@ -657,6 +698,7 @@ function resetCloud() {
   stats.lastSeq = '—';
   stats.keyframeBytes = 0;
   stats.deltaBytes = 0;
+  clearTimelineData();
 }
 
 // -------------------------------------------------------------- view reporting
@@ -749,7 +791,19 @@ function markDirty() {
 
 function animate() {
   requestAnimationFrame(animate);
-  const total = basePointCount + overlayFilled;
+  if (timelineActive && timelinePlaying && timelineBatches.length > 0) {
+    const now = performance.now();
+    if (now - timelineLastStepMs >= 100) {
+      timelineLastStepMs = now;
+      const next = timelineIndex + 1;
+      if (next >= timelineBatches.length) {
+        setTimelinePlaying(false);
+      } else {
+        setTimelineIndex(next);
+      }
+    }
+  }
+  const total = timelineActive ? timelineVisiblePoints : basePointCount + overlayFilled;
   if (firstData && total > 0) {
     firstData = false;
     recenter();
@@ -876,6 +930,277 @@ async function refreshSessions() {
     // server unreachable: keep the last rendered list
   }
 }
+
+// --------------------------------------------------------------- timeline mode
+const tlBar = document.getElementById('timeline-bar');
+const tlToggle = document.getElementById('timeline-toggle');
+const tlPlay = document.getElementById('tl-play');
+const tlPrev = document.getElementById('tl-prev');
+const tlNext = document.getElementById('tl-next');
+const tlSlider = document.getElementById('tl-slider');
+const tlInfo = document.getElementById('tl-info');
+const tlStride = document.getElementById('tl-stride');
+const tlExit = document.getElementById('tl-exit');
+const tlSetStart = document.getElementById('tl-set-start');
+const tlSetEnd = document.getElementById('tl-set-end');
+const tlTrimInfo = document.getElementById('tl-trim-info');
+const tlApplyTrim = document.getElementById('tl-apply-trim');
+const tlClearTrim = document.getElementById('tl-clear-trim');
+let trimStartSeq = undefined;
+let trimEndSeq = undefined;
+
+function updateTrimInfo() {
+  if (trimStartSeq === undefined && trimEndSeq === undefined) {
+    tlTrimInfo.textContent = '';
+    return;
+  }
+  tlTrimInfo.textContent = `trim ${trimStartSeq ?? 'start'}..${trimEndSeq ?? 'end'}`;
+}
+
+function setTimelinePlaying(playing) {
+  timelinePlaying = playing;
+  tlPlay.textContent = playing ? 'pause' : 'play';
+  timelineLastStepMs = performance.now();
+}
+
+function clearTimelineData() {
+  setTimelinePlaying(false);
+  timelineActive = false;
+  timelineBatches = [];
+  timelineIndex = 0;
+  timelineVisiblePoints = 0;
+  timelineGeometry.setDrawRange(0, 0);
+  timelineGeometry.deleteAttribute('position');
+  timelineGeometry.deleteAttribute('color');
+  timelineTrajGeometry.setDrawRange(0, 0);
+  timelineTrajGeometry.deleteAttribute('position');
+  timelineTrajLine.visible = false;
+  timelineSensorAxes.visible = false;
+  tlBar.classList.remove('open');
+  tlSlider.max = '0';
+  tlSlider.value = '0';
+  tlInfo.textContent = '0 / 0';
+  markDirty();
+}
+
+function setTimelineIndex(index) {
+  if (timelineBatches.length === 0) return;
+  timelineIndex = Math.max(0, Math.min(timelineBatches.length - 1, index));
+  tlSlider.value = String(timelineIndex);
+  const b = timelineBatches[timelineIndex];
+  const endVertex = b.startVertex + b.count;
+  timelineVisiblePoints = endVertex;
+  // Accum points draw 0..endVertex; frame points draw only the current batch.
+  if (timelineAccumPoints.geometry === timelineGeometry) {
+    timelineGeometry.setDrawRange(0, endVertex);
+  }
+  timelineTrajGeometry.setDrawRange(0, timelineIndex + 1);
+  timelineSensorAxes.position.set(b.tx, b.ty, b.tz);
+  timelineSensorAxes.quaternion.set(b.qx, b.qy, b.qz, b.qw);
+  const tSec = ((b.timestampMs - timelineBatches[0].timestampMs) / 1000).toFixed(1);
+  tlInfo.textContent = `${timelineIndex + 1} / ${timelineBatches.length} · ${tSec}s · seq ${b.sequence}`;
+  markDirty();
+}
+
+// Wrap renderRegion to set the per-layer draw range when timeline mode is active,
+// since accum and frame share timelineGeometry.
+const origRenderRegion = renderRegion;
+renderRegion = function (x, width, showFrame) {
+  if (timelineActive && timelineBatches.length > 0) {
+    const b = timelineBatches[timelineIndex];
+    timelineGeometry.setDrawRange(showFrame ? b.startVertex : 0, showFrame ? b.count : b.startVertex + b.count);
+  }
+  origRenderRegion(x, width, showFrame);
+};
+
+async function loadTimeline() {
+  if (!currentSession) return;
+  setTimelinePlaying(false);
+  tlBar.classList.add('open');
+  tlInfo.textContent = 'loading…';
+  const stride = Number.parseInt(tlStride.value, 10) || 4;
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/timeline?stride=${stride}`);
+    if (!res.ok) {
+      tlInfo.textContent = `error ${res.status}`;
+      return;
+    }
+    const buf = await res.arrayBuffer();
+    const view = new DataView(buf);
+    if (buf.byteLength < 8 || view.getUint32(0, true) !== 0x54564350) {
+      tlInfo.textContent = 'invalid timeline';
+      return;
+    }
+    // Pass 1: count batches and total vertices so we allocate one contiguous GPU buffer.
+    const batches = [];
+    let totalVertices = 0;
+    let off = 8;
+    while (off + 44 <= buf.byteLength) {
+      const sequence = view.getUint32(off, true);
+      const timestampMs = view.getFloat64(off + 4, true);
+      const tx = view.getFloat32(off + 12, true);
+      const ty = view.getFloat32(off + 16, true);
+      const tz = view.getFloat32(off + 20, true);
+      const qx = view.getFloat32(off + 24, true);
+      const qy = view.getFloat32(off + 28, true);
+      const qz = view.getFloat32(off + 32, true);
+      const qw = view.getFloat32(off + 36, true);
+      const count = view.getUint32(off + 40, true);
+      const dataOff = off + 44;
+      batches.push({
+        sequence,
+        timestampMs,
+        tx,
+        ty,
+        tz,
+        qx,
+        qy,
+        qz,
+        qw,
+        startVertex: totalVertices,
+        count,
+        dataOff,
+      });
+      totalVertices += count;
+      off = dataOff + count * Q4_STRIDE;
+    }
+    if (batches.length === 0) {
+      tlInfo.textContent = 'empty session';
+      return;
+    }
+    const positions = new Float32Array(totalVertices * 3);
+    const colors = new Uint8Array(totalVertices * 3);
+    const trajPositions = new Float32Array(batches.length * 3);
+    const q = new THREE.Quaternion();
+    const v = new THREE.Vector3();
+    for (let bi = 0; bi < batches.length; bi++) {
+      const b = batches[bi];
+      trajPositions[bi * 3] = b.tx;
+      trajPositions[bi * 3 + 1] = b.ty;
+      trajPositions[bi * 3 + 2] = b.tz;
+      q.set(b.qx, b.qy, b.qz, b.qw);
+      let pOut = b.startVertex * 3;
+      for (let i = 0; i < b.count; i++) {
+        const o = b.dataOff + i * Q4_STRIDE;
+        v.set(
+          view.getInt16(o, true) * Q4_METERS,
+          view.getInt16(o + 2, true) * Q4_METERS,
+          view.getInt16(o + 4, true) * Q4_METERS,
+        );
+        v.applyQuaternion(q);
+        positions[pOut] = v.x + b.tx;
+        positions[pOut + 1] = v.y + b.ty;
+        positions[pOut + 2] = v.z + b.tz;
+        const c = view.getUint8(o + 6);
+        colors[pOut] = c;
+        colors[pOut + 1] = c;
+        colors[pOut + 2] = c;
+        pOut += 3;
+      }
+    }
+    timelineGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    timelineGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3, true));
+    timelineTrajGeometry.setAttribute('position', new THREE.BufferAttribute(trajPositions, 3));
+    timelineBatches = batches;
+    timelineActive = true;
+    timelineTrajLine.visible = true;
+    timelineSensorAxes.visible = true;
+    tlSlider.min = '0';
+    tlSlider.max = String(batches.length - 1);
+    trimStartSeq = undefined;
+    trimEndSeq = undefined;
+    try {
+      const trimRes = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`);
+      if (trimRes.ok) {
+        const trimData = await trimRes.json();
+        trimStartSeq = trimData.min_sequence;
+        trimEndSeq = trimData.max_sequence;
+      }
+    } catch {
+      // ignore trim fetch error
+    }
+    updateTrimInfo();
+    setTimelineIndex(batches.length - 1);
+    recenter();
+  } catch (err) {
+    tlInfo.textContent = `error: ${err.message}`;
+  }
+}
+
+tlToggle.addEventListener('click', () => {
+  if (timelineActive) {
+    clearTimelineData();
+  } else {
+    void loadTimeline();
+  }
+});
+tlExit.addEventListener('click', clearTimelineData);
+tlStride.addEventListener('change', () => {
+  if (tlBar.classList.contains('open')) void loadTimeline();
+});
+tlSlider.addEventListener('input', () => {
+  setTimelinePlaying(false);
+  setTimelineIndex(Number.parseInt(tlSlider.value, 10) || 0);
+});
+tlPlay.addEventListener('click', () => setTimelinePlaying(!timelinePlaying));
+tlPrev.addEventListener('click', () => {
+  setTimelinePlaying(false);
+  setTimelineIndex(timelineIndex - 1);
+});
+tlNext.addEventListener('click', () => {
+  setTimelinePlaying(false);
+  setTimelineIndex(timelineIndex + 1);
+});
+tlSetStart.addEventListener('click', () => {
+  if (timelineBatches.length === 0) return;
+  trimStartSeq = timelineBatches[timelineIndex].sequence;
+  if (trimEndSeq !== undefined && trimStartSeq > trimEndSeq) trimEndSeq = trimStartSeq;
+  updateTrimInfo();
+});
+tlSetEnd.addEventListener('click', () => {
+  if (timelineBatches.length === 0) return;
+  trimEndSeq = timelineBatches[timelineIndex].sequence;
+  if (trimStartSeq !== undefined && trimEndSeq < trimStartSeq) trimStartSeq = trimEndSeq;
+  updateTrimInfo();
+});
+tlApplyTrim.addEventListener('click', async () => {
+  if (!currentSession) return;
+  tlInfo.textContent = 'trimming…';
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        ...(trimStartSeq !== undefined ? { min_sequence: trimStartSeq } : {}),
+        ...(trimEndSeq !== undefined ? { max_sequence: trimEndSeq } : {}),
+      }),
+    });
+    if (!res.ok) {
+      tlInfo.textContent = `trim error ${res.status}`;
+      return;
+    }
+    clearTimelineData();
+  } catch (err) {
+    tlInfo.textContent = `trim error: ${err.message}`;
+  }
+});
+tlClearTrim.addEventListener('click', async () => {
+  if (!currentSession) return;
+  tlInfo.textContent = 'clearing trim…';
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, { method: 'DELETE' });
+    if (!res.ok) {
+      tlInfo.textContent = `clear error ${res.status}`;
+      return;
+    }
+    trimStartSeq = undefined;
+    trimEndSeq = undefined;
+    updateTrimInfo();
+    clearTimelineData();
+  } catch (err) {
+    tlInfo.textContent = `clear error: ${err.message}`;
+  }
+});
 
 sidebarToggle.addEventListener('click', () => {
   sidebarOpen = !sidebarOpen;

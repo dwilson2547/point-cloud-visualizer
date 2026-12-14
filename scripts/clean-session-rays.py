@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Offline ray-traversal cleaner for point-cloud-visualizer sessions.
+
+Reads a session's lossless .log (respecting any .trim.json and pose corrections),
+accumulates per-voxel hits and ray pass-throughs (free-space observations where a
+later ray shoots *through* a voxel to hit a surface behind it), and reports the
+hit/pass-through histogram. Optionally writes a cleaned session (--out-session)
+or PLY (--out-ply) keeping only voxels with:
+    hits >= min_hits  AND  pass_throughs <= hits * max_pass_ratio
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import struct
+import zlib
+from pathlib import Path
+import time
+
+import numpy as np
+
+LOG_MAGIC = 0x4C564350
+Q4_METERS = 0.004
+
+
+def quat_to_mat(q: list[float]) -> np.ndarray:
+    x, y, z, w = q
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def load_trim(data_dir: Path, session_id: str) -> tuple[int | None, int | None]:
+    safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in session_id)
+    trim_path = data_dir / "poses" / f"{safe}.trim.json"
+    if not trim_path.exists():
+        return None, None
+    doc = json.loads(trim_path.read_text(encoding="utf-8"))
+    return doc.get("min_sequence"), doc.get("max_sequence")
+
+
+def load_fused_poses(data_dir: Path, session_id: str) -> dict[int, dict]:
+    db_path = data_dir / "metadata.sqlite"
+    if not db_path.exists():
+        return {}
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            "SELECT sequence, fused_pose FROM batches WHERE session_id = ?", (session_id,)
+        ).fetchall()
+        return {int(seq): json.loads(pose_json) for seq, pose_json in rows}
+    except sqlite3.Error:
+        return {}
+    finally:
+        conn.close()
+
+
+def decode_batch_points(payload: bytes, fmt: str) -> tuple[np.ndarray, np.ndarray]:
+    if fmt == "xyzi_q4_v2":
+        dt = np.dtype([("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("i", "u1")], align=False)
+        arr = np.frombuffer(payload, dtype=dt)
+        pts = np.column_stack([arr["x"], arr["y"], arr["z"]]).astype(np.float64) * Q4_METERS
+        inten = arr["i"].astype(np.uint16) << 8
+        return pts, inten
+    dt = np.dtype(
+        [
+            ("x", "<f4"),
+            ("y", "<f4"),
+            ("z", "<f4"),
+            ("r", "u1"),
+            ("g", "u1"),
+            ("b", "u1"),
+            ("i", "<u2"),
+            ("pad", "u1"),
+        ],
+        align=False,
+    )
+    arr = np.frombuffer(payload, dtype=dt)
+    pts = np.column_stack([arr["x"], arr["y"], arr["z"]]).astype(np.float64)
+    return pts, arr["i"]
+
+
+def pack_voxels(ijk: np.ndarray) -> np.ndarray:
+    """Pack int64 (N, 3) voxel coords (in [-2^20, 2^20)) into uint64 keys."""
+    bias = 1 << 20
+    x = (ijk[:, 0].astype(np.uint64) + bias) & 0x1FFFFF
+    y = (ijk[:, 1].astype(np.uint64) + bias) & 0x1FFFFF
+    z = (ijk[:, 2].astype(np.uint64) + bias) & 0x1FFFFF
+    return (x << 42) | (y << 21) | z
+
+
+def iter_log_batches(log_path: Path, min_seq: int | None, max_seq: int | None):
+    with log_path.open("rb") as f:
+        while True:
+            hdr_b = f.read(16)
+            if len(hdr_b) < 16:
+                break
+            magic, hlen, plen, _ = struct.unpack("<IIII", hdr_b)
+            if magic != LOG_MAGIC:
+                break
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+            payload = f.read(plen)
+            if len(payload) < plen:
+                break
+            seq = hdr["sequence"]
+            if min_seq is not None and seq < min_seq:
+                continue
+            if max_seq is not None and seq > max_seq:
+                continue
+            yield hdr, payload
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Offline ray-traversal cleaner for PCV sessions.")
+    parser.add_argument("--session-id", required=True)
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--voxel-size", type=float, default=0.06, help="Ray-grid voxel size in meters (default: 0.06)")
+    parser.add_argument("--min-hits", type=int, default=2, help="Minimum hits to keep a voxel (default: 2)")
+    parser.add_argument(
+        "--max-pass-ratio",
+        type=float,
+        default=2.0,
+        help="Drop voxel if pass_throughs > hits * max_pass_ratio (default: 2.0)",
+    )
+    parser.add_argument("--ray-stride", type=int, default=2, help="Subsample rays by N for speed (default: 2)")
+    parser.add_argument("--max-ray-range", type=float, default=15.0, help="Max ray length in meters (default: 15.0)")
+    parser.add_argument("--out-ply", help="Optional output ASCII/binary PLY path")
+    parser.add_argument("--out-log", help="Optional cleaned .log path (filters original batches)")
+    args = parser.parse_args()
+
+    t_start = time.time()
+    data_dir = Path(args.data_dir)
+    log_path = data_dir / "log" / f"{args.session_id}.log"
+    if not log_path.exists():
+        raise SystemExit(f"Log not found: {log_path}")
+
+    min_seq, max_seq = load_trim(data_dir, args.session_id)
+    fused_poses = load_fused_poses(data_dir, args.session_id)
+    vsz = args.voxel_size
+
+    # Pass 1: accumulate hits and mean world points per voxel.
+    print(f"Pass 1: accumulating hits from {args.session_id} (trim={min_seq}..{max_seq}, voxel={vsz}m)...")
+    batches = []
+    hit_keys_list = []
+    world_pts_list = []
+    for hdr, payload in iter_log_batches(log_path, min_seq, max_seq):
+        pose = fused_poses.get(hdr["sequence"], hdr["pose"])
+        pts, _ = decode_batch_points(payload, hdr.get("point_format", "xyz_rgb_i_v1"))
+        if len(pts) == 0:
+            continue
+        R = quat_to_mat(pose["rotation_xyzw"])
+        t = np.asarray(pose["translation_m"], dtype=np.float64)
+        wpts = pts @ R.T + t
+        ijk = np.floor(wpts / vsz).astype(np.int64)
+        keys = pack_voxels(ijk)
+        hit_keys_list.append(keys)
+        world_pts_list.append(wpts)
+        batches.append((t, wpts))
+
+    if not batches:
+        raise SystemExit("No batches matched.")
+
+    all_keys = np.concatenate(hit_keys_list)
+    all_wpts = np.concatenate(world_pts_list)
+    del hit_keys_list, world_pts_list
+
+    uniq_keys, inv, hit_counts = np.unique(all_keys, return_inverse=True, return_counts=True)
+    # Compute voxel centroids for export / reporting.
+    sums = np.zeros((len(uniq_keys), 3), dtype=np.float64)
+    np.add.at(sums, inv, all_wpts)
+    centroids = sums / hit_counts[:, None]
+    del all_keys, all_wpts, inv, sums
+    print(f"  {len(batches)} batches -> {len(uniq_keys):,} occupied voxels ({time.time() - t_start:.1f}s)")
+
+    # Pass 2: march rays from sensor origin to (endpoint - 2*vsz) and count pass-throughs on occupied voxels.
+    print(f"Pass 2: ray-traversal pass-throughs (stride={args.ray_stride}, max_range={args.max_ray_range}m)...")
+    pass_counts = np.zeros(len(uniq_keys), dtype=np.int64)
+    margin = max(2.0 * vsz, 0.12)
+    step = vsz * 0.9
+
+    for origin, wpts in batches:
+        sub = wpts[:: args.ray_stride]
+        vec = sub - origin
+        dists = np.linalg.norm(vec, axis=1)
+        valid = (dists > margin + vsz) & (dists <= args.max_ray_range)
+        if not valid.any():
+            continue
+        vec = vec[valid]
+        dists = dists[valid]
+        dirs = vec / dists[:, None]
+        # March in steps along each ray; group by quantized step count up to max_dist.
+        end_dists = dists - margin
+        max_steps = int(np.floor(end_dists.max() / step))
+        for s in range(1, max_steps + 1):
+            d = s * step
+            active = end_dists >= d
+            if not active.any():
+                break
+            sample_pts = origin + dirs[active] * d
+            ijk = np.floor(sample_pts / vsz).astype(np.int64)
+            skeys = pack_voxels(ijk)
+            idx = np.searchsorted(uniq_keys, skeys)
+            in_bounds = idx < len(uniq_keys)
+            idx = idx[in_bounds]
+            skeys = skeys[in_bounds]
+            matched = uniq_keys[idx] == skeys
+            if matched.any():
+                np.add.at(pass_counts, idx[matched], 1)
+
+    keep = (hit_counts >= args.min_hits) & (pass_counts <= hit_counts * args.max_pass_ratio)
+    print(f"\nResults ({time.time() - t_start:.1f}s):")
+    print(f"  Total occupied voxels:  {len(uniq_keys):,}")
+    print(f"  Kept static voxels:     {int(keep.sum()):,} ({100.0 * keep.mean():.1f}%)")
+    print(f"  Removed (<min_hits):    {int((hit_counts < args.min_hits).sum()):,}")
+    print(
+        f"  Removed (shot-through): {int(((hit_counts >= args.min_hits) & ~keep).sum()):,}"
+    )
+
+    if args.out_ply:
+        kept_pts = centroids[keep].astype(np.float32)
+        out_ply = Path(args.out_ply)
+        out_ply.parent.mkdir(parents=True, exist_ok=True)
+        header = (
+            "ply\nformat binary_little_endian 1.0\n"
+            f"element vertex {len(kept_pts)}\n"
+            "property float x\nproperty float y\nproperty float z\nend_header\n"
+        ).encode("ascii")
+        out_ply.write_bytes(header + kept_pts.tobytes())
+        print(f"  Wrote PLY: {out_ply} ({len(kept_pts):,} vertices)")
+
+    if args.out_log:
+        out_log = Path(args.out_log)
+        out_log.parent.mkdir(parents=True, exist_ok=True)
+        kept_keys = uniq_keys[keep]
+        total_in = 0
+        total_out = 0
+        with out_log.open("wb") as out_f:
+            for hdr, payload in iter_log_batches(log_path, min_seq, max_seq):
+                pose = fused_poses.get(hdr["sequence"], hdr["pose"])
+                fmt = hdr.get("point_format", "xyz_rgb_i_v1")
+                pts, inten = decode_batch_points(payload, fmt)
+                total_in += len(pts)
+                R = quat_to_mat(pose["rotation_xyzw"])
+                t = np.asarray(pose["translation_m"], dtype=np.float64)
+                wpts = pts @ R.T + t
+                ijk = np.floor(wpts / vsz).astype(np.int64)
+                keys = pack_voxels(ijk)
+                idx = np.searchsorted(kept_keys, keys)
+                mask = (idx < len(kept_keys)) & (kept_keys[np.minimum(idx, len(kept_keys) - 1)] == keys)
+                if not mask.any():
+                    continue
+                pts_k = pts[mask]
+                inten_k = inten[mask]
+                total_out += len(pts_k)
+                q4 = np.empty(
+                    len(pts_k),
+                    dtype=np.dtype([("x", "<i2"), ("y", "<i2"), ("z", "<i2"), ("i", "u1")], align=False),
+                )
+                q4["x"] = np.clip(np.round(pts_k[:, 0] / Q4_METERS), -32768, 32767).astype("<i2")
+                q4["y"] = np.clip(np.round(pts_k[:, 1] / Q4_METERS), -32768, 32767).astype("<i2")
+                q4["z"] = np.clip(np.round(pts_k[:, 2] / Q4_METERS), -32768, 32767).astype("<i2")
+                q4["i"] = (inten_k >> 8).astype("u1")
+                new_payload = q4.tobytes()
+                new_hdr = {**hdr, "point_count": len(pts_k), "point_format": "xyzi_q4_v2", "pose": pose}
+                hdr_bytes = json.dumps(new_hdr, separators=(",", ":")).encode("utf-8")
+                crc = zlib.crc32(new_payload, zlib.crc32(hdr_bytes)) & 0xFFFFFFFF
+                out_f.write(struct.pack("<IIII", LOG_MAGIC, len(hdr_bytes), len(new_payload), crc))
+                out_f.write(hdr_bytes)
+                out_f.write(new_payload)
+        print(f"  Wrote cleaned log: {out_log} ({total_out:,} / {total_in:,} points kept)")
+
+
+if __name__ == "__main__":
+    main()

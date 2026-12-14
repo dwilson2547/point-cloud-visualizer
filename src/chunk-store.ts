@@ -125,6 +125,11 @@ export interface RebuildResult {
   mode: 'full' | 'partial' | 'unchanged';
 }
 
+export interface SessionTrim {
+  min_sequence?: number;
+  max_sequence?: number;
+}
+
 // One row of the per-session batch index: enough to find a logged batch again and to
 // decide whether a new correction moves it.
 interface BatchIndexRow {
@@ -252,6 +257,7 @@ export class ChunkStore {
   private readonly sessionLogs = new Map<string, SessionLogState>();
   // Per-session pose corrections, loaded lazily from data/poses; null = none on disk.
   private readonly corrections = new Map<string, PoseCorrectionMap | null>();
+  private readonly trims = new Map<string, SessionTrim | null>();
   // Per-session cell registry (all chunks, resident or not), loaded lazily from the
   // chunks table and extended as chunks are created.
   private readonly sessionCells = new Map<string, Map<string, CellEntry>>();
@@ -740,6 +746,44 @@ export class ChunkStore {
     return this.correctionMap(sessionId)?.corrections ?? null;
   }
 
+  private trimPath(sessionId: string): string {
+    return path.join(this.rootDir, 'poses', `${sessionId.replace(/[^a-zA-Z0-9._-]/g, '_')}.trim.json`);
+  }
+
+  getSessionTrim(sessionId: string): SessionTrim | null {
+    let trim = this.trims.get(sessionId);
+    if (trim === undefined) {
+      const filePath = this.trimPath(sessionId);
+      if (fs.existsSync(filePath)) {
+        trim = JSON.parse(fs.readFileSync(filePath, 'utf8')) as SessionTrim;
+      } else {
+        trim = null;
+      }
+      this.trims.set(sessionId, trim);
+    }
+    return trim;
+  }
+
+  setSessionTrim(sessionId: string, trim: SessionTrim | null): RebuildResult {
+    const filePath = this.trimPath(sessionId);
+    if (trim && (trim.min_sequence !== undefined || trim.max_sequence !== undefined)) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(trim, null, 2));
+      this.trims.set(sessionId, trim);
+    } else {
+      removeIfPresent(filePath);
+      this.trims.set(sessionId, null);
+    }
+    return this.rebuildSession(sessionId);
+  }
+
+  private inTrim(trim: SessionTrim | null, sequence: number): boolean {
+    if (!trim) return true;
+    if (trim.min_sequence !== undefined && sequence < trim.min_sequence) return false;
+    if (trim.max_sequence !== undefined && sequence > trim.max_sequence) return false;
+    return true;
+  }
+
   // Install (or with null, remove) a session's pose corrections and rebuild its fused
   // chunks from the log under the new poses. The log itself is never modified.
   setPoseCorrections(sessionId: string, corrections: PoseCorrections | null): RebuildResult {
@@ -932,8 +976,12 @@ export class ChunkStore {
     state.checkpointOffset = 0;
     this.database.prepare('UPDATE sessions SET checkpoint_offset = 0 WHERE session_id = ?').run(sessionId);
 
+    const trim = this.getSessionTrim(sessionId);
     const result = replayLog(this.sessionLogPath(sessionId), 0, (record) => {
       const { header } = record;
+      if (!this.inTrim(trim, header.sequence)) {
+        return;
+      }
       const pose = this.effectivePose(sessionId, header.pose_sequence, header.pose);
       const { spanned } = this.fuseBatch(sessionId, header.sequence, pose, internalPoints(record), true);
       this.recordFusedBatch(sessionId, header, record.offset, pose, spanned);
@@ -1154,6 +1202,14 @@ export class ChunkStore {
         maxZ: Number(row.max_z),
         updatedAt: String(row.updated_at),
       }));
+  }
+
+  getSessionTimelinePoses(sessionId: string): Map<number, Pose> {
+    const poses = new Map<number, Pose>();
+    for (const row of this.listBatchIndex(sessionId)) {
+      poses.set(row.sequence, row.fusedPose);
+    }
+    return poses;
   }
 
   // Every fused world-frame point for a session, one buffer per source chunk (empties
@@ -1443,11 +1499,14 @@ export class ChunkStore {
       let pointBatches = Number(row.point_batches);
       let lastSeenAt: string | undefined;
 
+      const trim = this.getSessionTrim(sessionId);
       const result = replayLog(logPath, state.checkpointOffset, (record) => {
         const { header } = record;
-        const pose = this.effectivePose(sessionId, header.pose_sequence, header.pose);
-        const { spanned } = this.fuseBatch(sessionId, header.sequence, pose, internalPoints(record), true);
-        this.recordFusedBatch(sessionId, header, record.offset, pose, spanned);
+        if (this.inTrim(trim, header.sequence)) {
+          const pose = this.effectivePose(sessionId, header.pose_sequence, header.pose);
+          const { spanned } = this.fuseBatch(sessionId, header.sequence, pose, internalPoints(record), true);
+          this.recordFusedBatch(sessionId, header, record.offset, pose, spanned);
+        }
         if (header.sequence > lastSequence) {
           // Counters in SQLite lag the log (they are only written after the fuse), so
           // records past the persisted sequence were never counted.

@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.9.2] — 2026-12-14
+
+### Added
+
+- **Timeline scrubber (`GET /sessions/:id/timeline?stride=N`)**: streams
+  decimated `xyzi_q4_v2` batches (`PCVT` v1) with effective fused poses into a
+  single GPU buffer for instant `setDrawRange` scrubbing, play/pause, stepping,
+  and trajectory/sensor-pose visualization in `public/viewer.js`.
+- **Non-destructive session trim (`GET|PUT|DELETE /sessions/:id/trim`)**:
+  stores `{ min_sequence, max_sequence }` in `data/poses/<id>.trim.json`
+  without modifying the lossless `.log`. `rebuildSession` and startup
+  `recoverLogs` filter to the trimmed range while `/timeline` keeps the full
+  capture available. UI controls (`set start`, `set end`, `apply trim`,
+  `clear trim`) live on `#timeline-bar`.
+- **Offline ray-traversal cleaner (`scripts/clean-session-rays.py`)**: casts
+  rays from each batch's sensor pose to its endpoints and counts voxel
+  pass-throughs to remove moving targets, transient returns, and window
+  ghosts. Exports cleaned `.ply` or `.log` (`--out-ply`, `--out-log`).
+
+### vlp16-batterywalk3-fixed (trimmed `..5502`) ray-clean results
+
+- `2,751` batches → `332,069` occupied `0.06 m` voxels (`--ray-stride 4`)
+- Kept static voxels: **`205,156` (`61.8%`)** (`26,495,132 / 27,912,079` points)
+- Removed `< min_hits=2`: `45,442`; removed shot-through: **`81,471` (`24.5%`)**
+
 ## [0.9.1] — 2026-12-14
 
 Fixed three root causes behind severe wall drift/smearing in indoor and moving
