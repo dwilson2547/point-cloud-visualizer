@@ -11,7 +11,18 @@ two-step shutdown, and the stitch-viewer URL surfaced in status.
 set -e                          # stop at the first failure; lines below cascade otherwise
 sudo apt update
 sudo apt install -y bluez rfkill python3-venv   # python3-venv: without it `python3 -m venv`
-sudo systemctl enable --now bluetooth            # fails silently and pip is never created
+                                                # fails silently and pip is never created
+# The GATT server API (RegisterApplication, LEAdvertisingManager1) is gated
+# behind the experimental flag on Ubuntu's bluez build — without this drop-in
+# every RegisterApplication call answers UnknownMethod:
+sudo mkdir -p /etc/systemd/system/bluetooth.service.d
+sudo tee /etc/systemd/system/bluetooth.service.d/experimental.conf >/dev/null <<'DROPIN'
+[Service]
+ExecStart=
+ExecStart=/usr/lib/bluetooth/bluetoothd -E
+DROPIN
+sudo systemctl daemon-reload
+sudo systemctl enable --now bluetooth
 rfkill list                     # bluetooth must show "Soft blocked: no"
 sudo mkdir -p /etc/pcv /opt/pcv-bt-agent
 sudo python3 -m venv /opt/pcv-bt-agent/venv      # venv must live where the unit expects it
@@ -45,6 +56,11 @@ Gotchas the verification itself surfaced (all already handled above):
   is `/`, where `python -m pcv_bt_agent` cannot find the package.
 - dbus-fast is pinned `>=2,<3`; the 5.x line renamed the reply-shape the
   agent checks (`message_type` vs `message_flag`).
+- **bluetoothd needs `-E`** (the drop-in above): the GATT server API on
+  Ubuntu's BlueZ 5.64 answers UnknownMethod without it. The method is
+  `RegisterApplication` on this build — newer upstream docs call it
+  `RegisterApp`; when in doubt, `busctl introspect org.bluez
+  /org/bluez/hci0 org.bluez.GattManager1` is the truth for your host.
 
 Updating the code on the edge (the unit and package are copies, not live
 checkouts):
