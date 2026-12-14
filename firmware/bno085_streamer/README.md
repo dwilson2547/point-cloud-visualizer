@@ -23,6 +23,12 @@ log-lossless, in the session's `.imu` sidecar for the IMU-assisted KISS-ICP fusi
 |---|---|---|
 | 0 | u8 | kind: 1 = accelerometer (m/s²), 2 = gyroscope (rad/s), 3 = status |
 | 1 | u8 | flags: bit 0 = BNO085 self-reset since the previous status record |
+|   |    | bit 1 = slow bus (100 kHz I2C, 100 Hz reports) — gyro records only: |
+|   |    | bit 2 = active gyro source = raw (0x15), bit 3 = uncalibrated (0x07) |
+|   |    | neither bit = calibrated (0x02). The streamer probes raw → uncalibrated → |
+|   |    | calibrated, advancing after ~1 s of silence; this BNO085 hub firmware |
+|   |    | accepts the raw request but delivers nothing, so it settles on |
+|   |    | uncalibrated — no dynamic bias re-estimation mid-walk, no hub low-pass. |
 | 2 | u16 | seq: record counter, wraps at 65536 |
 | 4 | u32 | ts_us: `micros()` at drain; wraps ~71.6 min (consumers are wrap-aware) |
 | 8 | f32×3 | x, y, z |
