@@ -2,7 +2,7 @@
 
 The object tree BlueZ expects for a peripheral (see docs/phone-control.md):
 
-    /org/pcv/edge                     GattApplication1
+    /org/pcv/edge                     ObjectManager (the GATT application root)
     /org/pcv/edge/service0           GattService1        (pcv-control)
     /org/pcv/edge/service0/char0     GattCharacteristic1 (command, write)
     /org/pcv/edge/service0/char1      GattCharacteristic1 (status, read+notify)
@@ -88,10 +88,13 @@ class Characteristic(ServiceInterface):
 
 
 class Application(ServiceInterface):
-    """GattApplication1: the object tree root BlueZ registers."""
+    """The GATT application object BlueZ registers. GetManagedObjects MUST
+    live on the org.freedesktop.DBus.ObjectManager interface — BlueZ calls
+    it through that interface on the app path; under any other interface
+    name the registration answers "No valid service object found"."""
 
     def __init__(self, command: Characteristic, status: Characteristic):
-        super().__init__(f"{BLUEZ}.GattApplication1")
+        super().__init__("org.freedesktop.DBus.ObjectManager")
         self.command = command
         self.status = status
 
