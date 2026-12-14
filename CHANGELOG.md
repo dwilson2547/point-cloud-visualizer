@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.9.3] — 2026-12-15
+
+### Estimator re-baseline on chirality-fixed data (no code change)
+
+Every pre-0.9.1 estimator benchmark was measured on mirrored scans (the
+VLP-16 CW chirality fix inverted the effective sign of LiDAR X/Z angular
+rates against the BNO085), so the old conclusions are void. Re-measured on
+`vlp16-batterywalk3-fixed` (same journal, fixed pipeline, durable
+worker-state headers):
+
+| metric | pre-chirality best | chirality-fixed |
+|---|---|---|
+| pose yaw path vs gyro truth (4,306°) | 1.56–1.8× (ICP wobble) | **0.98×** |
+| net yaw error vs gyro | 248–1,751° | **−1°** |
+| trajectory z span | 5.5–9.6 m | **2.96 m** (−0.30…2.66) |
+| deskew / gravity coverage | not logged then | **100% / 99.7%**, 0 gated |
+
+ICP now agrees with the gyro within 2%: the "ICP injects double the gyro's
+rotation as noise" finding, the gate-angle sweep, and the planned partial-gain
+correction fusion were all artifacts of the mirrored frame and are retired.
+The estimator's remaining known gap is within-spin translation during fast
+hand motion (gyro-invisible; accelerometer-in-the-loop territory).
+
 ## [0.9.2] — 2026-12-14
 
 ### Added
