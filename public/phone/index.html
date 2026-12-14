@@ -200,6 +200,18 @@ function onDisconnect() {
   device = null; cmdChar = null; statChar = null;
 }
 
+// Resolve on the first characteristicvaluechanged event (the 1 Hz status
+// stream guarantees one within ~1.5 s).
+function firstNotification(characteristic) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('no status notification received')), 8000);
+    characteristic.addEventListener('characteristicvaluechanged', (event) => {
+      clearTimeout(timer);
+      resolve(event.target.value);
+    }, { once: true });
+  });
+}
+
 async function connect() {
   showErr('connErr', '');
   $('connNote').textContent = '';
@@ -225,20 +237,30 @@ async function connect() {
     stage('notify');
     await statChar.startNotifications();
     statChar.addEventListener('characteristicvaluechanged', (event) => renderStatus(event.target.value));
-    // First encrypted read is where Android pairs — if it asks for a
-    // passkey, enter the one on the rig label.
-    stage('read');
-    renderStatus(await statChar.readValue());
+    // Status arrives by notification, not by read: the rig's daemon pushes
+    // PCVSTS at 1 Hz and the ESP32 notifies on every fresh value. Reads of
+    // the same characteristic fail on this stack even once bonded and
+    // encrypted (verified over 12 retries), while notifications flow — so
+    // wait for the first notification instead of reading.
+    stage('notify');
+    renderStatus(await firstNotification(statChar));
     $('connDot').classList.add('on');
     $('connNote').textContent = device.name || 'connected';
     for (const id of ['statusSection', 'wifiSection', 'captureSection', 'shutdownSection']) {
       $(id).classList.remove('hidden');
     }
-    sendOp('ping').catch((e) => showErr('stErr', e.message));
+    sendOp('ping').catch((e) => {
+      showErr('stErr', e.message);
+      const params = new URLSearchParams(location.search);
+      params.set('e2', encodeURIComponent(e.message).slice(0, 60));
+      history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+    });
   } catch (error) {
     $('connNote').textContent = '';
     const message = `${error.name || 'Error'}: ${error.message || String(error)}`.slice(0, 80);
-    stage(`err-${encodeURIComponent(message)}`);
+    const params = new URLSearchParams(location.search);
+    params.set('e', encodeURIComponent(message).slice(0, 60));
+    history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
     console.error(`pcv-phone: ${message}`); // surfaces in adb logcat (chromium console)
     showErr('connErr', message);
     if (device) onDisconnect();

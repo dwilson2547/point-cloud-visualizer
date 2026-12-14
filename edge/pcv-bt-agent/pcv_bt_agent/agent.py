@@ -162,6 +162,14 @@ class Advertisement(ServiceInterface):
     def Discoverable(self) -> "b":  # noqa: F821
         return True
 
+    @dbus_property(access=PropertyAccess.READ)
+    def MinInterval(self) -> "u":  # noqa: F821
+        return 100
+
+    @dbus_property(access=PropertyAccess.READ)
+    def MaxInterval(self) -> "u":  # noqa: F821
+        return 200
+
 
 class Agent:
     """Owns the bus, the GATT tree, the command worker and the status timer."""

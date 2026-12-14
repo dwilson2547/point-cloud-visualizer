@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.9.13] — 2026-12-15
+
+### ESP32 BLE bridge: the control channel moves off the host radio
+
+The NUC's Intel 8260 could not accept LE connections as a peripheral
+(`HCI_ERR_CONN_FAILED_ESTABLISHMENT` from the phone AND a laptop; scans fine,
+connects never — through every reset including a btusb firmware reload). The
+BlueZ agent is parked (`edge/pcv-bt-agent/`) and the phone link now rides the
+ESP32-S3 that is already in the rig handle:
+
+- **Firmware** (`firmware/bno085_streamer`): NimBLE GATT server with the same
+  service/characteristic UUIDs the agent exposed; service UUID in the ADV
+  payload (the phone's filtered picker finds the rig); numeric-comparison
+  pairing (auto-accepted headlessly — Just-Works-grade MITM resistance; pair
+  at home, once); `startSecurity` forced on connect (Android never elevates on
+  its own); commands relay to the host as `PCVEVT {json}` CDC lines (never
+  interleaved with a torn IMU record — text only leaves while the tx buffer
+  is empty), daemon status returns as `PCVSTS {json}`, security events as
+  `_dbg` relay lines (visible in the daemon journal), and `PCVCLR` clears the
+  bond store. Passkey label 471802 is retired — the SSP matrix never lets a
+  fixed passkey engage with a phone (`DISPLAY_ONLY` × `DisplayYesNo` = Just
+  Works, verified: no passkey event ever fired).
+- **Daemon** (`edge/pcv-edge-ctl/pcv_edge_ctl.py`, stdlib-only): owns
+  `/dev/ttyACM0`, splits IMU records from control lines on exact boundaries,
+  re-serves IMU to the forwarder over TCP (`--imu-tcp 127.0.0.1:8765`), and
+  dispatches phone commands through the agent's unchanged `handlers.py` /
+  `status.py` (netplan wifi, forwarder unit start/stop, armed shutdown).
+  systemd unit `pcv-edge-ctl.service` deployed on the NUC; `pcv-bt-agent`
+  disabled.
+- **Phone app** (`public/phone/`): status now arrives by notification (reads
+  fail on this stack — see below), pairing-window tolerant connect flow, and
+  a debug channel (stage/errors in the URL query, readable via uiautomator
+  when web content is not exposed).
+
+**Verified end to end**: advert, connect, numeric-comparison pairing (both
+sides displayed 138208), persistent authenticated+encrypted bond, silent
+re-encryption on reconnect, 1 Hz status notifications rendering in the app,
+IMU re-serve through the daemon.
+
+**Known blocker (next session)**: characteristic reads/writes are rejected
+with "GATT operation failed for unknown reason"; logcat's last line is the
+lead — `BluetoothGatt: GATT_WRITE is not allowed` — Android's stale cached
+GATT table from an early firmware flash. Fix candidates recorded in
+`docs/phone-control.md` (unpair to drop the cache; add a Service Changed
+characteristic; the ESP32 `_dbg` relay proves whether requests ever arrive).
+
 ## [0.9.12] — 2026-12-15
 
 ### BLE advert verified on-air; Android access path clarified
