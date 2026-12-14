@@ -17,8 +17,6 @@ Both characteristics require authenticated encryption: pairing once in the
 field is what gates the wifi password and the shutdown command.
 """
 
-from __future__ import annotations
-
 import asyncio
 import json
 import logging
@@ -36,6 +34,7 @@ from . import (
     ADVERTISEMENT_LOCAL_NAME,
 )
 from .handlers import CommandError, Handlers
+from .pairing import PAIRING_AGENT_PATH, PairingAgent, load_or_create_passkey
 from .status import AgentConfig, build_status
 
 BLUEZ = "org.bluez"
@@ -139,6 +138,12 @@ class Agent:
         self.handlers = Handlers(self.config)
         self.session_id: str | None = None
         self.bus: MessageBus | None = None
+        # The fixed passkey makes pairing authenticated (MITM-resistant):
+        # without an agent BlueZ would fall back to Just Works — encrypted,
+        # but interposable at the pairing moment.
+        self.pairing_agent = PairingAgent(
+            load_or_create_passkey(self.config.pairing_passkey), PCV_CONTROL_SERVICE
+        )
         self.status_char = Characteristic(
             PCV_CHAR_STATUS, ["read", "notify", "encrypt-authenticated"],
             f"{AGENT_PATH}/service0/char1",
@@ -219,6 +224,14 @@ class Agent:
         self.bus.export(self.command_char.path, self.command_char)
         self.bus.export(self.status_char.path, self.status_char)
         self.bus.export(ADVERT_PATH, self.advert)
+        # Pairing agent: capability DisplayOnly = this side serves the passkey,
+        # the phone's side enters it. RequestDefaultAgent makes ours the one
+        # BlueZ consults for every pairing attempt.
+        self.bus.export(PAIRING_AGENT_PATH, self.pairing_agent)
+        await self._call("/org/bluez", f"{BLUEZ}.AgentManager1", "RegisterAgent", "os",
+                         [PAIRING_AGENT_PATH, "DisplayOnly"])
+        await self._call("/org/bluez", f"{BLUEZ}.AgentManager1", "RequestDefaultAgent", "o",
+                         [PAIRING_AGENT_PATH])
 
         adapters = await self._find_adapters()
         if not adapters:

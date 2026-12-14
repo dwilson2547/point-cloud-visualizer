@@ -60,12 +60,17 @@ Status payload: `{"wifi":"HomeNet","ip":"192.168.0.123","cap":1,"sess":"id",
 buffer SSD fill. Keys stay short to fit the MTU; longer values truncate
 gracefully.
 
-**Pairing:** characteristics require encrypted, authenticated pairing
-(BlueZ `EncryptAuthenticated` flag). First-run bonding happens once in the
-field; after that the phone reconnects automatically. The wifi password
-transfers inside the encrypted link. Threat model is opportunistic
-proximity — documented as such; the BLE surface only reaches nmcli/netplan,
-the forwarder unit, and shutdown, never a shell.
+**Pairing (implemented, `edge/pcv-bt-agent/pairing.py`):** a fixed 6-digit
+passkey served by a registered BlueZ pairing agent — the phone types the
+PIN, the bond is authenticated and therefore MITM-resistant (a bare
+`EncryptAuthenticated` flag without an agent would fall back to Just Works,
+which an attacker present at pairing time can interpose). The passkey comes
+from `edge.conf` or is generated once at first boot and persisted to
+`/var/lib/pcv/pairing-passkey` — printed on a label under the rig.
+`AuthorizeService` scopes a bonded phone to the control service only.
+The wifi password transfers inside the encrypted link. Threat model is
+opportunistic proximity; the BLE surface only reaches nmcli/netplan, the
+forwarder unit, and shutdown, never a shell.
 
 ## Edge agent (`edge/pcv-bt-agent/`, Python)
 

@@ -24,6 +24,9 @@ class AgentConfig:
     network_backend: str = "netplan"  # netplan (NUC) | nmcli (thin client)
     wifi_interface: str = "wlan0"
     buffer_path: str = "/mnt/pcv-buffer"
+    # Fixed 6-digit passkey for authenticated pairing (printed on the rig
+    # label). Empty = generate once and persist to /var/lib/pcv/pairing-passkey.
+    pairing_passkey: str = ""
 
     @staticmethod
     def load(path: Path) -> "AgentConfig":

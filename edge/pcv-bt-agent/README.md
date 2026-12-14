@@ -27,7 +27,16 @@ forwarder_unit: pcv-forwarder.service
 network_backend: netplan                     # netplan (NUC) | nmcli (NetworkManager hosts)
 wifi_interface: wlan0
 buffer_path: /mnt/pcv-buffer
+pairing_passkey: 123456                      # optional: 6 digits, else generated once
 ```
+
+**Pairing passkey:** the phone must type a 6-digit PIN to bond — fixed
+authenticated pairing (MITM-resistant; without it BlueZ falls back to Just
+Works, which an attacker present at pairing time can interpose). If
+`pairing_passkey` is not set, the agent generates one at first boot, stores
+it at `/var/lib/pcv/pairing-passkey` (0600), logs it — write it on a label
+under the rig. It never changes after that. Authorization-only pairing is
+refused: the passkey is the only bond path.
 
 Run:
 
@@ -48,6 +57,11 @@ journalctl -u pcv-bt-agent -f   # "registered on 1 adapter(s)" = GATT + advert l
 
 ## Security notes
 
+- Link encryption + authenticated pairing are enforced by the
+  characteristics themselves (`encrypt-authenticated`): an unpaired phone
+  gets nothing — not even status. The fixed passkey makes the bond itself
+  MITM-resistant; `AuthorizeService` scopes a bonded phone to the pcv
+  control service only.
 - The command characteristic is the ONLY phone->edge input; ops are a fixed
   dispatch table (`handlers.OPS`), never a shell.
 - The wifi password crosses inside the encrypted, authenticated BLE link;
