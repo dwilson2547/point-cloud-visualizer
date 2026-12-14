@@ -1,0 +1,19 @@
+[Unit]
+Description=pcv BLE control agent (phone wifi/capture/shutdown control)
+# After bluetooth.target so BlueZ's GATT manager exists when we register.
+After=bluetooth.target network-online.target
+Requires=bluetooth.target
+
+[Service]
+# Runs as root: BlueZ GATT registration is a privileged D-Bus surface, and
+# the handlers write /etc/netplan drop-ins and call systemctl/shutdown. The
+# BLE surface reaches only the fixed op table in handlers.py — never a shell.
+# WorkingDirectory puts the package on `python -m`'s path (systemd's default
+# cwd is /, where the module would not be found).
+WorkingDirectory=/opt/pcv-bt-agent
+ExecStart=/opt/pcv-bt-agent/venv/bin/python -m pcv_bt_agent /etc/pcv/edge.conf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

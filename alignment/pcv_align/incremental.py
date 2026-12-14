@@ -75,6 +75,14 @@ class IncrementalAligner:
                     transformation, information = init, _information(prev, kf, init, self.cfg)
             else:
                 transformation, information = init, _information(prev, kf, init, self.cfg)
+            if self.cfg.min_odom_info_diag > 0:
+                information = information.copy()
+                for d in range(3):
+                    if information[d, d] < self.cfg.min_odom_info_diag:
+                        information[d, d] = self.cfg.min_odom_info_diag
+                for d in range(3, 6):
+                    if information[d, d] < self.cfg.min_odom_info_diag * 2.0:
+                        information[d, d] = self.cfg.min_odom_info_diag * 2.0
             self.odometry.append((transformation, information))
             # Extend the optimised trajectory by the odometry step: world_T_kf = world_T_prev @ prev_T_kf.
             self.corrected.append(self.corrected[-1] @ np.linalg.inv(transformation))

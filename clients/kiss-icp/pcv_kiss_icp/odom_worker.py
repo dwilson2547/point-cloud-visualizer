@@ -13,7 +13,8 @@ Python itself:
             <n*3 float32 LE xyz> <n float32 LE normalised timestamps>
     stdout: {"type": "ready"}
             {"type": "pose", "translation_m": [x, y, z], "rotation_xyzw": [...],
-             "deskewed_n": m, "imu_deskew": true, "imu_gravity": true}
+             "deskewed_n": m, "imu_deskew": true, "imu_gravity": true, "gated": false,
+             "gyro_bias": [bx, by, bz]}
             <m*3 float32 LE deskewed xyz>
 
 When init carries an "imu" block, gyro records buffered via "imu" messages are
@@ -40,6 +41,7 @@ from kiss_icp.config import load_config
 from kiss_icp.kiss_icp import KissICP
 import numpy as np
 
+from .bias import GyroBiasEstimator
 from .deskew import IMU_RECORD_BYTES, GyroDeskewer
 from .gravity import GravityAligner
 from .imu_prior import register_frame_with_prior, rodrigues
@@ -72,8 +74,8 @@ def main() -> None:
     deskewer: GyroDeskewer | None = None
     aligner: GravityAligner | None = None
     prior_enabled = False
-    gate_angle_deg = 20.0
-    gate_translation_m = 0.5
+    gate_angle_deg = 8.0
+    gate_translation_m = 0.25
     prev_spin_end_us: float | None = None
     min_range_m = 0.0
     max_range_m = float("inf")
@@ -103,6 +105,10 @@ def main() -> None:
                     yaw_axis=str(imu.get("yaw_axis", "z")),
                     sign=float(imu.get("sign", 1.0)),
                     offset_us=float(imu.get("offset_us", 0.0)),
+                    bias=GyroBiasEstimator(
+                        tau_s=float(imu.get("bias_tau_ms", 10_000.0)) / 1000.0,
+                        stationary_rad_s=float(imu.get("bias_stationary_rad_s", 0.01)),
+                    ),
                 )
                 yaw_axis_idx = "xyz".index(str(imu.get("yaw_axis", "z")))
             else:
@@ -112,8 +118,8 @@ def main() -> None:
                 # gross ICP corrections are rejected (coast on the prediction) —
                 # the divergence guard KISS-ICP's stock pipeline lacks.
                 prior_enabled = True
-                gate_angle_deg = float(imu.get("gate_angle_deg", 20.0))
-                gate_translation_m = float(imu.get("gate_translation_m", 0.5))
+                gate_angle_deg = float(imu.get("gate_angle_deg", 8.0))
+                gate_translation_m = float(imu.get("gate_translation_m", 0.25))
             gravity = message.get("imu_gravity")
             aligner = (
                 GravityAligner(tau_ms=float(gravity.get("tau_ms", 1500.0))) if gravity else None
@@ -210,6 +216,7 @@ def main() -> None:
                     imu_delta,
                     gate_angle_deg=gate_angle_deg,
                     gate_translation_m=gate_translation_m,
+                    yaw_only=imu_gravity,
                 )
                 prev_spin_end_us = spin_start_us
             else:
@@ -223,6 +230,9 @@ def main() -> None:
                 "imu_deskew": imu_deskew,
                 "imu_gravity": imu_gravity,
                 "gated": gated,
+                "gyro_bias": (
+                    [float(v) for v in deskewer.bias.bias] if deskewer is not None and deskewer.bias else None
+                ),
             }
             stdout.write((json.dumps(header) + "\n").encode("utf-8"))
             if frame.shape[0]:

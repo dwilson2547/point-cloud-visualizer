@@ -46,8 +46,23 @@ export class RawJournalWriter {
   constructor(filePath: string, header: JournalHeader) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     this.fd = fs.openSync(filePath, 'a');
-    if (fs.fstatSync(this.fd).size > 0) {
-      throw new Error(`raw journal ${filePath} already exists; refusing to append`);
+    const size = fs.fstatSync(this.fd).size;
+    if (size > 0) {
+      // Reopen after a reconnect (raw-capture resume): validate the existing
+      // header and keep appending — one journal per capture, even across
+      // forwarder reconnects. A mismatched raw_capture config means the
+      // forwarder was restarted with different flags mid-session; the replay
+      // would use the original header, so refuse rather than silently mix.
+      const existing = parseJournalHeader(fs.readFileSync(filePath));
+      const existingCapture = JSON.stringify(existing.create_raw_capture);
+      const newCapture = JSON.stringify(header.create_raw_capture);
+      if (existingCapture !== newCapture) {
+        fs.closeSync(this.fd);
+        throw new Error(
+          `raw journal ${filePath}: reopen with a different raw_capture config (had ${existingCapture}, got ${newCapture})`,
+        );
+      }
+      return;
     }
     const json = Buffer.from(JSON.stringify(header), 'utf8');
     const out = Buffer.allocUnsafe(HEADER_FIXED_BYTES);
@@ -96,8 +111,9 @@ export interface Journal {
   truncatedBytes: number; // discarded torn/corrupt tail, if any
 }
 
-export function readRawJournal(filePath: string): Journal {
-  const file = fs.readFileSync(filePath);
+// Header validation + parse shared by the reader and the append-on-reopen
+// writer path.
+export function parseJournalHeader(file: Buffer, filePath = '<journal>'): JournalHeader {
   if (file.byteLength < HEADER_FIXED_BYTES || file.readUInt32LE(0) !== JOURNAL_MAGIC) {
     throw new Error(`raw journal ${filePath} has no valid header`);
   }
@@ -106,9 +122,18 @@ export function readRawJournal(filePath: string): Journal {
     throw new Error(`raw journal ${filePath}: unsupported version ${version}`);
   }
   const jsonLength = ((file.readUInt16LE(6) << 16) >>> 0) + file.readUInt32LE(8);
-  const header = JSON.parse(
+  if (HEADER_FIXED_BYTES + jsonLength > file.byteLength) {
+    throw new Error(`raw journal ${filePath}: truncated header`);
+  }
+  return JSON.parse(
     file.subarray(HEADER_FIXED_BYTES, HEADER_FIXED_BYTES + jsonLength).toString('utf8'),
   ) as JournalHeader;
+}
+
+export function readRawJournal(filePath: string): Journal {
+  const file = fs.readFileSync(filePath);
+  const header = parseJournalHeader(file, filePath);
+  const jsonLength = ((file.readUInt16LE(6) << 16) >>> 0) + file.readUInt32LE(8);
   const frames: JournalFrame[] = [];
   let offset = HEADER_FIXED_BYTES + jsonLength;
   let truncated = 0;

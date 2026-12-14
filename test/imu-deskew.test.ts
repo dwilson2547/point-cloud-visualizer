@@ -144,7 +144,9 @@ test('a deskew-configured capture forwards gyro records and spin timing to the w
     .map((line) => JSON.parse(line) as Record<string, unknown>);
   const init = events.find((event) => event.event === 'init');
   assert.ok(init, 'worker saw an init message');
-  assert.deepEqual(init.imu, { yaw_axis: 'z', sign: -1, offset_us: -8_760_000 });
+  // bias_tau_ms defaults on (the measured rig bias is real hardware truth); an
+  // explicit config value would flow through the same path.
+  assert.deepEqual(init.imu, { yaw_axis: 'z', sign: -1, offset_us: -8_760_000, bias_tau_ms: 10_000 });
   assert.deepEqual(init.imu_gravity, { tau_ms: 800 });
 
   const imu = events.find((event) => event.event === 'imu');

@@ -1,0 +1,121 @@
+# Dual VLP-16 head — geometry, coverage, and inter-sensor calibration
+
+The handheld rig's print head now carries two VLP-16s mounted ±45° out from the vertical center
+line so their scan patterns form an X. This doc records the nominal inter-sensor transform derived
+from the head's CAD construction, what the X geometry actually covers, and the plan for
+calibrating the real (bolted, printed, slightly misaligned) transform from captured data instead of
+trusting the nominal.
+
+Related: [`vlp16-moving-odometry.md`](./vlp16-moving-odometry.md) (single-sensor pipeline this
+builds on), [`alignment.md`](./alignment.md) (ICP machinery the calibration reuses),
+[`decisions/0010`](./decisions/0010-raw-packet-inlet-with-server-side-odometry.md) (raw-capture
+journaling that makes calibration replayable).
+
+## Head geometry (from the CAD construction)
+
+Construction as described (ⓘ per the user's CAD, 2026-12-xx — dimensions are the user's measured
+values, not the sensor datasheet): a vertical center line rises from the origin; from its top,
+lines descend at 45° on either side — a 2 mm clearance segment, then a 104.5 mm segment (measured
+VLP-16 base diameter). The two descending lines form a right angle at the apex; each lidar's mount
+face lies in the plane of its line, with the mounting floor raised 5 mm outward from that plane.
+
+Nominal transform (verified — CAD measurements supplied by the user 2026-12-xx, cross-checked
+against the VLP-16 manual; symmetric about the center line):
+
+| quantity | value |
+|---|---|
+| base-plane centre separation (CAD, horizontal along the bisector) | **88.035 mm** (⇒ 62.24 mm per side from the apex) |
+| sensor-origin separation (CAD) | **141.351 mm** (⇒ 99.98 mm per side from the apex) |
+| VLP-16 base→point-cloud-origin height h | **37.7 mm** (VLP-16 user manual, ch. 9 "Sensor Origin and Frame of Reference": origin is 37.7 mm above the sensor base on the center axis) |
+| relative rotation between the two sensor frames | **exactly 90° about the tilt axis** (both mount lines at 45° from the same vertical) |
+
+The CAD numbers close against each other and the manual to 0.04 mm (62.24 + 37.7 = 99.94 vs
+99.98 per side), which also confirms the symmetric right-angle-apex model the derivation assumed.
+
+Expressed as the pose of sensor B in sensor A's frame (A = left unit, frame: x forward, y along the
+tilt axis, z along the mount line):
+
+```
+R_AB = Ry(-90°)                          # exactly 90° about the tilt axis
+t_AB = (-99.98, 0, -99.98) mm            # pure bisector offset; |t| = 141.351 mm
+```
+
+What the *real* head's deviations from this nominal are:
+
+- the print/bolt misalignment is the thing to calibrate out (expected: small rotations ≲1–2° and
+  mm-scale translations);
+- the nominal is only an ICP seed — the calibration refines all six DOF from data, so the seed does
+  not need to be perfect, and the misalignment is well within any convergence basin.
+
+## What the X actually covers
+
+A VLP-16's pattern is a ±15° elevation band about its spin plane (directions at 75–105° from its
+axis). Tilted 45°, each unit's band is a great-circle belt tilted 45° from horizontal: it dips to
+−60° elevation on its own outward side, rises to +60° on the opposite side, and crosses horizontal
+at the tilt-axis azimuths. The two belts cross at the two azimuths along the tilt axis (the X
+crossings), where both units see ±21.3° elevation — doubled point density on what is fore/aft of
+the rig.
+
+Consequences worth knowing (derived, verified by computation):
+
+- **Mutual overlap is concentrated fore and aft** (roughly ±75° of azimuth around each tilt-axis
+  direction, near-horizontal elevations). That is the geometry the inter-sensor calibration will
+  register against — aim those sectors at cluttered walls during a calibration capture.
+- **Horizontal blind bands on the flanks**: at the two azimuths in the mount-line plane, neither
+  unit sees elevations within roughly ±20–30° of horizontal (A covers [−60,−30], B covers
+  [+30,+60] there). A walk that rotates the rig fills this in; a rig swept only around the vertical
+  leaves the flanks' eye-level geometry unseen.
+- Combined vertical span at any single azimuth never exceeds the two crossing bands — this head
+  buys density and the X-crossing overlap, not a wider elevation FOV.
+
+## Calibration plan (data-driven, rides the existing stack)
+
+Status: planned. KISS-ICP itself estimates odometry, not extrinsics — but the two things needed
+for extrinsic estimation (per-sensor trajectories and dense per-sensor maps) are exactly what the
+current pipeline already produces per session.
+
+Prerequisites:
+
+1. **Dual capture.** The forwarder (`src/vlp16-forwarder.ts`) binds one UDP port and treats all
+   packets as one sensor. Simplest path: each VLP-16's web UI set to its own unicast host:port,
+   two forwarder instances, two sessions (A and B) recorded over the same walk. The raw-capture
+   journal (decisions/0010) then makes the walk replayable for both sensors. A single-session
+   variant with source-IP tagging is a later refinement if two sessions prove clumsy.
+2. **Per-sensor factory calibration files.** The repo's `vlp16-calibration.json` is nominal
+   vertical angles; each unit has its own factory corrections downloadable from its web UI. Use
+   one file per sensor, or the extrinsic estimate absorbs per-laser error it shouldn't.
+3. **Two clocks.** The units' top-of-hour µs counters are independent; spin pairing between
+   sessions goes by wall-clock arrival (or approximate boundary matching), and the IMU deskew
+   offset (if used) is measured per sensor per capture — the constants do not carry over.
+
+Estimation, in order:
+
+1. **Map-to-map ICP (primary).** Replay both sessions through KISS-ICP (per-sensor odometry +
+   keyframe maps, the `pcv_align` machinery). Both world frames start at their sensor's initial
+   pose, so the map-to-map registration is *exactly* the extrinsic X_AB (no residual initial-pose
+   term). Register B's map into A's map with coarse-to-fine point-to-plane ICP seeded with the
+   nominal above. The bolt misalignment is far inside the convergence basin; this should converge
+   to sub-degree accuracy on a house walk.
+2. **Hand-eye cross-check (secondary).** The two trajectories are conjugate by the constant
+   extrinsic (relative motions satisfy A = X·B·X⁻¹); solving the AX=XB system from relative-motion
+   pairs gives an independent estimate that does not use the overlap geometry at all. Accept the
+   result when the two agree within tolerance (≲1° / a few mm); disagreement flags map drift, not
+   mount error.
+3. **Verification.** Transform B's keyframe map by the estimated X into A's map: no double
+   surfaces in the fore/aft overlap sectors; estimated translation within a few mm of the
+   141.351 mm
+   nominal separation. A quick stationary pre-check also exists: set the rig down, aim a tilt-axis
+   sector at a cluttered wall, and register a single spin pair — crude but catches gross errors
+   before any walk.
+
+Runtime use after calibration: transform B's spins by X_AB at ingest and run one merged odometry
+(2× points per scan in the union; KISS-ICP benefits), or keep per-sensor odometry and fuse with
+X_AB at map time. The merged path is simpler and is the recommended default; revisit if the flank
+blind bands starve the scan matcher in narrow spaces.
+
+## v2 print
+
+The lip that fixes the bolt alignment is still worth printing overnight, but it is a robustness
+improvement, not a blocker: with calibration in place the v1 head is usable now. A closer-to-nominal
+mount shrinks the correction the ICP has to find and keeps the seed valid if the head is ever
+bumped or rebuilt.

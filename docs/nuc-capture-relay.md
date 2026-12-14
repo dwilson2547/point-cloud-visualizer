@@ -36,7 +36,11 @@ export NVM_DIR=$HOME/.nvm && . $NVM_DIR/nvm.sh
 #    raw registration after a wrap; the health line shows it: `imu deskew N/M spins`).
 timeout 30 npx tsx scripts/measure-deskew-offset.ts --imu-serial /dev/ttyACM0
 
-# 2. Launch with the printed offset (detached; log at ~/pcv-forwarder.log)
+# 2. Launch with the printed offset (detached; log at ~/pcv-forwarder.log).
+#    --spool-dir enables outage buffering: a lost server connection no longer
+#    ends the walk — frames spool to the SSD, the session auto-resumes, and the
+#    spool replays before live data. /mnt/pcv-buffer is the scratch SSD
+#    (ext4, label pcv-buffer; see "Outage buffering" below).
 setsid nohup npx tsx src/vlp16-forwarder.ts \
   --session-id vlp16-<what>-$(date +%F) \
   --server-url ws://192.168.0.179:8080/ws/ingest \
@@ -44,6 +48,7 @@ setsid nohup npx tsx src/vlp16-forwarder.ts \
   --imu-serial /dev/ttyACM0 \
   --imu-deskew-yaw-axis z --imu-deskew-sign 1 --imu-deskew-offset-us <from-the-tool> \
   --imu-gravity-tau-ms 1500 \
+  --spool-dir /mnt/pcv-buffer/pcv-spool \
   > ~/pcv-forwarder.log 2>&1 < /dev/null &
 ```
 
@@ -77,3 +82,37 @@ a few seconds on the serial handle — `pkill -TERM` after if needed.
   is normal.
 - **Windows-side portproxy** dies with the desktop's WSL restarts — if the NUC can't
   reach the server, re-check the WSL IP and re-add the portproxy rule.
+
+## Outage buffering (`--spool-dir`, 0.9.10)
+
+The capture host streams over WiFi, and the old forwarder dropped every frame while the
+server was unreachable — a single bad roaming handoff could gut a walk. With
+`--spool-dir <path>` the forwarder instead:
+
+1. **Buffers to SSD** — wire frames append to rolling 16 MB segment files under
+   `<path>/<session-id>-NNNNNN.spoolseg`. Live RAM use stays bounded; once the total
+   reaches `--spool-max-gb` (default 16 GB) *new* frames are dropped and counted, per
+   the flash-life rule — never the buffered prefix.
+2. **Auto-reconnects** — exponential backoff 1 s → 15 s, then `resume_session` with the
+   same `raw_capture` block. The server rebuilds the raw-capture pipeline and appends to
+   the *same* `<session>.raw` journal, so the capture stays one lossless record
+   (resuming with changed flags is refused: "different raw_capture config").
+3. **Replays ack-gated** — segments send FIFO, and a segment is deleted only after the
+   server's ack stream goes quiet (its journaling is synchronous on receipt), so a
+   disconnect mid-replay re-sends at most the one segment in flight. A crash-torn
+   segment tail self-heals: the next run appends to a fresh segment and discards the
+   torn bytes.
+
+What a wifi blip looks like in the log:
+
+```
+server connection lost — buffering under /mnt/pcv-buffer/pcv-spool, reconnecting in 2s
+session vlp16-house-2026-12-15 resumed at server sequence 1043
+spool: replaying 41.9 MB
+spool: replay complete
+```
+
+The buffer SSD on the NUC: `/dev/sdb` (USB-SATA scratch disk), ext4, label `pcv-buffer`,
+mounted at `/mnt/pcv-buffer` via fstab (`LABEL=pcv-buffer /mnt/pcv-buffer ext4
+defaults,noatime,nofail 0 2`). Mount it writable by the capture user:
+`sudo chown -R $USER: /mnt/pcv-buffer`.

@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>pcv edge</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 16px; max-width: 480px;
+    font: 16px/1.45 system-ui, -apple-system, sans-serif;
+    background: #101418; color: #e8eaed;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; }
+  h1 .dot { width: 10px; height: 10px; border-radius: 50%; background: #666; }
+  h1 .dot.on { background: #35d07f; }
+  .sub { color: #9aa0a6; font-size: 13px; margin-bottom: 16px; }
+  section {
+    background: #1a2027; border: 1px solid #2a323c; border-radius: 14px;
+    padding: 14px 16px; margin-bottom: 14px;
+  }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em;
+       color: #8ab4f8; margin: 0 0 10px; }
+  button {
+    font: inherit; border: 0; border-radius: 10px; padding: 10px 16px;
+    background: #8ab4f8; color: #101418; font-weight: 600;
+  }
+  button:disabled { opacity: .4; }
+  button.ghost { background: #2a323c; color: #e8eaed; }
+  button.danger { background: #f28b82; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .kv { display: grid; grid-template-columns: 90px 1fr; row-gap: 4px; font-size: 15px; }
+  .kv .k { color: #9aa0a6; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+  .badge.on { background: #35d07f22; color: #35d07f; }
+  .badge.off { background: #f28b8222; color: #f28b82; }
+  input[type=text], input[type=password] {
+    font: inherit; width: 100%; padding: 10px 12px; margin-bottom: 8px;
+    background: #101418; color: #e8eaed; border: 1px solid #2a323c; border-radius: 10px;
+  }
+  #nets { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
+  #nets button { background: #2a323c; color: #e8eaed; font-weight: 400; padding: 6px 12px; }
+  .note { font-size: 13px; color: #9aa0a6; margin-top: 8px; }
+  .err { color: #f28b82; font-size: 14px; min-height: 18px; margin-top: 6px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<h1><span class="dot" id="connDot"></span> pcv edge</h1>
+<div class="sub">rig control over Bluetooth &middot; passkey is on the rig label</div>
+
+<section id="connectSection">
+  <div class="row">
+    <button id="btnConnect">Connect to rig</button>
+    <span class="note" id="connNote"></span>
+  </div>
+  <div class="err" id="connErr"></div>
+</section>
+
+<section id="statusSection" class="hidden">
+  <h2>Status</h2>
+  <div class="kv">
+    <span class="k">WiFi</span><span id="stWifi">&ndash;</span>
+    <span class="k">IP</span><span id="stIp">&ndash;</span>
+    <span class="k">Capture</span><span id="stCap"></span>
+    <span class="k">Session</span><span id="stSess">&ndash;</span>
+    <span class="k">Buffer disk</span><span id="stDisk">&ndash;</span>
+    <span class="k">Uptime</span><span id="stUp">&ndash;</span>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <a id="stUrl" class="hidden" href="#" target="_blank"><button class="ghost">Open stitch view</button></a>
+  </div>
+  <div class="err" id="stErr"></div>
+</section>
+
+<section id="wifiSection" class="hidden">
+  <h2>WiFi</h2>
+  <div class="row" style="margin-bottom:10px">
+    <button class="ghost" id="btnScan">Scan networks</button>
+  </div>
+  <div id="nets"></div>
+  <input type="text" id="ssid" placeholder="Network name (SSID)" autocomplete="off">
+  <input type="password" id="psk" placeholder="Password" autocomplete="off">
+  <div class="row">
+    <button id="btnWifiSet">Connect rig to this network</button>
+  </div>
+  <div class="err" id="wifiErr"></div>
+</section>
+
+<section id="captureSection" class="hidden">
+  <h2>Capture</h2>
+  <div class="row">
+    <button id="btnCapStart">Start</button>
+    <button class="ghost" id="btnCapStop">Stop</button>
+  </div>
+  <div class="err" id="capErr"></div>
+</section>
+
+<section id="shutdownSection" class="hidden">
+  <h2>Shutdown</h2>
+  <div class="row">
+    <button class="ghost" id="btnShdnArm">Arm shutdown (15 s)</button>
+    <button class="danger hidden" id="btnShdnGo">Confirm shutdown</button>
+  </div>
+  <div class="note" id="shdnNote"></div>
+</section>
+
+<script>
+'use strict';
+// Wire protocol: docs/phone-control.md / edge/pcv-bt-agent.
+const SERVICE_UUID = '9c02f0aa-67a4-4b1f-9f1a-2f0a4d3c5b01';
+const COMMAND_UUID = '9c02f0aa-67a4-4b1f-9f1a-2f0a4d3c5b02';
+const STATUS_UUID = '9c02f0aa-67a4-4b1f-9f1a-2f0a4d3c5b03';
+
+const $ = (id) => document.getElementById(id);
+// Debug channel: stage + errors go into the URL query (?stage=…&e=…), which
+// is readable from the desktop via uiautomator (the URL bar is exposed even
+// when web content is not). Keep the values short.
+function stage(name) {
+  const params = new URLSearchParams(location.search);
+  params.set('stage', name);
+  history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+  console.info(`pcv-phone stage: ${name}`);
+}
+let device = null;
+let cmdChar = null;
+let statChar = null;
+let nets = [];
+
+function text(dataView) {
+  return new TextDecoder().decode(dataView.buffer ?? dataView);
+}
+
+function showErr(id, message) {
+  $(id).textContent = message ?? '';
+}
+
+function fmtUptime(s) {
+  if (!Number.isFinite(s)) return '–';
+  const m = Math.floor(s / 60), h = Math.floor(m / 60);
+  return h > 0 ? `${h}h ${m % 60}m` : `${m}m ${Math.floor(s % 60)}s`;
+}
+
+// Status JSON (compact keys, edge/pcv-bt-agent/pcv_bt_agent/status.py):
+// wifi, ip, cap, sess, disk, shdn, up, url; transient: err, nets.
+function renderStatus(value) {
+  let status;
+  try {
+    status = JSON.parse(text(value));
+  } catch {
+    return; // truncated long value (scan lists can outrun the MTU) — keep last good render
+  }
+  if (status.err !== undefined) {
+    showErr('stErr', status.err ? `rig: ${status.err}` : '');
+    if (status.err) showErr(status.err.startsWith('wifi') ? 'wifiErr' : 'stErr', `rig: ${status.err}`);
+  }
+  if (status.nets) {
+    nets = status.nets;
+    const box = $('nets');
+    box.replaceChildren();
+    for (const ssid of nets) {
+      const chip = document.createElement('button');
+      chip.textContent = ssid;
+      chip.onclick = () => { $('ssid').value = ssid; };
+      box.appendChild(chip);
+    }
+    if (!nets.length) box.textContent = 'no networks found';
+  }
+  $('stWifi').textContent = status.wifi || 'not connected';
+  $('stIp').textContent = status.ip || '–';
+  $('stCap').innerHTML = status.cap
+    ? '<span class="badge on">recording</span>'
+    : '<span class="badge off">stopped</span>';
+  $('stSess').textContent = status.sess || '–';
+  $('stDisk').textContent = status.disk ? `${status.disk}%` : '–';
+  $('stUp').textContent = fmtUptime(status.up);
+  if (status.url) {
+    const link = $('stUrl');
+    link.href = status.url;
+    link.classList.remove('hidden');
+  }
+  const armed = status.shdn === 1;
+  $('btnShdnGo').classList.toggle('hidden', !armed);
+  $('btnShdnArm').classList.toggle('hidden', armed);
+  $('shdnNote').textContent = armed ? 'Armed — confirm within 15 s.' : '';
+}
+
+async function sendOp(op, extra = {}) {
+  const payload = new TextEncoder().encode(JSON.stringify({ op, ...extra }));
+  await cmdChar.writeValue(payload); // 512-byte write limit; our payloads are tiny
+}
+
+function onDisconnect() {
+  $('connDot').classList.remove('on');
+  $('connNote').textContent = 'disconnected';
+  for (const id of ['statusSection', 'wifiSection', 'captureSection', 'shutdownSection']) {
+    $(id).classList.add('hidden');
+  }
+  device = null; cmdChar = null; statChar = null;
+}
+
+// Resolve on the first characteristicvaluechanged event (the 1 Hz status
+// stream guarantees one within ~1.5 s).
+function firstNotification(characteristic) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('no status notification received')), 8000);
+    characteristic.addEventListener('characteristicvaluechanged', (event) => {
+      clearTimeout(timer);
+      resolve(event.target.value);
+    }, { once: true });
+  });
+}
+
+async function connect() {
+  showErr('connErr', '');
+  $('connNote').textContent = '';
+  try {
+    if (!navigator.bluetooth) {
+      throw new Error('Web Bluetooth is not available — use Chrome on Android');
+    }
+    stage('request');
+    device = await navigator.bluetooth.requestDevice(
+      new URLSearchParams(location.search).has('all')
+        ? { acceptAllDevices: true, optionalServices: [SERVICE_UUID] } // debug: list everything
+        : { filters: [{ services: [SERVICE_UUID] }] },
+    );
+    device.addEventListener('gattserverdisconnected', onDisconnect);
+    $('connNote').textContent = 'connecting…';
+    stage('gatt');
+    const server = await device.gatt.connect();
+    stage('svc');
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    cmdChar = await service.getCharacteristic(COMMAND_UUID);
+    stage('chars');
+    statChar = await service.getCharacteristic(STATUS_UUID);
+    stage('notify');
+    await statChar.startNotifications();
+    statChar.addEventListener('characteristicvaluechanged', (event) => renderStatus(event.target.value));
+    // Status arrives by notification, not by read: the rig's daemon pushes
+    // PCVSTS at 1 Hz and the ESP32 notifies on every fresh value. Reads of
+    // the same characteristic fail on this stack even once bonded and
+    // encrypted (verified over 12 retries), while notifications flow — so
+    // wait for the first notification instead of reading.
+    stage('notify');
+    renderStatus(await firstNotification(statChar));
+    $('connDot').classList.add('on');
+    $('connNote').textContent = device.name || 'connected';
+    for (const id of ['statusSection', 'wifiSection', 'captureSection', 'shutdownSection']) {
+      $(id).classList.remove('hidden');
+    }
+    sendOp('ping').catch((e) => {
+      showErr('stErr', e.message);
+      const params = new URLSearchParams(location.search);
+      params.set('e2', encodeURIComponent(e.message).slice(0, 60));
+      history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+    });
+  } catch (error) {
+    $('connNote').textContent = '';
+    const message = `${error.name || 'Error'}: ${error.message || String(error)}`.slice(0, 80);
+    const params = new URLSearchParams(location.search);
+    params.set('e', encodeURIComponent(message).slice(0, 60));
+    history.replaceState(null, '', `${location.pathname}?${params}${location.hash}`);
+    console.error(`pcv-phone: ${message}`); // surfaces in adb logcat (chromium console)
+    showErr('connErr', message);
+    if (device) onDisconnect();
+  }
+}
+
+function busy(id, promise) {
+  const button = $(id);
+  button.disabled = true;
+  return promise.finally(() => { button.disabled = false; });
+}
+
+$('btnConnect').onclick = connect;
+$('btnScan').onclick = () => {
+  showErr('wifiErr', '');
+  busy('btnScan', sendOp('wifi_scan')).catch((e) => showErr('wifiErr', e.message));
+};
+$('btnWifiSet').onclick = () => {
+  showErr('wifiErr', '');
+  const ssid = $('ssid').value.trim();
+  const psk = $('psk').value;
+  if (!ssid || !psk) { showErr('wifiErr', 'ssid and password required'); return; }
+  busy('btnWifiSet', sendOp('wifi_set', { ssid, psk }))
+    .then(() => { $('psk').value = ''; })
+    .catch((e) => showErr('wifiErr', e.message));
+};
+$('btnCapStart').onclick = () => { showErr('capErr', ''); busy('btnCapStart', sendOp('capture_start')).catch((e) => showErr('capErr', e.message)); };
+$('btnCapStop').onclick = () => { showErr('capErr', ''); busy('btnCapStop', sendOp('capture_stop')).catch((e) => showErr('capErr', e.message)); };
+$('btnShdnArm').onclick = () => busy('btnShdnArm', sendOp('shutdown_arm')).catch((e) => showErr('stErr', e.message));
+$('btnShdnGo').onclick = () => busy('btnShdnGo', sendOp('shutdown_confirm')).catch((e) => showErr('stErr', e.message));
+</script>
+</body>
+</html>

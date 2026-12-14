@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .bias import GyroBiasEstimator
+
 IMU_RECORD_BYTES = 20
 GYRO_KIND = 2
 _TS_MODULUS = 1 << 32
@@ -72,12 +74,19 @@ def _rotate_points(vec: np.ndarray, points: np.ndarray) -> np.ndarray:
 
 
 class GyroDeskewer:
-    def __init__(self, yaw_axis: str = "z", sign: float = 1.0, offset_us: float = 0.0):
+    def __init__(
+        self,
+        yaw_axis: str = "z",
+        sign: float = 1.0,
+        offset_us: float = 0.0,
+        bias: GyroBiasEstimator | None = None,
+    ):
         if yaw_axis not in "xyz":
             raise ValueError(f"yaw_axis must be x, y or z, got {yaw_axis!r}")
         self._axis = "xyz".index(yaw_axis)
         self._sign = float(sign)
         self._offset_us = float(offset_us)
+        self._bias = bias
         self._times: list[float] = []  # raw u32 µs, arrival order
         self._rates: list[float] = []  # yaw-axis gyro, rad/s (deskew)
         self._all_rates: list[tuple[float, float, float]] = []  # full 3-axis (estimator prior)
@@ -85,6 +94,20 @@ class GyroDeskewer:
     @property
     def buffered(self) -> int:
         return len(self._times)
+
+    @property
+    def bias(self) -> GyroBiasEstimator | None:
+        return self._bias
+
+    # The buffered rates with the current bias estimate subtracted: the strapdown
+    # reference the integrals below consume. The bias converges over seconds to
+    # minutes while the buffer spans ~a minute, so per-sample staleness is well
+    # under the 0.011° a spin window of the measured 0.112 °/s bias accumulates.
+    def _corrected_rates(self) -> np.ndarray:
+        rates3 = np.asarray(self._all_rates, dtype=np.float64)  # (N, 3), sign included
+        if self._bias is not None:
+            rates3 = rates3 - self._bias.bias
+        return rates3
 
     def add_records(self, blob: bytes) -> None:
         if len(blob) % IMU_RECORD_BYTES != 0:
@@ -102,6 +125,14 @@ class GyroDeskewer:
             (self._sign * float(r[0]), self._sign * float(r[1]), self._sign * float(r[2]))
             for r in zip(gyro["x"], gyro["y"], gyro["z"])
         )
+        if self._bias is not None:
+            self._bias.add_samples(
+                gyro["ts_us"].astype(np.float64),
+                np.stack(
+                    [self._sign * gyro["x"], self._sign * gyro["y"], self._sign * gyro["z"]],
+                    axis=1,
+                ).astype(np.float64),
+            )
         excess = len(self._times) - _MAX_BUFFERED_RECORDS
         if excess > 0:
             del self._times[:excess]
@@ -155,7 +186,7 @@ class GyroDeskewer:
         hi = int(np.searchsorted(unwrapped, last, side="left")) + 1
         if dt[lo : max(lo + 1, hi - 1)].max() > _MAX_INNER_GAP_S:
             return None
-        rates3 = np.asarray(self._all_rates, dtype=np.float64)  # (N, 3), sign included
+        rates3 = self._corrected_rates()  # bias-subtracted, sign included
         integral = np.empty((len(raw), 3), dtype=np.float64)
         integral[0] = 0.0
         np.cumsum(
@@ -180,7 +211,7 @@ class GyroDeskewer:
         if t_b_us <= t_a_us or len(self._times) < 2:
             return None
         raw = np.asarray(self._times, dtype=np.float64)
-        rates = np.asarray(self._all_rates, dtype=np.float64)
+        rates = self._corrected_rates()  # bias-subtracted, sign included
         steps_us = np.diff(raw) % _TS_MODULUS
         unwrapped = np.empty_like(raw)
         unwrapped[0] = 0.0

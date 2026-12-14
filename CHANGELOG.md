@@ -1,5 +1,289 @@
 # Changelog
 
+## [0.9.13] — 2026-12-15
+
+### ESP32 BLE bridge: the control channel moves off the host radio
+
+The NUC's Intel 8260 could not accept LE connections as a peripheral
+(`HCI_ERR_CONN_FAILED_ESTABLISHMENT` from the phone AND a laptop; scans fine,
+connects never — through every reset including a btusb firmware reload). The
+BlueZ agent is parked (`edge/pcv-bt-agent/`) and the phone link now rides the
+ESP32-S3 that is already in the rig handle:
+
+- **Firmware** (`firmware/bno085_streamer`): NimBLE GATT server with the same
+  service/characteristic UUIDs the agent exposed; service UUID in the ADV
+  payload (the phone's filtered picker finds the rig); numeric-comparison
+  pairing (auto-accepted headlessly — Just-Works-grade MITM resistance; pair
+  at home, once); `startSecurity` forced on connect (Android never elevates on
+  its own); commands relay to the host as `PCVEVT {json}` CDC lines (never
+  interleaved with a torn IMU record — text only leaves while the tx buffer
+  is empty), daemon status returns as `PCVSTS {json}`, security events as
+  `_dbg` relay lines (visible in the daemon journal), and `PCVCLR` clears the
+  bond store. Passkey label 471802 is retired — the SSP matrix never lets a
+  fixed passkey engage with a phone (`DISPLAY_ONLY` × `DisplayYesNo` = Just
+  Works, verified: no passkey event ever fired).
+- **Daemon** (`edge/pcv-edge-ctl/pcv_edge_ctl.py`, stdlib-only): owns
+  `/dev/ttyACM0`, splits IMU records from control lines on exact boundaries,
+  re-serves IMU to the forwarder over TCP (`--imu-tcp 127.0.0.1:8765`), and
+  dispatches phone commands through the agent's unchanged `handlers.py` /
+  `status.py` (netplan wifi, forwarder unit start/stop, armed shutdown).
+  systemd unit `pcv-edge-ctl.service` deployed on the NUC; `pcv-bt-agent`
+  disabled.
+- **Phone app** (`public/phone/`): status now arrives by notification (reads
+  fail on this stack — see below), pairing-window tolerant connect flow, and
+  a debug channel (stage/errors in the URL query, readable via uiautomator
+  when web content is not exposed).
+
+**Verified end to end**: advert, connect, numeric-comparison pairing (both
+sides displayed 138208), persistent authenticated+encrypted bond, silent
+re-encryption on reconnect, 1 Hz status notifications rendering in the app,
+IMU re-serve through the daemon.
+
+**Known blocker → resolved**: characteristic reads/writes were rejected
+with "GATT operation failed for unknown reason" — Android's stale cached
+GATT table from an early firmware flash; root cause and cache-drop fix in
+`docs/issues/2026_12_14_ble_phone_control_triage.md` §3.
+
+### Fixed — triage docs for the BLE bring-up cycle costs
+
+Written up after the fact so the next radio/firmware fight starts from
+evidence instead of re-deriving it
+(`docs/issues/2026_12_14_ble_phone_control_triage.md` covers the BlueZ 5.64
+flag/advert bugs, the Intel 8260's peripheral-connection failure, the Android
+GATT cache, and the `wlan0`→`wlp3s0` config):
+
+- [`2026_12_15_dbus_fast_variant_ay_requires_bytes.md`](docs/issues/2026_12_15_dbus_fast_variant_ay_requires_bytes.md)
+  — dbus-fast 2.x requires `bytes` for `ay`; the agent crashed the moment a
+  phone subscribed, killing pairing mid-handshake.
+- [`2026_12_15_nimble26_api_signature_drift_silently_disables_callbacks.md`](docs/issues/2026_12_15_nimble26_api_signature_drift_silently_disables_callbacks.md)
+  — wrong-named NimBLE 2.6 overrides compile as new methods and never run;
+  includes the `.ino` auto-prototype/`GyroSource` ordering trap.
+- [`2026_12_15_ble_ssp_fixed_passkey_never_engages_with_phone.md`](docs/issues/2026_12_15_ble_ssp_fixed_passkey_never_engages_with_phone.md)
+  — `DISPLAY_ONLY` × a phone is always Just Works, so the 471802 passkey was
+  dead; numeric comparison with headless auto-accept, forced
+  `startSecurity` (Android never elevates on its own), and the phone app
+  waits for the first notify instead of racing a read.
+- [`2026_12_15_nimble_enc_char_properties_rejected_at_stack_level.md`](docs/issues/2026_12_15_nimble_enc_char_properties_rejected_at_stack_level.md)
+  — per-char `*_ENC` flags rejected writes at the stack level even bonded
+  and encrypted; plain properties + bond-enforced encryption instead.
+
+## [0.9.12] — 2026-12-15
+
+### BLE advert verified on-air; Android access path clarified
+
+`pcv-edge` is now genuinely broadcasting — a scanning laptop sees the
+advertisement. The remaining "registered but silent" symptoms were
+operational, not code: a raw HCI `hciconfig hci0 leadv3` test beacon (used to
+bypass BlueZ during debugging) left the adapter in a state where the agent's
+`Powered` property set failed on restart; a clean stop/start cycle with the
+raw beacon off restored normal BlueZ-managed advertising. Deployed agent on
+the NUC is byte-identical to repo HEAD. Two lessons recorded in
+`docs/phone-control.md`: `btmgmt info`'s `advertising` bit is not a reliable
+on-air indicator for instance-based adverts, and never drive `hciconfig
+leadv*` on an adapter BlueZ manages.
+
+Android finding: Settings' pair screen does not list GATT-only peripherals —
+the phone connects through the planned Web Bluetooth app (phase 3; HTTPS via
+GitHub Pages + PWA), with `chrome://bluetooth-internals` as an interim manual
+test path. Next: first phone drill through Chrome, then phase 2
+(`wifi_set` + capture control, pending `pcv-forwarder.service`).
+
+## [0.9.11] — 2026-12-15
+
+### pcv-bt-agent live: BlueZ 5.64 GATT registration root-caused
+
+The BLE control agent now registers and advertises on the NUC
+(`pcv-edge`, service `9c02f0aa-…-5b01`), verified via `busctl` against
+`org.bluez.LEAdvertisement1` with the unit active — the phone-control plan's
+phase 1 hardware milestone (`docs/phone-control.md` status note).
+
+Two defects in `edge/pcv-bt-agent` blocked `RegisterApplication`:
+
+1. **Directional security flags** — BlueZ 5.64's `parse_chrc_flags()` rejects
+   the generic `encrypt-authenticated` characteristic flag ("Invalid
+   characteristic flag" in `journalctl -u bluetooth`); the status/command
+   characteristics need `encrypt-authenticated-read` and
+   `encrypt-authenticated-write` respectively.
+2. **Advertisement as properties** — `org.bluez.LEAdvertisement1` members
+   (Type, ServiceUUIDs, LocalName, IncludeTxPower) served as `@dbus_property`
+   accessors, not a `GetAll` @method (which Properties.GetAll ignored,
+   returning an empty `a{sv}`).
+
+Agent tests: 18 passing. Next: the first real phone pairing drill
+(numeric-comparison UX, range), then phase 2 (`wifi_set` + capture control,
+pending the `pcv-forwarder.service` unit).
+
+## [0.9.10] — 2026-12-15
+
+### Forwarder outage buffering: SSD spool + raw-capture resume
+
+The capture host streams over WiFi; until now every frame that arrived while the
+server was unreachable was dropped, so one bad roaming handoff could gut a whole
+walk. The edge now buffers through outages end-to-end:
+
+1. **Server: raw-capture resume.** `resume_session` now accepts the `raw_capture`
+   block and rebuilds the journal/assembler/ack pipeline at the persisted
+   sequence (`src/server.ts`). `RawJournalWriter` (`src/raw-journal.ts`) reopens an
+   existing `<session>.raw` and appends — one lossless journal per capture, across
+   reconnects — refusing a reopen whose `raw_capture` config differs from the
+   journal header (no silent mid-capture flag changes). Header parsing is
+   extracted into `parseJournalHeader`, shared with the reader.
+2. **Forwarder: SSD spool** (`src/forwarder-spool.ts`). With `--spool-dir` the
+   forwarder survives a lost connection: frames append to rolling 16 MB segment
+   files (`<session>-NNNNNN.spoolseg`), reconnects with exponential backoff
+   (1→15 s), resumes the session, and replays the spool FIFO before live data
+   (live frames queue in bounded RAM during the replay, preserving order). A
+   segment is deleted only after the server's ack stream goes quiet — journaling
+   is synchronous on receipt — so a disconnect mid-replay re-sends at most the
+   in-flight segment. Overflow drops *new* frames (`--spool-max-gb`, default 16
+   GB) per the flash-life rule; each process appends only to segments it created,
+   so crash-torn tails self-heal into a fresh segment. Repeated resume failures
+   (server restarted and lost the session) fall back to a fresh create after
+   three attempts, spool intact.
+3. **Runbook**: `docs/nuc-capture-relay.md` gains the outage-buffering section
+   and the launch line now uses `--spool-dir /mnt/pcv-buffer/pcv-spool` (the
+   NUC's scratch SSD, mounted ext4 label `pcv-buffer`).
+
+Tests: `test/forwarder-spool.test.ts` (FIFO append/replay/commit, segment roll
+ordering, cap-drop-keeps-prefix, torn-tail + fresh-segment restart, destroy
+scope), `test/raw-capture-resume.test.ts` (disconnect → resume → same journal,
+config-mismatch refused), and journal reopen cases in `test/raw-journal.test.ts`.
+
+## [0.9.9] — 2026-12-15
+
+### Pose-graph odometry stiffness floor, complementary gravity filter, and tilt restoration
+
+Diagnosed two remaining sources of steps and drift on `basement1-bias4` — see
+[docs/issues/2026_12_15_pose_graph_weak_edge_tearing_and_gravity_tilt_drift.md](docs/issues/2026_12_15_pose_graph_weak_edge_tearing_and_gravity_tilt_drift.md):
+
+1. **Weak-edge tearing in `pcv-align`**: `IncrementalAligner` and `graph.py`
+   scaled odometry-edge stiffness solely from `get_information_matrix_from_point_clouds`.
+   Low-density doorway/stairwell keyframes (`kf 344->345` at batch 3694 with 2,797 pts,
+   `kf 351->352` at batch 3767) had information ~10× below median, so Open3D's
+   optimizer dumped loop-closure tension onto them (**1.185 m / 83.3°** and
+   **0.681 m / 49.0°** tears). Added `AlignConfig.min_odom_info_diag = 5000.0`
+   (2× on rotation) to floor odometry-edge information matrices. Re-aligning
+   `basement1-bias4` (`--min-fitness 0.45`, 209 loops) cut the worst alignment
+   discontinuity from **1.185 m** to **0.204 m** and closed the end pose to
+   `[-0.10, 0.01, 0.13] m`; regenerated `basement1-bias4.raymask.bin` (`457,080`
+   static voxels kept, `765,784` shot-throughs removed).
+2. **6-DOF roll/pitch drift and lagged gravity levelling in `pcv_kiss_icp`**:
+   `GravityAligner` used an accelerometer-only EMA (`tau 1500 ms`), which lagged
+   quick tilts by up to 20–30°, while `KissICP` solved unconstrained 6-DOF poses
+   with a `20° / 0.5 m` gate—accumulating up to **31.8° roll / 28.0° pitch** and
+   **~1.4 m Z drift** in `basement1-bias4.log`, plus single-spin **34° / 0.337 m**
+   ICP jumps. Updated `GravityAligner` (`gravity.py`) to a gyro + accel
+   complementary filter, added `_restore_gravity_tilt` (`imu_prior.py`, decays
+   residual tilt toward 0° and clamps to ±3° when `imu_gravity` is active), and
+   tightened the default ICP-vs-gyro gate to `8.0° / 0.25 m`.
+
+## [0.9.8] — 2026-12-15
+
+### Gyro-bias estimation: the sustained yaw drift was a +0.112 °/s raw-gyro bias
+
+The 0.9.7 rescue fixed deskew but the drift profile (corrected − logged, per
+20 s bin) still showed a sustained **85° yaw correction** on the final ascent
+and ~20° through the basement. Yaw propagation already existed (the gyro
+prior between spins, the 20° ICP gate, coast mode — only 3 of 6,011 spins
+gated), so the drift had to be in the gyro itself: parked-start/end windows
+of the journal read a constant **z-gyro bias of +0.112 °/s** (x −0.149,
+y −0.057), stable to 1% over 11 minutes. Integrated over the 683 s walk that
+is **+76.5° of pure yaw error** — matching the optimizer's 85° correction.
+
+`pcv_kiss_icp.bias.GyroBiasEstimator` (new) estimates the bias online: a
+trailing gyro window whose per-axis MEANS are all below the motion threshold
+counts as stationary (zero angular-rate update) and feeds a slow EMA
+(tau 10 s default; the first observation seeds directly). Means, not standard
+deviations — the lidar's motor vibrates a parked rig hard enough that gyro-x
+stds reach 0.06 rad/s while its mean stays at the bias (the vibration
+averages out). The estimate is subtracted from both integrals the estimator
+consumes (within-spin deskew and the between-spin prior), and the current
+bias is reported per batch in the log header (`gyro_bias`, rad/s sensor
+frame) so convergence is inspectable offline. Config knobs:
+`imu_deskew.bias_tau_ms`, `imu_deskew.bias_stationary_rad_s`; on by default
+when deskew runs. ICP-feedback bias refinement was deliberately left out:
+per-spin ICP corrections are noisier than the 0.011° a 100 ms window of this
+bias accumulates, so that path would inject scan-matching noise into the
+reference.
+
+Verified three ways. **Offline against the journal:** 73 stationary
+observations across the 683 s walk, every one inside the parked windows
+(the composed mean+std gate rejects all 390+ walking/basement windows,
+whose gait wobble keeps window stds at 0.09–0.17 rad/s against parked
+0.02–0.06); the estimate holds flat through the walk and lands at
+[−0.142, −0.051, +0.113] °/s against the parked truth [−0.149, −0.057,
++0.112]. Two estimator bugs found and fixed by this pass: the batch-base
+timeline unwrapping ignored the cumsum's zero start (every batch after the
+first collapsed onto the buffer origin), and re-testing the sliding window
+once per 10 Hz batch multiplied a single misdetected second into ~10 EMA
+pulls — windows are now non-overlapping (one observation per window_s).
+**Full-journal replay (session basement1-bias4):** deskew 99.9%, gravity
+99.8%, 0 gated — no regression; pcv-align accepted 244 loops (rescue: 205)
+and the end-of-walk re-anchoring needed just 0.5° of net yaw correction
+(rescue: 20.2°). **Scene consistency:** ray-clean retention 42.2% (rescue
+39.4%, live 28.3%) with shot-throughs down to 42% of voxels (live: 55%).
+Caveat: per-bin yaw-drift comparisons between the two graphs are not
+meaningful (different loop sets anchor the mid-walk differently), and the
+replay is not batch-deterministic (6,570 vs 6,226 batches across runs) —
+the loop-count, closure-yaw and ray-clean numbers above are the comparable
+ones.
+
+Also: `tests/test_vlp16.py` asserted the pre-q4 18-byte wire stride — stale
+since the quantised formats landed; updated to the 7-byte `xyzi_q4_v2`
+contract and extended to decode the quantised points back.
+
+## [0.9.7] — 2026-12-15
+
+### Deskew-offset rescue: the 0.9.6 "warm-up" was a wrong offset, not a warm-up
+
+The first ~93 s of vlp16-basement1-2026-12-15 ran un-deskewed — see
+[docs/issues/2026_12_15_cdc_reopen_resets_esp32_and_invalidates_deskew_offset.md](docs/issues/2026_12_15_cdc_reopen_resets_esp32_and_invalidates_deskew_offset.md).
+Re-deriving the offset from the journal itself (last lidar packet sensor timestamp vs last gyro
+record, both wall-stamped) shows the true offset was stable at −13,481,337 µs
+across the whole journal — but the live configuration carried −106,795,212 µs,
+wrong by exactly +93.3 s. Suspected mechanism: the ESP32 CDC port resets when
+the forwarder opens it after measure-deskew-offset releases it, restarting
+`micros()` and invalidating the pre-measured constant.
+
+`scripts/replay-raw-capture.ts` gained `--imu-deskew-offset-us` to override
+`imu_deskew.offset_us` at replay time, so a capture with a stale offset can be
+rescued without re-capturing.
+
+**Rescue replay (session basement1-rescue, offset −13,481,337, min-range 1.5):**
+deskew 99.9% from the first spin (was 84.5%), gravity 99.8%, 4 gated spins;
+pcv-align accepted 205 loops with max correction 3.05 m (was 127 loops, 7.00 m);
+the ray cleaner kept 39.4% of voxels (was 28.3%). Alignment and ray mask are
+installed on the rescue session.
+
+The follow-up fix is to have the forwarder self-measure the offset at startup
+instead of trusting a pre-passed constant — every future capture is exposed to
+the same CDC-reset flake until then.
+
+## [0.9.6] — 2026-12-15
+
+### Basement capture: characterized (vlp16-basement1-2026-12-15)
+
+A deliberate ~10-minute walk including the stairwell and basement, to
+characterize what broke the earlier house scan's basement portion.
+
+**The estimator held.** Yaw tracked the gyro at 0.99× over 5,814° of rotation,
+net error −67°, gravity 99.8%, and only 3 gated spins in 6,011. The basement
+portion itself ran with 100% deskew coverage — instrumentation is not the
+failure. The ray cleaner kept only 28.3% of voxels (61.5% on the house scan)
+and shot-through removal hit 55%: the fingerprint of translation drift.
+
+**What actually fails in the basement is z translation.** The pose z profile
+oscillates ±0.9 m through the basement instead of settling at a level, and
+pcv-align needed corrections up to 7 m (3 m on the house scan). Scan-matching
+alone anchors z on floor/ceiling planes, and a low-ceilinged basement with
+repetitive geometry is the degenerate case. Rotation is solved; translation,
+especially z, is the remaining frontier — the case for a floor-plane
+constraint in the estimator (or accelerometer-in-the-loop long-term).
+
+**Also found: session-start deskew warm-up.** The first ~93 s of the capture
+ran un-deskewed (IMU buffer still filling after the offset tool hands the
+port over) — worth fixing independently of the basement question.
+
 ## [0.9.5] — 2026-12-15
 
 ### Loop closure on the chirality-fixed trajectory
@@ -73,7 +357,9 @@ hand motion (gyro-invisible; accelerometer-in-the-loop territory).
 - **Timeline scrubber (`GET /sessions/:id/timeline?stride=N`)**: streams
   decimated `xyzi_q4_v2` batches (`PCVT` v1) with effective fused poses into a
   single GPU buffer for instant `setDrawRange` scrubbing, play/pause, stepping,
-  and trajectory/sensor-pose visualization in `public/viewer.js`.
+  and trajectory/sensor-pose visualization in `public/viewer.js` (also fixed
+  TDZ initialization order for timeline objects — see
+  [docs/issues/2026_12_14_viewer_timeline_tdz_blocks_sessions_list.md](docs/issues/2026_12_14_viewer_timeline_tdz_blocks_sessions_list.md)).
 - **Non-destructive session trim (`GET|PUT|DELETE /sessions/:id/trim`)**:
   stores `{ min_sequence, max_sequence }` in `data/poses/<id>.trim.json`
   without modifying the lossless `.log`. `rebuildSession` and startup
@@ -97,7 +383,8 @@ hand motion (gyro-invisible; accelerometer-in-the-loop territory).
 ## [0.9.1] — 2026-12-14
 
 Fixed three root causes behind severe wall drift/smearing in indoor and moving
-captures:
+captures — see
+[docs/issues/2026_12_14_vlp16_cw_chirality_and_indoor_odom_drift.md](docs/issues/2026_12_14_vlp16_cw_chirality_and_indoor_odom_drift.md):
 
 ### Fixed
 

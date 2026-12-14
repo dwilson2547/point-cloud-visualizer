@@ -43,3 +43,17 @@ def test_no_candidates_leaves_poses_unchanged() -> None:
     for batch in batches:
         assert np.allclose(result.poses[batch.pose_sequence], batch.pose)
     assert np.allclose(result.tail, np.eye(4))
+
+
+def test_odom_info_floor_prevents_weak_edge_collapse() -> None:
+    from pcv_align.incremental import IncrementalAligner
+
+    batches, _ = make_batches(Scenario())
+    cfg = AlignConfig(min_odom_info_diag=5000.0)
+    aligner = IncrementalAligner(cfg)
+    aligner.extend(batches[:40])
+    assert len(aligner.odometry) > 0
+    for _, info in aligner.odometry:
+        assert np.all(np.diag(info)[:3] >= 5000.0)
+        assert np.all(np.diag(info)[3:] >= 10000.0)
+
