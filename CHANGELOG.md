@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.8.0] — 2026-12-14
+
+The range gate that was configured all along is finally applied — and the sweep
+found the operator has been in every map.
+
+### Fixed
+
+- `min_range`/`max_range` were accepted by the worker but never applied: KISS-ICP's
+  preprocessor owns them and is an identity pass while its deskew is off (our gyro
+  deskew replaces it). The worker now gates radius after deskew/levelling, cutting
+  rig/operator self-returns from registration *and* from the emitted frame.
+- `DEFAULT_MIN_RANGE` 1.0 → **1.5 m**, the measured optimum (see below).
+
+### Added
+
+- `--min-range` / `--max-range` on `scripts/replay-raw-capture.ts`: replay any
+  journaled walk with a different range cut without re-capturing.
+
+### The sweep (batterywalk3 journal, same everything but the cut)
+
+22 % of the walk's points sit in a 1.0–1.25 m band — the operator's body behind
+the rig. Cut at 1.0 m and the map is *worse* than unfiltered (a partial operator
+ring confuses ICP more than a whole one); 1.5 m halves z std and yields a
+physically plausible 2-floor z span; 1.75 m+ starts deleting the wall geometry
+registration needs.
+
+| variant | z std | z span | yaw path (gyro 4306°) |
+|---|---|---|---|
+| prior4 (no gate) | 3.26 m | 9.6 m | 4348° |
+| **min15b (gate 1.5 m)** | **1.38 m** | **6.7 m** | 4401° |
+
+Fused `batterywalk3-min15b`: 99.98 % one connected component, floor bands
+separated instead of vertically smeared. The per-spin ICP correction median is
+unchanged (~1.06°) across every cut — the operator shell biased ICP
+consistently, not loudly.
+
 ## [0.7.0] — 2026-12-14
 
 The IMU moves inside the odometry loop: the worker now uses the gyro as a

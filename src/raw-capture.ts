@@ -21,7 +21,12 @@ import {
 // envelopes ([u8 kind][payload]) and IMU records are appended to the session's .imu
 // sidecar; otherwise frames are bare VLP-16 packets exactly as before.
 
-const DEFAULT_MIN_RANGE = 1.0;
+// 1.5 m: measured optimum for handheld walks (docs/vlp16-moving-odometry.md
+// range-gate sweep on batterywalk3) — the operator's body sits ~1.0–1.5 m behind
+// the rig, and those self-returns, rigid with the sensor, bias ICP consistently
+// and smear into the fused scene. Cuts past ~1.75 m start removing the wall
+// geometry registration needs as constraints, so 1.5 keeps both sides.
+const DEFAULT_MIN_RANGE = 1.5;
 const DEFAULT_MAX_RANGE = 100.0;
 const DEFAULT_MINIMUM_POINTS = 1_000;
 const MAX_QUEUED_SPINS = 20;

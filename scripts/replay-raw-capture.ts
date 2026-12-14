@@ -35,6 +35,11 @@ export interface ReplayOptions {
   // Add raw_capture.odometry.imu_gravity to the journal's config (works on
   // captures taken without it): the A/B companion for the gravity path.
   imuGravityTauMs?: number;
+  // Override raw_capture.odometry.min_range / max_range: the range gate sweep
+  // (docs/vlp16-moving-odometry.md) replays the same journal with different
+  // close-range cuts without re-capturing.
+  minRange?: number;
+  maxRange?: number;
 }
 
 export interface ReplayResult {
@@ -68,6 +73,12 @@ export async function replayRawCapture(options: ReplayOptions): Promise<ReplayRe
   if (options.imuGravityTauMs !== undefined) {
     const odometry = { ...((rawCapture.odometry as Record<string, unknown>) ?? {}) };
     odometry.imu_gravity = { time_constant_ms: options.imuGravityTauMs };
+    rawCapture.odometry = odometry;
+  }
+  if (options.minRange !== undefined || options.maxRange !== undefined) {
+    const odometry = { ...((rawCapture.odometry as Record<string, unknown>) ?? {}) };
+    if (options.minRange !== undefined) odometry.min_range = options.minRange;
+    if (options.maxRange !== undefined) odometry.max_range = options.maxRange;
     rawCapture.odometry = odometry;
   }
   const ws = new WebSocket(options.serverUrl, { perMessageDeflate: false });
@@ -188,6 +199,8 @@ function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
     speed: values.get('--speed') ? Number(values.get('--speed')) : 1,
     noImuDeskew: argv.includes('--no-imu-deskew'),
     ...(values.get('--imu-gravity-tau-ms') ? { imuGravityTauMs: Number(values.get('--imu-gravity-tau-ms')) } : {}),
+    ...(values.get('--min-range') ? { minRange: Number(values.get('--min-range')) } : {}),
+    ...(values.get('--max-range') ? { maxRange: Number(values.get('--max-range')) } : {}),
     ...(workerCommand ? { workerCommand: [process.execPath, workerCommand] } : {}),
   };
 }

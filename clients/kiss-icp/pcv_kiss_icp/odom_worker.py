@@ -75,6 +75,8 @@ def main() -> None:
     gate_angle_deg = 20.0
     gate_translation_m = 0.5
     prev_spin_end_us: float | None = None
+    min_range_m = 0.0
+    max_range_m = float("inf")
 
     while True:
         try:
@@ -87,6 +89,8 @@ def main() -> None:
             config = load_config(None)
             config.data.min_range = float(message.get("min_range", 1.0))
             config.data.max_range = float(message.get("max_range", 100.0))
+            min_range_m = config.data.min_range
+            max_range_m = config.data.max_range
             config.mapping.voxel_size = float(
                 message.get("voxel_size") or config.data.max_range / 100.0
             )
@@ -153,6 +157,21 @@ def main() -> None:
                 if aligned is not None:
                     frame = aligned
                     imu_gravity = True
+            # Range gate. KISS-ICP's preprocessor owns min/max range but is an
+            # identity pass while its own deskew is disabled (our gyro deskew
+            # replaces it), so the configured bounds were never applied. Applied
+            # here, after deskew and levelling (both pure rotations about the
+            # sensor origin, so the radius is unchanged). Close-range returns off
+            # the rig and operator are rigid with the sensor — ICP tries to match
+            # them against the map and explains the mismatch as sensor motion, and
+            # they smear into the fused scene — so they are cut from registration
+            # and from the emitted frame alike.
+            if min_range_m > 0.0 or max_range_m < float("inf"):
+                radii = np.sqrt(np.einsum("ij,ij->i", frame, frame))
+                keep = (radii >= min_range_m) & (radii <= max_range_m)
+                if not keep.all():
+                    frame = frame[keep]
+                    timestamps = timestamps[keep]
             # IMU-propagated prior: rotation from the gyro integral between the
             # previous and current spin ends; translation carried from the last
             # accepted motion. Falls back to KISS-ICP's constant velocity when the

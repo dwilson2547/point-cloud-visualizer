@@ -170,3 +170,37 @@ If fast-motion quality demands it, the proven full LIO from the Livox handheld s
 (`robotics/livox_handheld_scanner`) runs server-side next to this stack and replaces
 KISS-ICP in the raw-capture worker. The IMU inlet built here feeds it unchanged — the
 sidecar and clock-alignment work is shared by both.
+
+## Range gate: 1.5 m, and why (2026-12-14)
+
+`min_range` was configured on the worker but never applied: KISS-ICP's preprocessor
+owns min/max range and is an identity pass while its own deskew is disabled (our gyro
+deskew replaces it). The gate now runs in the worker after deskew/levelling.
+
+The batterywalk3 journal made the case: **22 % of all points fall in a 1.0–1.25 m band**
+— walls vary over a walk, a fixed spike at ~1.1 m is the operator's body behind the rig.
+Those self-returns are rigid with the sensor, so ICP explains their mismatch as sensor
+motion (a small, *consistent* per-spin bias that accumulates — the per-spin correction
+median is unchanged at ~1.1° across every cut, only the drift it produces changes), and
+they smear into the fused scene as "walls at all angles".
+
+Sweep on the same journal (gate 20°, worker-identical harness):
+
+| min_range | z std | z span | yaw path (gyro truth 4306°) |
+|---|---|---|---|
+| none | 1.95 m | 9.5 m | 4669° |
+| 1.0 m | 3.08 m | 13.8 m | 5300° |
+| 1.25 m | 1.38 m | 6.8 m | 4429° |
+| **1.5 m** | **0.84 m** | **5.5 m** | **4272°** |
+| 1.75 m | 1.95 m | 9.0 m | 4537° |
+| 2.0 m | 1.92 m | 8.5 m | 5282° |
+
+1.0 m is *worse* than no filter (a partial operator ring is more confusing than the
+whole one); past 1.75 m the cut starts removing the wall geometry registration needs.
+**1.5 m is the optimum** — the operator band ends there — and it is the new
+`DEFAULT_MIN_RANGE`. Real-pipeline replay (`batterywalk3-min15b`): z −1.85…+4.82 m,
+fused scene 99.98 % one connected component with separated floor bands.
+
+Replay any journaled walk with a different cut:
+`npx tsx scripts/replay-raw-capture.ts --session-id <id> --replay-session-id <new> --min-range 1.5`
+
