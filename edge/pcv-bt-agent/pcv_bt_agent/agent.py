@@ -25,7 +25,7 @@ from pathlib import Path
 
 from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
-from dbus_fast.service import ServiceInterface, method
+from dbus_fast.service import PropertyAccess, ServiceInterface, dbus_property, method
 
 from . import (
     PCV_CHAR_COMMAND,
@@ -51,11 +51,13 @@ class Characteristic(ServiceInterface):
     """One GATT characteristic. `on_write` (command char only) receives raw
     bytes on the bus loop; it must not block."""
 
-    def __init__(self, uuid: str, flags: list[str], path: str, on_write=None):
+    def __init__(self, uuid: str, flags: list[str], path: str, service_path: str,
+                 on_write=None):
         super().__init__(f"{BLUEZ}.GattCharacteristic1")
         self.uuid = uuid
         self.flags = flags
         self.path = path
+        self.service_path = service_path
         self.value = b""
         self.notifying = False
         self.on_write = on_write
@@ -78,39 +80,50 @@ class Characteristic(ServiceInterface):
     def StopNotify(self) -> None:
         self.notifying = False
 
-    @method()
-    def GetAll(self, interface: "s") -> "a{sv}":  # noqa: F821
-        return {
-            "UUID": Variant("s", self.uuid),
-            "Service": Variant("o", f"{AGENT_PATH}/service0"),
-            "Flags": Variant("as", self.flags),
-        }
+    # UUID/Service/Flags as dbus properties: the bus's property machinery
+    # answers Properties.Get/GetAll (and the ObjectManager's tree) from these;
+    # a custom GetAll @method never ran — the bus's built-in ObjectManager
+    # answered with the export registry view instead.
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> "s":  # noqa: F821
+        return self.uuid
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Service(self) -> "o":  # noqa: F821
+        return self.service_path
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Flags(self) -> "as":  # noqa: F821
+        return self.flags
+
+
+class Service(ServiceInterface):
+    """org.bluez.GattService1 — exported like the characteristics, because the
+    ObjectManager tree BlueZ reads is built from the bus's export registry:
+    an object that exists only inside GetManagedObjects' return value is
+    invisible to it."""
+
+    def __init__(self, uuid: str):
+        super().__init__(f"{BLUEZ}.GattService1")
+        self.uuid = uuid
+
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> "s":  # noqa: F821
+        return self.uuid
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Primary(self) -> "b":  # noqa: F821
+        return True
 
 
 class Application(ServiceInterface):
-    """The GATT application object BlueZ registers. GetManagedObjects MUST
-    live on the org.freedesktop.DBus.ObjectManager interface — BlueZ calls
-    it through that interface on the app path; under any other interface
-    name the registration answers "No valid service object found"."""
+    """The GATT application root BlueZ registers. The object tree BlueZ reads
+    is served by the bus's built-in ObjectManager from the export registry —
+    every service and characteristic must be a real exported object, which is
+    what start() wires up."""
 
-    def __init__(self, command: Characteristic, status: Characteristic):
-        super().__init__("org.freedesktop.DBus.ObjectManager")
-        self.command = command
-        self.status = status
-
-    @method()
-    def GetManagedObjects(self) -> "a{oa{sa{sv}}}":  # noqa: F821
-        tree: dict = {
-            f"{AGENT_PATH}/service0": {
-                f"{BLUEZ}.GattService1": {
-                    "UUID": Variant("s", PCV_CONTROL_SERVICE),
-                    "Primary": Variant("b", True),
-                }
-            },
-            self.command.path: {f"{BLUEZ}.GattCharacteristic1": self.command.GetAll("")},
-            self.status.path: {f"{BLUEZ}.GattCharacteristic1": self.status.GetAll("")},
-        }
-        return tree
+    def __init__(self):
+        super().__init__(f"{BLUEZ}.GattApplication1")
 
 
 class Advertisement(ServiceInterface):
@@ -147,16 +160,18 @@ class Agent:
         self.pairing_agent = PairingAgent(
             load_or_create_passkey(self.config.pairing_passkey), PCV_CONTROL_SERVICE
         )
+        service_path = f"{AGENT_PATH}/service0"
+        self.service = Service(PCV_CONTROL_SERVICE)
         self.status_char = Characteristic(
             PCV_CHAR_STATUS, ["read", "notify", "encrypt-authenticated"],
-            f"{AGENT_PATH}/service0/char1",
+            f"{service_path}/char1", service_path,
         )
         self.command_char = Characteristic(
             PCV_CHAR_COMMAND, ["write", "encrypt-authenticated"],
-            f"{AGENT_PATH}/service0/char0",
+            f"{service_path}/char0", service_path,
             on_write=self._enqueue_command,
         )
-        self.app = Application(self.command_char, self.status_char)
+        self.app = Application()
         self.advert = Advertisement()
 
     # --- command path: the BlueZ callback must not block, handlers run async ---
@@ -224,6 +239,7 @@ class Agent:
     async def start(self) -> None:
         self.bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
         self.bus.export(AGENT_PATH, self.app)
+        self.bus.export(f"{AGENT_PATH}/service0", self.service)
         self.bus.export(self.command_char.path, self.command_char)
         self.bus.export(self.status_char.path, self.status_char)
         self.bus.export(ADVERT_PATH, self.advert)
