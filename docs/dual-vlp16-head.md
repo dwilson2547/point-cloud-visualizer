@@ -19,31 +19,33 @@ lines descend at 45° on either side — a 2 mm clearance segment, then a 104.5 
 VLP-16 base diameter). The two descending lines form a right angle at the apex; each lidar's mount
 face lies in the plane of its line, with the mounting floor raised 5 mm outward from that plane.
 
-Derived nominal (verified by direct computation, symmetric about the center line):
+Nominal transform (verified — CAD measurements supplied by the user 2026-12-xx, cross-checked
+against the VLP-16 manual; symmetric about the center line):
 
 | quantity | value |
 |---|---|
-| apex → mount-line distance of the base-plane centre | 2 + 104.5/2 + 5 = **59.25 mm** |
-| base-plane centre separation (horizontal, along the bisector) | 59.25·√2 = **83.8 mm** |
-| relative rotation between the two sensor frames | **exactly 90° about the tilt axis** |
-| sensor-origin separation | √2·(59.25 + h) mm, h = VLP-16 base→point-cloud-origin height (⚠ unverified — Velodyne manual has it; same h for both sensors, so it only scales the translation) |
+| base-plane centre separation (CAD, horizontal along the bisector) | **88.035 mm** (⇒ 62.24 mm per side from the apex) |
+| sensor-origin separation (CAD) | **141.351 mm** (⇒ 99.98 mm per side from the apex) |
+| VLP-16 base→point-cloud-origin height h | **37.7 mm** (VLP-16 user manual, ch. 9 "Sensor Origin and Frame of Reference": origin is 37.7 mm above the sensor base on the center axis) |
+| relative rotation between the two sensor frames | **exactly 90° about the tilt axis** (both mount lines at 45° from the same vertical) |
+
+The CAD numbers close against each other and the manual to 0.04 mm (62.24 + 37.7 = 99.94 vs
+99.98 per side), which also confirms the symmetric right-angle-apex model the derivation assumed.
 
 Expressed as the pose of sensor B in sensor A's frame (A = left unit, frame: x forward, y along the
 tilt axis, z along the mount line):
 
 ```
-R_AB = Ry(-90°)                    # 90° about the tilt axis
-t_AB = (-(59.25+h), 0, -(59.25+h)) mm   # pure bisector offset; |t| = 83.8 mm at h = 0
+R_AB = Ry(-90°)                          # exactly 90° about the tilt axis
+t_AB = (-99.98, 0, -99.98) mm            # pure bisector offset; |t| = 141.351 mm
 ```
 
-The rotation needs no measurement at all — it is exactly 90° by construction (both mount lines at
-45° from the same vertical). Only the translation magnitude carries the unknown h, and only the
-*real* head's deviations from this nominal matter:
+What the *real* head's deviations from this nominal are:
 
 - the print/bolt misalignment is the thing to calibrate out (expected: small rotations ≲1–2° and
   mm-scale translations);
-- the CAD distance does **not** need to be exported to high precision — the calibration only needs
-  this nominal as an ICP seed, and it is well within any convergence basin.
+- the nominal is only an ICP seed — the calibration refines all six DOF from data, so the seed does
+  not need to be perfect, and the misalignment is well within any convergence basin.
 
 ## What the X actually covers
 
@@ -100,7 +102,8 @@ Estimation, in order:
    result when the two agree within tolerance (≲1° / a few mm); disagreement flags map drift, not
    mount error.
 3. **Verification.** Transform B's keyframe map by the estimated X into A's map: no double
-   surfaces in the fore/aft overlap sectors; estimated translation within a few mm of the 83.8 mm
+   surfaces in the fore/aft overlap sectors; estimated translation within a few mm of the
+   141.351 mm
    nominal separation. A quick stationary pre-check also exists: set the rig down, aim a tilt-axis
    sector at a cluttered wall, and register a single spin pair — crude but catches gross errors
    before any walk.
