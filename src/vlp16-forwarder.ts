@@ -252,7 +252,11 @@ function main(): void {
     console.log(`spool: replaying ${(startBytes / 1e6).toFixed(1)} MB`);
     try {
       while (wsOpen && !closing) {
-        const result = await spool.replayOldest(ws);
+        // Drain-paced: each burst waits for the worker's ack stream to go
+        // quiet before the next, so a replay self-throttles to the server's
+        // odometry rate instead of overrunning the spin queue (spins dropped
+        // from processing, though never from the journal).
+        const result = await spool.replayOldest(ws, () => waitForAckQuiet(150, 15_000));
         if (!result) {
           break;
         }
@@ -273,23 +277,25 @@ function main(): void {
     } finally {
       replaying = false;
     }
-    // Live frames held during the replay now go out, oldest first.
+    // Live frames held during the replay now go out, oldest first, paced by
+    // the same drain gate so the flush cannot overrun the worker either.
     if (liveQueue.length > 0) {
       const queued = liveQueue.length;
-      let sinceFlush = 0;
+      let sincePace = 0;
       let flush: Promise<void> | null = null;
       try {
         for (const frame of liveQueue) {
           flush = new Promise<void>((resolve, reject) => {
             ws.send(frame, { binary: true }, (error) => (error ? reject(error) : resolve()));
           });
-          sinceFlush += frame.byteLength;
-          if (sinceFlush >= 8 * 1024 * 1024) {
+          sincePace += frame.byteLength;
+          if (sincePace >= 256 * 1024) {
             await flush;
-            sinceFlush = 0;
+            sincePace = 0;
+            await waitForAckQuiet(150, 15_000);
           }
         }
-        if (flush && sinceFlush > 0) {
+        if (flush && sincePace > 0) {
           await flush;
         }
         liveQueue.length = 0;

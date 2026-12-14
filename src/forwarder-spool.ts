@@ -27,6 +27,9 @@ import type { WebSocket } from 'ws';
 const LENGTH_BYTES = 4;
 const SEGMENT_MAX_BYTES = 16 * 1024 * 1024;
 const FLUSH_BYTES = 8 * 1024 * 1024;
+// Pacing granularity for the replay: ~3 spins of VLP-16 packets. Bursts stay
+// well under the server's 20-spin queue so a drain-paced replay never drops.
+const PACE_BYTES = 256 * 1024;
 const READ_BYTES = 256 * 1024;
 
 export class FrameSpool {
@@ -118,7 +121,15 @@ export class FrameSpool {
   // remembers it for commitReplayed(). Resolves null when the spool is empty.
   // A torn tail (crash mid-append in a previous run) ends the segment early
   // and is reported; the file is deleted with the commit either way.
-  async replayOldest(ws: WebSocket): Promise<{ sentRecords: number; tornBytes: number } | null> {
+  //
+  // `pace`, when given, is awaited after each FLUSH_BYTES gate: the forwarder
+  // passes a wait-for-next-ack so a replay throttles itself to the server's
+  // odometry rate instead of blasting frames and having spins dropped from
+  // processing ("odometry worker is N spins behind").
+  async replayOldest(
+    ws: WebSocket,
+    pace?: () => Promise<void>,
+  ): Promise<{ sentRecords: number; tornBytes: number } | null> {
     const segments = this.listSegments();
     if (segments.length === 0) {
       return null;
@@ -130,6 +141,7 @@ export class FrameSpool {
     let sentRecords = 0;
     let tornBytes = 0;
     let sinceFlush = 0;
+    let sincePace = 0;
     let flush: Promise<void> | null = null;
     const readBuf = Buffer.allocUnsafe(READ_BYTES);
     try {
@@ -166,7 +178,16 @@ export class FrameSpool {
           sentRecords += 1;
           this.replayed += 1;
           sinceFlush += LENGTH_BYTES + length;
-          if (sinceFlush >= FLUSH_BYTES) {
+          sincePace += LENGTH_BYTES + length;
+          if (sincePace >= PACE_BYTES && pace) {
+            // Drain-gate: the caller's pace resolves once the server's ack
+            // stream goes quiet, i.e. its worker has processed the burst —
+            // the replay self-throttles to the worker's rate.
+            await flush;
+            sinceFlush = 0;
+            await pace();
+            sincePace = 0;
+          } else if (sinceFlush >= FLUSH_BYTES) {
             await flush;
             sinceFlush = 0;
           }
