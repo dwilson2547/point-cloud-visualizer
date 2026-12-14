@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.9.12] — 2026-12-15
+
+### BLE advert verified on-air; Android access path clarified
+
+`pcv-edge` is now genuinely broadcasting — a scanning laptop sees the
+advertisement. The remaining "registered but silent" symptoms were
+operational, not code: a raw HCI `hciconfig hci0 leadv3` test beacon (used to
+bypass BlueZ during debugging) left the adapter in a state where the agent's
+`Powered` property set failed on restart; a clean stop/start cycle with the
+raw beacon off restored normal BlueZ-managed advertising. Deployed agent on
+the NUC is byte-identical to repo HEAD. Two lessons recorded in
+`docs/phone-control.md`: `btmgmt info`'s `advertising` bit is not a reliable
+on-air indicator for instance-based adverts, and never drive `hciconfig
+leadv*` on an adapter BlueZ manages.
+
+Android finding: Settings' pair screen does not list GATT-only peripherals —
+the phone connects through the planned Web Bluetooth app (phase 3; HTTPS via
+GitHub Pages + PWA), with `chrome://bluetooth-internals` as an interim manual
+test path. Next: first phone drill through Chrome, then phase 2
+(`wifi_set` + capture control, pending `pcv-forwarder.service`).
+
 ## [0.9.11] — 2026-12-15
 
 ### pcv-bt-agent live: BlueZ 5.64 GATT registration root-caused

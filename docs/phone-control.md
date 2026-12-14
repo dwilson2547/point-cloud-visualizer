@@ -1,14 +1,22 @@
 # Phone control over BLE — plan
 
-> **Status (2026-12-15): phase 1 agent is LIVE on the NUC** — `pcv-bt-agent`
-> registers its GATT app and advertises as `pcv-edge` (verified via
-> `busctl … GetAll` on `org.bluez.LEAdvertisement1`). The blocker had been
-> BlueZ 5.64's `parse_chrc_flags()` rejecting the generic `encrypt-authenticated`
-> flag (journalctl: "Invalid characteristic flag") — directional
-> `encrypt-authenticated-read`/`-write` flags fixed it; the advertisement also
-> needed `@dbus_property` accessors rather than a `GetAll` method. Remaining for
-> phase 1: the first real phone pairing drill (numeric comparison UX, range).
-> The edge install record lives in `edge/pcv-bt-agent/README.md`.
+> **Status (2026-12-15): agent live and ADVERTISING, verified on-air.** The
+> `pcv-edge` LE advertisement is visible to a scanning laptop after a clean
+> agent restart cycle. Earlier "not broadcasting" symptoms were operational,
+> not code: a raw HCI-level `leadv3` test beacon left the adapter wedged
+> (BlueZ's `Powered` property set failed while a foreign HCI advert was
+> active), and bluetoothd needed a clean cycle after the flag-fix restarts.
+> Two debugging lessons: `btmgmt info`'s `advertising` setting bit is NOT a
+> reliable on-air indicator for instance-based adverts; and never drive
+> `hciconfig leadv`/`leadv3` on an adapter BlueZ manages. Android note:
+> Settings' pair screen does not list GATT-only peripherals — the phone
+> talks to this through the Web Bluetooth app (phase 3, below), or
+> `chrome://bluetooth-internals` as an interim manual test. The blocker that
+> had been registration was BlueZ 5.64's `parse_chrc_flags()` rejecting the
+> generic `encrypt-authenticated` flag (journalctl: "Invalid characteristic
+> flag") — directional `encrypt-authenticated-read`/`-write` flags fixed it;
+> the advertisement also needed `@dbus_property` accessors rather than a
+> `GetAll` method. Edge install record: `edge/pcv-bt-agent/README.md`.
 
 The edge rig (thin client eventually; the NUC today) must be usable in the
 field with nothing but a phone: pick a wifi network (often the phone's own
