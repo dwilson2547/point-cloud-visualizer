@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.9.10] — 2026-12-15
+
+### Forwarder outage buffering: SSD spool + raw-capture resume
+
+The capture host streams over WiFi; until now every frame that arrived while the
+server was unreachable was dropped, so one bad roaming handoff could gut a whole
+walk. The edge now buffers through outages end-to-end:
+
+1. **Server: raw-capture resume.** `resume_session` now accepts the `raw_capture`
+   block and rebuilds the journal/assembler/ack pipeline at the persisted
+   sequence (`src/server.ts`). `RawJournalWriter` (`src/raw-journal.ts`) reopens an
+   existing `<session>.raw` and appends — one lossless journal per capture, across
+   reconnects — refusing a reopen whose `raw_capture` config differs from the
+   journal header (no silent mid-capture flag changes). Header parsing is
+   extracted into `parseJournalHeader`, shared with the reader.
+2. **Forwarder: SSD spool** (`src/forwarder-spool.ts`). With `--spool-dir` the
+   forwarder survives a lost connection: frames append to rolling 16 MB segment
+   files (`<session>-NNNNNN.spoolseg`), reconnects with exponential backoff
+   (1→15 s), resumes the session, and replays the spool FIFO before live data
+   (live frames queue in bounded RAM during the replay, preserving order). A
+   segment is deleted only after the server's ack stream goes quiet — journaling
+   is synchronous on receipt — so a disconnect mid-replay re-sends at most the
+   in-flight segment. Overflow drops *new* frames (`--spool-max-gb`, default 16
+   GB) per the flash-life rule; each process appends only to segments it created,
+   so crash-torn tails self-heal into a fresh segment. Repeated resume failures
+   (server restarted and lost the session) fall back to a fresh create after
+   three attempts, spool intact.
+3. **Runbook**: `docs/nuc-capture-relay.md` gains the outage-buffering section
+   and the launch line now uses `--spool-dir /mnt/pcv-buffer/pcv-spool` (the
+   NUC's scratch SSD, mounted ext4 label `pcv-buffer`).
+
+Tests: `test/forwarder-spool.test.ts` (FIFO append/replay/commit, segment roll
+ordering, cap-drop-keeps-prefix, torn-tail + fresh-segment restart, destroy
+scope), `test/raw-capture-resume.test.ts` (disconnect → resume → same journal,
+config-mismatch refused), and journal reopen cases in `test/raw-journal.test.ts`.
+
 ## [0.9.9] — 2026-12-15
 
 ### Pose-graph odometry stiffness floor, complementary gravity filter, and tilt restoration

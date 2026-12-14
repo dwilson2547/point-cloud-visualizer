@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { connect, messagesOf, reservePort, startServer, stopServer } from './helpers.js';
-import { readRawJournal } from '../src/raw-journal.js';
+import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
 import { replayRawCapture } from '../scripts/replay-raw-capture.js';
 import { IMU_RECORD_BYTES, RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET } from '../src/protocol.js';
 import { encodeImuRecord, IMU_KIND_ACCEL } from '../src/imu-log.js';
@@ -143,4 +143,51 @@ test('a raw capture journals every frame and replays to an equivalent session', 
   // The replayed session carries its own journal and IMU sidecar.
   assert.ok(fs.existsSync(path.join(dataDir, 'log', 'journaled-replay.raw')));
   assert.ok(fs.existsSync(path.join(dataDir, 'log', 'journaled-replay.imu')));
+});
+
+test('RawJournalWriter reopens an existing journal with the same config and appends', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-journal-reopen-'));
+  const journalPath = path.join(dir, 'session.raw');
+  const header = { create_raw_capture: { sensor: 'vlp16', odometry: {} }, tagged: false };
+  const first = new RawJournalWriter(journalPath, header);
+  first.writeFrame(Buffer.from('frame-one'), 1);
+  first.writeFrame(Buffer.from('frame-two'), 2);
+  first.close();
+
+  // A reconnect reopens the same file (raw-capture resume) and appends.
+  const second = new RawJournalWriter(journalPath, header);
+  second.writeFrame(Buffer.from('frame-three'), 3);
+  second.close();
+
+  const journal = readRawJournal(journalPath);
+  assert.equal(journal.frames.length, 3);
+  assert.deepEqual(journal.frames.map((frame) => frame.payload.toString()), [
+    'frame-one',
+    'frame-two',
+    'frame-three',
+  ]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('RawJournalWriter refuses to reopen a journal with a different capture config', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-journal-mismatch-'));
+  const journalPath = path.join(dir, 'session.raw');
+  const original = new RawJournalWriter(journalPath, {
+    create_raw_capture: { sensor: 'vlp16', odometry: { min_range: 0.5 } },
+    tagged: false,
+  });
+  original.writeFrame(Buffer.from('frame-one'), 1);
+  original.close();
+
+  assert.throws(
+    () =>
+      new RawJournalWriter(journalPath, {
+        create_raw_capture: { sensor: 'vlp16', odometry: { min_range: 0.8 } },
+        tagged: false,
+      }),
+    /different raw_capture config/,
+  );
+  // The journal is untouched by the refused reopen.
+  assert.equal(readRawJournal(journalPath).frames.length, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
 });

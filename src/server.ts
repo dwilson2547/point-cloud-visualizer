@@ -583,6 +583,16 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
       state.sessionId = session.sessionId;
       state.publisherId = session.publisherId;
       publisherSockets.set(session.sessionId, ws);
+      if (message.raw_capture) {
+        // Raw-capture resume (the forwarder reconnecting): rebuild the capture
+        // pipeline so journal/assembler/acks continue where they left off. The
+        // journal appends to the existing capture file (src/raw-journal.ts).
+        state.rawCapture = createRawCapture(ws, message.raw_capture, {
+          sessionId: session.sessionId,
+          publisherId: session.publisherId,
+          lastSequence: session.lastSequence,
+        });
+      }
       send(ws, {
         type: 'session_ack',
         session_id: session.sessionId,

@@ -112,6 +112,10 @@ export interface ResumeSessionMessage {
   session_id: string;
   publisher_id: string;
   last_client_sequence: number;
+  // A raw-capture publisher (the forwarder) resumes with the same raw_capture
+  // block so the server rebuilds the journal/assembler/ack pipeline and the
+  // capture continues in the same journal file. Omitted by point publishers.
+  raw_capture?: RawCaptureConfig;
 }
 
 export interface PoseUpdateMessage {
