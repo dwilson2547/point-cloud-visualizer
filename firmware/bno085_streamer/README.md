@@ -23,18 +23,44 @@ log-lossless, in the session's `.imu` sidecar for the IMU-assisted KISS-ICP fusi
 |---|---|---|
 | 0 | u8 | kind: 1 = accelerometer (m/s²), 2 = gyroscope (rad/s), 3 = status |
 | 1 | u8 | flags: bit 0 = BNO085 self-reset since the previous status record |
-|   |    | bit 1 = slow bus (100 kHz I2C, 100 Hz reports) — gyro records only: |
-|   |    | bit 2 = active gyro source = raw (0x15), bit 3 = uncalibrated (0x07) |
-|   |    | neither bit = calibrated (0x02). The streamer probes raw → uncalibrated → |
-|   |    | calibrated, advancing after ~1 s of silence; this BNO085 hub firmware |
-|   |    | accepts the raw request but delivers nothing, so it settles on |
-|   |    | uncalibrated — no dynamic bias re-estimation mid-walk, no hub low-pass. |
+|   |    | bit 1 = slow bus (100 kHz I2C, 100 Hz reports). Gyro records always |
+|   |    | carry flags 0 — the gyro-source bits live on the 1 Hz STATUS records: |
+|   |    | status bit 2 = active gyro source = raw (0x15), bit 3 = uncalibrated |
+|   |    | (0x07), neither bit = calibrated (0x02). |
 | 2 | u16 | seq: record counter, wraps at 65536 |
 | 4 | u32 | ts_us: `micros()` at drain; wraps ~71.6 min (consumers are wrap-aware) |
 | 8 | f32×3 | x, y, z |
 
 Status records (kind 3, 1 Hz): x = records emitted, y = records dropped,
 **z = sda·100 + scl of the pins the IMU was found on** (0 while still probing).
+
+## Gyro source switch (A/B)
+
+The gyro source is a runtime switch, persisted in NVS, controlled by text lines
+on the same USB CDC port the records stream out of (the forwarder never writes
+to the port, so commands cannot collide with the binary stream):
+
+```bash
+stty -F /dev/ttyACM0 raw -echo -ixon   # once, per the IXON gotcha below
+echo PCVSRC=CAL   > /dev/ttyACM0       # hub-calibrated (default)
+echo PCVSRC=UNCAL > /dev/ttyACM0       # uncalibrated MEMS (no hub low-pass/steps)
+echo PCVSRC=RAW   > /dev/ttyACM0       # raw MEMS (probe starts here)
+```
+
+The switch applies immediately (old report disabled, new enabled, probe
+restarted) and survives reboots. The reply is binary: a status record emitted
+at once, whose flag bits report the new active source — read the record stream,
+or check the 1 Hz status flags in the next capture's `.imu` sidecar.
+
+**Default CAL, per the 2026-12-15 measurements:** the calibrated channel's
+parked bias is −0.001 °/s against the uncalibrated +0.112 °/s — a 76.7° yaw
+error over an 11-minute walk the estimator had to chase (pcv 0.9.8's ZUPT bias
+estimator now handles the residual on either channel and logs `gyro_bias` per
+batch, so the calibrated channel's dynamic bias re-estimation is visible in
+data instead of opaque). UNCAL/RAW remain selectable: their advertised
+advantages are no hub low-pass (fast handheld swings) and no in-flight bias
+steps. The active source of every capture is recorded in its journal — check
+with a status-flags scan of the `.imu` file.
 
 ## Wiring — by the board's silkscreen labels
 
