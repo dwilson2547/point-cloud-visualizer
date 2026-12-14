@@ -78,8 +78,9 @@ Prerequisites:
 
 1. **Dual capture.** Two sensors, two NICs, two subnets on the NUC capture host (as-built and
    verified 2026-12-15):
-   - `eno1` → original VLP-16, host `192.168.1.100/24`, sensor at `192.168.1.201`, forwarder binds
-     `192.168.1.100:2368`.
+   - `eno1` → original sensor — also a VLP-16 Lite-A (serial 11506214213574; discovered during
+     bring-up — the repo long assumed a plain VLP-16), host `192.168.1.100/24`, sensor at
+     `192.168.1.201`, forwarder binds `192.168.1.100:2368`.
    - `enxa0cec812adfa` (Realtek RTL8152 USB 10/100) → VLP-16 Lite-A (serial 11506214240286),
      host `192.168.2.100/24`, sensor re-IP'd to `192.168.2.201`, forwarder binds
      `192.168.2.100:2369`.
