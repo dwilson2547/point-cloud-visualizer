@@ -355,7 +355,9 @@ hand motion (gyro-invisible; accelerometer-in-the-loop territory).
 - **Timeline scrubber (`GET /sessions/:id/timeline?stride=N`)**: streams
   decimated `xyzi_q4_v2` batches (`PCVT` v1) with effective fused poses into a
   single GPU buffer for instant `setDrawRange` scrubbing, play/pause, stepping,
-  and trajectory/sensor-pose visualization in `public/viewer.js`.
+  and trajectory/sensor-pose visualization in `public/viewer.js` (also fixed
+  TDZ initialization order for timeline objects — see
+  [docs/issues/2026_12_14_viewer_timeline_tdz_blocks_sessions_list.md](docs/issues/2026_12_14_viewer_timeline_tdz_blocks_sessions_list.md)).
 - **Non-destructive session trim (`GET|PUT|DELETE /sessions/:id/trim`)**:
   stores `{ min_sequence, max_sequence }` in `data/poses/<id>.trim.json`
   without modifying the lossless `.log`. `rebuildSession` and startup
@@ -379,7 +381,8 @@ hand motion (gyro-invisible; accelerometer-in-the-loop territory).
 ## [0.9.1] — 2026-12-14
 
 Fixed three root causes behind severe wall drift/smearing in indoor and moving
-captures:
+captures — see
+[docs/issues/2026_12_14_vlp16_cw_chirality_and_indoor_odom_drift.md](docs/issues/2026_12_14_vlp16_cw_chirality_and_indoor_odom_drift.md):
 
 ### Fixed
 
