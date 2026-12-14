@@ -78,6 +78,19 @@ ingest, not offline analysis). The UI must assume minutes, not seconds, and show
 Stack stays what it is — no framework, one page, dark theme. Three regions grow out of the
 current layout; the viewport, HUD, and controls bar remain the live-view surface.
 
+### 0. Retained viewport affordances (explicit non-goals to change)
+
+The viewport's existing interaction model carries over untouched — it is part of the product,
+not scaffolding:
+
+- **Orbit / WASD walk navigation** (`viewer.js` "WASD / walk nav"): the `orbit`/`walk` toggle,
+  W/A/S/D movement, Space/E up, Q/C down, Shift to boost (8 u/s vs 2.5 u/s).
+- **Split viewport**, **EDL shading**, splat sizing, recenter, and the live/accum/frame modes.
+- The stage rail must not break this: `viewer.js` already ignores WASD keys while focus is in
+  an `INPUT`/`SELECT`/`TEXTAREA` (`isTypingTarget`), so the rail's parameter controls inherit the
+  guard for free — new stage-card controls should stick to those element types (or extend the
+  guard) so typing a `min_hits` value never walks the camera.
+
 ### 1. Session open → session context header
 
 When a session is opened (sidebar click), a slim **context header** docks under the HUD:
