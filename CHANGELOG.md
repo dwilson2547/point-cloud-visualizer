@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.9.7] — 2026-12-15
+
+### Deskew-offset rescue: the 0.9.6 "warm-up" was a wrong offset, not a warm-up
+
+The first ~93 s of vlp16-basement1-2026-12-15 ran un-deskewed. Re-deriving the
+offset from the journal itself (last lidar packet sensor timestamp vs last gyro
+record, both wall-stamped) shows the true offset was stable at −13,481,337 µs
+across the whole journal — but the live configuration carried −106,795,212 µs,
+wrong by exactly +93.3 s. Suspected mechanism: the ESP32 CDC port resets when
+the forwarder opens it after measure-deskew-offset releases it, restarting
+`micros()` and invalidating the pre-measured constant.
+
+`scripts/replay-raw-capture.ts` gained `--imu-deskew-offset-us` to override
+`imu_deskew.offset_us` at replay time, so a capture with a stale offset can be
+rescued without re-capturing.
+
+**Rescue replay (session basement1-rescue, offset −13,481,337, min-range 1.5):**
+deskew 99.9% from the first spin (was 84.5%), gravity 99.8%, 4 gated spins;
+pcv-align accepted 205 loops with max correction 3.05 m (was 127 loops, 7.00 m);
+the ray cleaner kept 39.4% of voxels (was 28.3%). Alignment and ray mask are
+installed on the rescue session.
+
+The follow-up fix is to have the forwarder self-measure the offset at startup
+instead of trusting a pre-passed constant — every future capture is exposed to
+the same CDC-reset flake until then.
+
 ## [0.9.6] — 2026-12-15
 
 ### Basement capture: characterized (vlp16-basement1-2026-12-15)

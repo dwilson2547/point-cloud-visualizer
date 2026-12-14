@@ -40,6 +40,12 @@ export interface ReplayOptions {
   // close-range cuts without re-capturing.
   minRange?: number;
   maxRange?: number;
+  // Override raw_capture.odometry.imu_deskew.offset_us: rescue a capture whose
+  // live-measured offset went stale (e.g. the ESP32 CDC-reset between the
+  // measure tool and the forwarder restarting its micros() clock). The true
+  // value is computable from the journal itself (last packet sensor ts vs last
+  // gyro ts, both wall-stamped).
+  deskewOffsetUs?: number;
 }
 
 export interface ReplayResult {
@@ -79,6 +85,13 @@ export async function replayRawCapture(options: ReplayOptions): Promise<ReplayRe
     const odometry = { ...((rawCapture.odometry as Record<string, unknown>) ?? {}) };
     if (options.minRange !== undefined) odometry.min_range = options.minRange;
     if (options.maxRange !== undefined) odometry.max_range = options.maxRange;
+    rawCapture.odometry = odometry;
+  }
+  if (options.deskewOffsetUs !== undefined) {
+    const odometry = { ...((rawCapture.odometry as Record<string, unknown>) ?? {}) };
+    const deskew = { ...((odometry.imu_deskew as Record<string, unknown>) ?? {}) };
+    deskew.offset_us = options.deskewOffsetUs;
+    odometry.imu_deskew = deskew;
     rawCapture.odometry = odometry;
   }
   const ws = new WebSocket(options.serverUrl, { perMessageDeflate: false });
@@ -201,6 +214,7 @@ function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
     ...(values.get('--imu-gravity-tau-ms') ? { imuGravityTauMs: Number(values.get('--imu-gravity-tau-ms')) } : {}),
     ...(values.get('--min-range') ? { minRange: Number(values.get('--min-range')) } : {}),
     ...(values.get('--max-range') ? { maxRange: Number(values.get('--max-range')) } : {}),
+    ...(values.get('--imu-deskew-offset-us') ? { deskewOffsetUs: Number(values.get('--imu-deskew-offset-us')) } : {}),
     ...(workerCommand ? { workerCommand: [process.execPath, workerCommand] } : {}),
   };
 }
