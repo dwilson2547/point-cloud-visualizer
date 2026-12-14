@@ -128,6 +128,50 @@ Runtime use after calibration: transform B's spins by X_AB at ingest and run one
 X_AB at map time. The merged path is simpler and is the recommended default; revisit if the flank
 blind bands starve the scan matcher in narrow spaces.
 
+## Single vs dual — configs stay separate
+
+The dual head does not overwrite the single-head workflow: sensor a's stream config is identical
+to the historical single-sensor setup (data to `192.168.1.100:2368`, same netplan), so a single-head
+capture is still "one forwarder against a". Dual capture is two forwarders with `-a`/`-b` session
+IDs over the same walk. This is deliberate — a single-vs-dual comparison (map quality, odometry
+stability, point density) is a planned measurement once the extrinsic is calibrated.
+
+## Time sync between the sensors (no PPS available indoors)
+
+Both units report `pps_state: "Absent"` and free-run their top-of-hour µs counters from power-up.
+What that does and does not cost:
+
+- **Calibration: unaffected.** Map-to-map registration never compares the two clocks.
+- **Merged fusion: needs pairing + per-sensor deskew, not common time.** Each sensor's points are
+  deskewed in its own frame against the shared IMU (two clock offsets, each measured per capture
+  with the existing cross-correlation tool), producing frozen world snapshots that stitch
+  consistently under the constant extrinsic regardless of inter-sensor skew. Spin pairing goes by
+  host arrival wall-clock (same kernel clock for both NICs, ms-level). Residual skew at handheld
+  speeds: ~5 ms ⇒ ~5 mm apparent displacement — averaged away by registration. A data-driven a↔b
+  offset refinement (cross-correlating the two sessions' scan-matcher motion) is a planned
+  sidecar addition.
+- **Only stereo-velocity fusion needs real sync:** exploiting the 141 mm baseline for
+  instantaneous velocity makes skew-induced displacement (v·τ) compete with the signal. Then
+  hardware sync is warranted — and it does **not** need GPS indoors: only *common* time matters.
+  The rig's ESP32-S3 can drive a shared 1 Hz PPS + GPRMC "GPS simulator" line to both sensors,
+  locking both counters to the same second boundary at µs level. ⚠ Verify the Lite-A's PPS/NMEA
+  electrical interface (pinout, levels) against the manual before designing the carrier PCB — the
+  puck's GPS port is normally fed by a Garmin 18x LVC.
+
+## Future: integration PCB (recorded, not started)
+
+The eventual carrier board houses the BNO085 + ESP32-S3, breaks out sensor power, and collapses
+cabling. Options weighed so far (user, 2026-12-15):
+
+| option | shape | note |
+|---|---|---|
+| 2-port ethernet switch | both lidars on one L2, one ethernet uplink | needs b re-IP'd into a's subnet (trivial now that `/cgi/save` persists settings); one NIC on the host |
+| USB hub + 2× USB-ethernet | one USB cable carries both lidar streams + IMU CDC | ~8 Mbit/s total, far under USB 2.0; keeps the two-subnet isolation; "one data cable" goal; the RTL8152 class adapters already proven on the bench |
+| separate cables to the computer | current state | fine until the PCB exists |
+
+Leaning USB-hub (one data cable + one power cable back to the computer); the PPS/GPRMC lines from
+the sync section would ride the same board. Nothing decided — revisit at PCB design time.
+
 ## v2 print
 
 The lip that fixes the bolt alignment is still worth printing overnight, but it is a robustness
