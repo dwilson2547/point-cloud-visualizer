@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.9.6] — 2026-12-15
+
+### Basement capture: characterized (vlp16-basement1-2026-12-15)
+
+A deliberate ~10-minute walk including the stairwell and basement, to
+characterize what broke the earlier house scan's basement portion.
+
+**The estimator held.** Yaw tracked the gyro at 0.99× over 5,814° of rotation,
+net error −67°, gravity 99.8%, and only 3 gated spins in 6,011. The basement
+portion itself ran with 100% deskew coverage — instrumentation is not the
+failure. The ray cleaner kept only 28.3% of voxels (61.5% on the house scan)
+and shot-through removal hit 55%: the fingerprint of translation drift.
+
+**What actually fails in the basement is z translation.** The pose z profile
+oscillates ±0.9 m through the basement instead of settling at a level, and
+pcv-align needed corrections up to 7 m (3 m on the house scan). Scan-matching
+alone anchors z on floor/ceiling planes, and a low-ceilinged basement with
+repetitive geometry is the degenerate case. Rotation is solved; translation,
+especially z, is the remaining frontier — the case for a floor-plane
+constraint in the estimator (or accelerometer-in-the-loop long-term).
+
+**Also found: session-start deskew warm-up.** The first ~93 s of the capture
+ran un-deskewed (IMU buffer still filling after the offset tool hands the
+port over) — worth fixing independently of the basement question.
+
 ## [0.9.5] — 2026-12-15
 
 ### Loop closure on the chirality-fixed trajectory
