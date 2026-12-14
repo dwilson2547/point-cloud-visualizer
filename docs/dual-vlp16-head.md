@@ -76,22 +76,25 @@ current pipeline already produces per session.
 
 Prerequisites:
 
-1. **Dual capture.** Two sensors, two NICs, two subnets on the NUC capture host (planned; NUC state
-   verified 2026-12-15 — USB adapter present as `enxa0cec812adfa`, Realtek RTL8152):
-   - `eno1` → original sensor, host `192.168.1.100/24` (existing netplan), sensor stays at factory
-     `192.168.1.201`, forwarder binds `192.168.1.100:2368`.
-   - `enxa0cec812adfa` → second sensor on its own subnet: host `192.168.2.100/24`, sensor re-IP'd
-     to `192.168.2.201`, forwarder binds `192.168.2.100:2369`. Isolated subnets mean both sensors
-     shipping with the same factory IP (`192.168.1.201`) never conflict.
-   - The forwarder gained `--udp-bind-address` for this: a VLP-16's `host.addr` reverts to
-     broadcast on every power-cycle
-     ([issue](./issues/2026_07_17_vlp16_host_dest_not_persisted.md)), so per-boot the unicast
-     destination must be re-applied via the web API on *both* sensors anyway — and binding each
-     forwarder to its NIC address makes a missed re-application a clean empty channel instead of
-     two broadcast streams silently landing in one socket.
+1. **Dual capture.** Two sensors, two NICs, two subnets on the NUC capture host (as-built and
+   verified 2026-12-15):
+   - `eno1` → original VLP-16, host `192.168.1.100/24`, sensor at `192.168.1.201`, forwarder binds
+     `192.168.1.100:2368`.
+   - `enxa0cec812adfa` (Realtek RTL8152 USB 10/100) → VLP-16 Lite-A (serial 11506214240286),
+     host `192.168.2.100/24`, sensor re-IP'd to `192.168.2.201`, forwarder binds
+     `192.168.2.100:2369`.
+   - **Web-API settings need `POST /cgi/save` (data `submit`) to persist** — settings POSTs apply
+     to RAM only. `net.addr` does not take effect live on the Lite: it stages for the next reboot,
+     so the sequence is POST `setting/net` + POST `setting/host` → `/cgi/save` → power-cycle →
+     verify. This retroactively resolves the July `host.addr` revert issue (the save route was
+     never tried then). Both sensors' destinations are now flash-committed; per-boot
+     re-application is gone — `scripts/velodyne-bringup.sh check` verifies both, `save-a`
+     apply+commits the eno1 sensor if it ever needs it.
+   - Forwarders keep `--udp-bind-address` as defense-in-depth: a sensor that somehow reverts to
+     broadcast is a clean empty channel, not cross-contamination.
    - Two forwarder instances, two session IDs (`<walk>-a` / `<walk>-b`), same walk; the raw-capture
      journal (decisions/0010) makes both replayable. Data rate per VLP-16 is a few Mbit/s — the
-     cheap 10/100 USB adapter has ~25× headroom; watch the forwarder's drop counters for flake.
+     10/100 USB adapter has ~25× headroom; watch the forwarder's drop counters for flake.
 2. **Per-sensor factory calibration files.** The repo's `vlp16-calibration.json` is nominal
    vertical angles; each unit has its own factory corrections downloadable from its web UI. Use
    one file per sensor, or the extrinsic estimate absorbs per-laser error it shouldn't.

@@ -54,3 +54,22 @@ Use `Invoke-WebRequest -UseBasicParsing` on Windows PowerShell 5.1 — without i
 
 - No repo source files (sensor configuration).
 - `docs/vlp16-bench-bringup.md` — notes broadcast-vs-unicast tradeoff and the per-boot reversion.
+
+---
+
+## Resolution (2026-12-15)
+
+The root cause was incomplete: web-API settings POSTs apply to **RAM only**, and the session never
+tried the separate commit endpoint. `POST /cgi/save` with body `submit` writes the current settings
+to flash, and they then survive power-cycles.
+
+Verified on the VLP-16 Lite-A (serial 11506214240286, dual-lidar head bring-up): with
+`net.addr=192.168.2.201` and `host.addr=192.168.2.100:2369` in RAM, `POST /cgi/save` followed by a
+power cycle — the sensor boots at `192.168.2.201` with the data destination intact. `net.addr` on
+that unit stages for the next reboot rather than applying live (it keeps serving HTTP at the old
+address), so the working sequence is: POST `setting/host` + POST `setting/net` → POST `/cgi/save`
+→ power-cycle → verify with `settings.json`.
+
+The per-boot re-application workaround (and the "rely on broadcast" option above) is retired:
+`scripts/velodyne-bringup.sh` now only *verifies* both sensors, with a `save-a` mode to
+apply+commit the eno1 unit's host settings the same way.
