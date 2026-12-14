@@ -254,16 +254,22 @@ class Agent:
                 self.publish_status()
 
     async def _find_adapters(self) -> list[str]:
+        # Adapters are NOT bus names (BlueZ claims only "org.bluez"); they are
+        # objects implementing org.bluez.Adapter1, discovered through the
+        # standard ObjectManager on /org/bluez.
         reply = await self.bus.call(
             Message(
-                destination="org.freedesktop.DBus",
-                path="/org/freedesktop/DBus",
-                interface="org.freedesktop.DBus",
-                member="ListNames",
+                destination=BLUEZ,
+                path="/org/bluez",
+                interface="org.freedesktop.DBus.ObjectManager",
+                member="GetManagedObjects",
             )
         )
-        return ["/" + name.replace(".", "/") for name in reply.body[0]
-                if name.startswith("org.bluez.hci")]
+        if reply.message_type == MessageType.ERROR:
+            raise RuntimeError(f"bluez GetManagedObjects failed: {reply.error_name} {reply.body}")
+        managed = reply.body[0]
+        return [path for path, interfaces in managed.items()
+                if f"{BLUEZ}.Adapter1" in interfaces]
 
     async def _set_adapter_property(self, path: str, name: str, value: Variant) -> None:
         await self._call(path, "org.freedesktop.DBus.Properties", "Set", "ssv",
