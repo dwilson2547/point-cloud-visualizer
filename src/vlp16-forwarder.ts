@@ -34,6 +34,12 @@ interface Options {
   sessionId: string;
   publisherId: string;
   udpPort: number;
+  // Optional local address to bind the UDP socket to (defaults to all interfaces).
+  // Dual-lidar capture: each forwarder binds its own sensor NIC's address so the
+  // two streams cannot cross-contaminate — a VLP-16 whose host.addr reverted to
+  // broadcast (docs/issues/2026_07_17_vlp16_host_dest_not_persisted.md) is then a
+  // clean "no packets on this channel", not a silent mix into the other session.
+  udpBindAddress?: string;
   calibrationFile: string;
   frameId: string;
   minRange?: number;
@@ -86,6 +92,7 @@ function parseArgs(argv: string[]): Options {
     sessionId: need('--session-id'),
     publisherId: values.get('--publisher-id') ?? 'vlp16-raw',
     udpPort: values.get('--udp-port') ? Number(values.get('--udp-port')) : 2368,
+    udpBindAddress: values.get('--udp-bind-address') || undefined,
     calibrationFile: need('--calibration-file'),
     frameId: values.get('--frame-id') ?? 'raw_vlp16',
     minRange: optional('--min-range'),
@@ -328,8 +335,14 @@ function main(): void {
       lastSequence = Math.max(lastSequence, message.server_sequence ?? 0);
       if (!sourcesOpen) {
         sourcesOpen = true;
-        console.log(`session ${options.sessionId} accepted — forwarding UDP ${options.udpPort}`);
-        socket.bind(options.udpPort);
+        console.log(
+          `session ${options.sessionId} accepted — forwarding UDP ${options.udpBindAddress ?? '*'}:${options.udpPort}`,
+        );
+        if (options.udpBindAddress) {
+          socket.bind(options.udpPort, options.udpBindAddress);
+        } else {
+          socket.bind(options.udpPort);
+        }
         if (hasImu) {
           openImuSource();
         }
