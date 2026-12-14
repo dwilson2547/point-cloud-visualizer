@@ -731,6 +731,12 @@ function createRawCapture(
         yawAxis: odometry.imu_deskew.yaw_axis ?? 'z',
         sign: odometry.imu_deskew.sign ?? 1,
         offsetUs: odometry.imu_deskew.offset_us ?? 0,
+        ...(odometry.imu_deskew.bias_tau_ms !== undefined
+          ? { biasTauMs: odometry.imu_deskew.bias_tau_ms }
+          : {}),
+        ...(odometry.imu_deskew.bias_stationary_rad_s !== undefined
+          ? { biasStationaryRadS: odometry.imu_deskew.bias_stationary_rad_s }
+          : {}),
       }
     : undefined;
   const imuGravity = config.imu && odometry.imu_gravity

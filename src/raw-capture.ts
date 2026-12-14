@@ -281,6 +281,7 @@ export class RawCapture {
         imu_deskew: result.imuDeskew,
         imu_gravity: result.imuGravity,
         gated: result.gated,
+        ...(result.gyroBias ? { gyro_bias: result.gyroBias } : {}),
       },
       payload,
     );

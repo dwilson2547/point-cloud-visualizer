@@ -1,5 +1,60 @@
 # Changelog
 
+## [0.9.8] — 2026-12-15
+
+### Gyro-bias estimation: the sustained yaw drift was a +0.112 °/s raw-gyro bias
+
+The 0.9.7 rescue fixed deskew but the drift profile (corrected − logged, per
+20 s bin) still showed a sustained **85° yaw correction** on the final ascent
+and ~20° through the basement. Yaw propagation already existed (the gyro
+prior between spins, the 20° ICP gate, coast mode — only 3 of 6,011 spins
+gated), so the drift had to be in the gyro itself: parked-start/end windows
+of the journal read a constant **z-gyro bias of +0.112 °/s** (x −0.149,
+y −0.057), stable to 1% over 11 minutes. Integrated over the 683 s walk that
+is **+76.5° of pure yaw error** — matching the optimizer's 85° correction.
+
+`pcv_kiss_icp.bias.GyroBiasEstimator` (new) estimates the bias online: a
+trailing gyro window whose per-axis MEANS are all below the motion threshold
+counts as stationary (zero angular-rate update) and feeds a slow EMA
+(tau 10 s default; the first observation seeds directly). Means, not standard
+deviations — the lidar's motor vibrates a parked rig hard enough that gyro-x
+stds reach 0.06 rad/s while its mean stays at the bias (the vibration
+averages out). The estimate is subtracted from both integrals the estimator
+consumes (within-spin deskew and the between-spin prior), and the current
+bias is reported per batch in the log header (`gyro_bias`, rad/s sensor
+frame) so convergence is inspectable offline. Config knobs:
+`imu_deskew.bias_tau_ms`, `imu_deskew.bias_stationary_rad_s`; on by default
+when deskew runs. ICP-feedback bias refinement was deliberately left out:
+per-spin ICP corrections are noisier than the 0.011° a 100 ms window of this
+bias accumulates, so that path would inject scan-matching noise into the
+reference.
+
+Verified three ways. **Offline against the journal:** 73 stationary
+observations across the 683 s walk, every one inside the parked windows
+(the composed mean+std gate rejects all 390+ walking/basement windows,
+whose gait wobble keeps window stds at 0.09–0.17 rad/s against parked
+0.02–0.06); the estimate holds flat through the walk and lands at
+[−0.142, −0.051, +0.113] °/s against the parked truth [−0.149, −0.057,
++0.112]. Two estimator bugs found and fixed by this pass: the batch-base
+timeline unwrapping ignored the cumsum's zero start (every batch after the
+first collapsed onto the buffer origin), and re-testing the sliding window
+once per 10 Hz batch multiplied a single misdetected second into ~10 EMA
+pulls — windows are now non-overlapping (one observation per window_s).
+**Full-journal replay (session basement1-bias4):** deskew 99.9%, gravity
+99.8%, 0 gated — no regression; pcv-align accepted 244 loops (rescue: 205)
+and the end-of-walk re-anchoring needed just 0.5° of net yaw correction
+(rescue: 20.2°). **Scene consistency:** ray-clean retention 42.2% (rescue
+39.4%, live 28.3%) with shot-throughs down to 42% of voxels (live: 55%).
+Caveat: per-bin yaw-drift comparisons between the two graphs are not
+meaningful (different loop sets anchor the mid-walk differently), and the
+replay is not batch-deterministic (6,570 vs 6,226 batches across runs) —
+the loop-count, closure-yaw and ray-clean numbers above are the comparable
+ones.
+
+Also: `tests/test_vlp16.py` asserted the pre-q4 18-byte wire stride — stale
+since the quantised formats landed; updated to the 7-byte `xyzi_q4_v2`
+contract and extended to decode the quantised points back.
+
 ## [0.9.7] — 2026-12-15
 
 ### Deskew-offset rescue: the 0.9.6 "warm-up" was a wrong offset, not a warm-up

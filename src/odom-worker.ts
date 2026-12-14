@@ -24,6 +24,9 @@ export interface OdomPoseResult {
   // True when the ICP correction was rejected by the IMU-prior gate and the
   // spin was placed at the prediction instead (coast mode).
   gated: boolean;
+  // The worker's current gyro-bias estimate (rad/s, sensor frame) when the
+  // deskew path runs the bias estimator; undefined otherwise.
+  gyroBias?: [number, number, number];
 }
 
 // Fusion constants for the IMU-assisted deskew (RawCaptureConfig.odometry.imu_deskew).
@@ -31,6 +34,8 @@ export interface ImuDeskewOptions {
   yawAxis?: 'x' | 'y' | 'z';
   sign?: number;
   offsetUs?: number;
+  biasTauMs?: number;
+  biasStationaryRadS?: number;
 }
 
 // Gravity alignment (RawCaptureConfig.odometry.imu_gravity): an accelerometer EMA
@@ -55,6 +60,7 @@ export class OdomWorker {
     imu_deskew: boolean;
     imu_gravity: boolean;
     gated: boolean;
+    gyro_bias?: number[] | null;
   } | null = null;
   private closed = false;
 
@@ -122,6 +128,10 @@ export class OdomWorker {
                 yaw_axis: this.imuDeskew.yawAxis ?? 'z',
                 sign: this.imuDeskew.sign ?? 1,
                 offset_us: this.imuDeskew.offsetUs ?? 0,
+                bias_tau_ms: this.imuDeskew.biasTauMs ?? 10_000,
+                ...(this.imuDeskew.biasStationaryRadS !== undefined
+                  ? { bias_stationary_rad_s: this.imuDeskew.biasStationaryRadS }
+                  : {}),
               },
             }
           : {}),
@@ -189,6 +199,15 @@ export class OdomWorker {
             imuDeskew: header.imu_deskew,
             imuGravity: header.imu_gravity,
             gated: header.gated,
+            ...(header.gyro_bias
+              ? {
+                  gyroBias: [
+                    header.gyro_bias[0],
+                    header.gyro_bias[1],
+                    header.gyro_bias[2],
+                  ] as [number, number, number],
+                }
+              : {}),
           });
         }
         continue;
@@ -210,6 +229,7 @@ export class OdomWorker {
         imu_deskew?: boolean;
         imu_gravity?: boolean;
         gated?: boolean;
+        gyro_bias?: number[] | null;
       };
       if (message.type === 'ready') {
         this.resolveReady?.();
@@ -225,6 +245,7 @@ export class OdomWorker {
           imu_deskew: message.imu_deskew ?? false,
           imu_gravity: message.imu_gravity ?? false,
           gated: message.gated ?? false,
+          gyro_bias: message.gyro_bias ?? undefined,
         };
         this.expectBytes = this.currentHeader.deskewed_n * 12;
         continue;

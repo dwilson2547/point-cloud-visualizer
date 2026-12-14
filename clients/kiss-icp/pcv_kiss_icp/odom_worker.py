@@ -13,7 +13,8 @@ Python itself:
             <n*3 float32 LE xyz> <n float32 LE normalised timestamps>
     stdout: {"type": "ready"}
             {"type": "pose", "translation_m": [x, y, z], "rotation_xyzw": [...],
-             "deskewed_n": m, "imu_deskew": true, "imu_gravity": true}
+             "deskewed_n": m, "imu_deskew": true, "imu_gravity": true, "gated": false,
+             "gyro_bias": [bx, by, bz]}
             <m*3 float32 LE deskewed xyz>
 
 When init carries an "imu" block, gyro records buffered via "imu" messages are
@@ -40,6 +41,7 @@ from kiss_icp.config import load_config
 from kiss_icp.kiss_icp import KissICP
 import numpy as np
 
+from .bias import GyroBiasEstimator
 from .deskew import IMU_RECORD_BYTES, GyroDeskewer
 from .gravity import GravityAligner
 from .imu_prior import register_frame_with_prior, rodrigues
@@ -103,6 +105,10 @@ def main() -> None:
                     yaw_axis=str(imu.get("yaw_axis", "z")),
                     sign=float(imu.get("sign", 1.0)),
                     offset_us=float(imu.get("offset_us", 0.0)),
+                    bias=GyroBiasEstimator(
+                        tau_s=float(imu.get("bias_tau_ms", 10_000.0)) / 1000.0,
+                        stationary_rad_s=float(imu.get("bias_stationary_rad_s", 0.01)),
+                    ),
                 )
                 yaw_axis_idx = "xyz".index(str(imu.get("yaw_axis", "z")))
             else:
@@ -223,6 +229,9 @@ def main() -> None:
                 "imu_deskew": imu_deskew,
                 "imu_gravity": imu_gravity,
                 "gated": gated,
+                "gyro_bias": (
+                    [float(v) for v in deskewer.bias.bias] if deskewer is not None and deskewer.bias else None
+                ),
             }
             stdout.write((json.dumps(header) + "\n").encode("utf-8"))
             if frame.shape[0]:

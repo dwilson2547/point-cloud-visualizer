@@ -76,6 +76,17 @@ export interface RawCaptureConfig {
       sign?: number;
       // Clock offset: imu_us = lidar_us + offset_us.
       offset_us?: number;
+      // Online gyro-bias estimation (on by default when imu_deskew runs): the
+      // BNO085's raw gyro carries a constant per-axis bias (+0.112 °/s on the
+      // rig's z, measured 2026-12-15) that otherwise integrates into the yaw
+      // prior — 76.5° over an 11-minute walk. Estimated from stationary
+      // (ZUPT) windows with this EMA time constant in ms (default 10000).
+      bias_tau_ms?: number;
+      // A trailing gyro window whose per-axis mean rates are all below this
+      // (rad/s) counts as stationary and feeds the bias EMA (default 0.01 —
+      // means, not stds: the lidar's motor vibrates a parked rig hard enough
+      // that gyro x stds reach 0.06 rad/s while its mean stays at the bias).
+      bias_stationary_rad_s?: number;
     };
     // Gravity alignment: low-pass the accelerometer into a gravity reference and
     // level each spin's frame to it before registration (fights pitch/roll drift
@@ -134,6 +145,11 @@ export interface PointBatchHeaderMessage {
   imu_deskew?: boolean;
   imu_gravity?: boolean;
   gated?: boolean;
+  // The worker's current gyro-bias estimate (rad/s, sensor frame) when the
+  // deskew path runs the bias estimator — the reference deskew and the yaw
+  // prior subtract. Logged per batch so a capture's bias convergence is
+  // inspectable offline.
+  gyro_bias?: [number, number, number];
 }
 
 export interface CloseSessionMessage {

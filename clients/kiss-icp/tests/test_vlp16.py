@@ -3,7 +3,7 @@ import struct
 import numpy as np
 import pytest
 
-from pcv_kiss_icp.publisher import encode_points, matrix_to_pose
+from pcv_kiss_icp.publisher import Q4_DTYPE, encode_points, matrix_to_pose
 from pcv_kiss_icp.vlp16 import (
     LaserCalibration,
     SpinAssembler,
@@ -71,8 +71,14 @@ def test_malformed_packet_does_not_change_timestamp_rollover_state() -> None:
 def test_wire_encoding_and_pose_conversion() -> None:
     points = np.asarray([[1.0, 2.0, 3.0], [-1.0, 0.0, 0.5]])
     payload, bounds = encode_points(points)
-    assert len(payload) == 2 * 18
+    # encode_points defaults to the quantised xyzi_q4_v2 wire format (7 B/point,
+    # 4 mm grid) introduced with the permessage-deflate transport.
+    assert len(payload) == 2 * 7
     assert bounds == {"min": [-1.0, 0.0, 0.5], "max": [1.0, 2.0, 3.0]}
+    # 4 mm quantisation is exact for these values (int16 xyz + u8 intensity).
+    wire = np.frombuffer(payload, dtype=Q4_DTYPE)
+    decoded = np.stack([wire["x"], wire["y"], wire["z"]], axis=1) * 0.004
+    assert np.allclose(decoded, points, atol=1e-9)
 
     pose = np.eye(4)
     pose[:3, 3] = [4.0, 5.0, 6.0]
