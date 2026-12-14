@@ -110,6 +110,8 @@ A TypeScript server (`src/`), a Three.js viewer (`public/`), Velodyne and synthe
 - an observation filter at serve time (viewer controls: min hits, min ratio)
 - round splats sized from each chunk's LOD voxel spacing (`spacing_m` on `chunk_lod`/`chunk_delta`)
   plus an eye-dome lighting pass, Potree-style (viewer controls: size, edl, str)
+- `WASD` + `Space`/`E` (up), `C`/`Q` (down), `Shift` boost traversal, plus an `orbit` / `walk`
+  camera toggle for in-place look-around while moving through a scene
 
 The write path appends each raw batch to the session log, then partitions its points into fixed
 world chunks and fuses them into bounded voxel representatives in memory. Chunk files are rewritten

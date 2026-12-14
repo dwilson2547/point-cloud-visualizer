@@ -18,6 +18,9 @@
   rays from each batch's sensor pose to its endpoints and counts voxel
   pass-throughs to remove moving targets, transient returns, and window
   ghosts. Exports cleaned `.ply` or `.log` (`--out-ply`, `--out-log`).
+- **Viewer `WASD` + `orbit`/`walk` navigation**: `W/A/S/D` + `Space`/`E` (up)
+  and `C`/`Q` (down), `Shift` boost, plus an `orbit` / `walk` toggle for
+  in-place click-and-drag look-around while moving through rooms.
 
 ### vlp16-batterywalk3-fixed (trimmed `..5502`) ray-clean results
 
