@@ -153,3 +153,37 @@ export function messagesOf(ws: WebSocket, label?: string): SocketMessages {
   if (label) messages.label = label;
   return messages;
 }
+
+// Batch-log frame parsing for tests that only need the JSON headers (poses),
+// not the point payloads: 16-byte frame (magic, header length, payload length,
+// crc32), header JSON, payload bytes.
+const LOG_MAGIC = 0x4c564350;
+
+export interface BatchHeader {
+  [key: string]: unknown;
+}
+
+export function batchHeadersFromLogBuffer(buffer: Buffer): BatchHeader[] {
+  const headers: BatchHeader[] = [];
+  let offset = 0;
+  while (offset + 16 <= buffer.length) {
+    const magic = buffer.readUInt32LE(offset);
+    if (magic !== LOG_MAGIC) {
+      break; // torn tail
+    }
+    const headerLength = buffer.readUInt32LE(offset + 4);
+    const payloadLength = buffer.readUInt32LE(offset + 8);
+    const headerStart = offset + 16;
+    const payloadStart = headerStart + headerLength;
+    if (payloadStart + payloadLength > buffer.length) {
+      break; // torn tail
+    }
+    try {
+      headers.push(JSON.parse(buffer.subarray(headerStart, payloadStart).toString('utf8')));
+    } catch {
+      break;
+    }
+    offset = payloadStart + payloadLength;
+  }
+  return headers;
+}

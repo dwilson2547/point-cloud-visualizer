@@ -29,7 +29,11 @@ import {
 const DEFAULT_MIN_RANGE = 0.5;
 const DEFAULT_MAX_RANGE = 100.0;
 const DEFAULT_MINIMUM_POINTS = 1_000;
-const MAX_QUEUED_SPINS = 20;
+// 20 (2 s at 10 Hz) was too tight: the gyro-arrival holds stack the queue in
+// bursts and the cap dropped ~12% of spins on the July batterywalk and 173 on
+// the 2026-12-14 walk1 deskewed session — server-side losses, the forwarder
+// never lost a frame. 100 spins (~30 MB worst case) rides out any hold burst.
+const MAX_QUEUED_SPINS = process.env.MAX_QUEUED_SPINS ? Number(process.env.MAX_QUEUED_SPINS) : 100;
 const IMU_HEALTH_INTERVAL_MS = 10_000;
 const SEQ_MODULUS = 0x1_0000;
 const SEQ_GAP_CEILING = 0x8000; // a "gap" larger than this is a wrap artifact, not a drop

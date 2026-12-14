@@ -46,6 +46,11 @@ export interface ReplayOptions {
   // value is computable from the journal itself (last packet sensor ts vs last
   // gyro ts, both wall-stamped).
   deskewOffsetUs?: number;
+  // Stop after replaying this many seconds of journal time (wall-clock span of
+  // the frames). Bounded test replays of real captures.
+  maxSeconds?: number;
+  // Start this many seconds into the journal (skip the stationary prefix).
+  skipSeconds?: number;
 }
 
 export interface ReplayResult {
@@ -139,8 +144,18 @@ export async function replayRawCapture(options: ReplayOptions): Promise<ReplayRe
     ws.once('close', () => reject(new Error('server closed the connection before ack')));
   });
 
-  let lastWallUs = journal.frames[0].wallUs;
-  for (const frame of journal.frames) {
+  const journalStartUs = journal.frames[0].wallUs;
+  const inWindow = (f: { wallUs: number }) => {
+    const t = (f.wallUs - journalStartUs) / 1e6;
+    return t >= (options.skipSeconds ?? 0) && (!options.maxSeconds || t <= options.skipSeconds! + options.maxSeconds);
+  };
+  const windowFrames = journal.frames.filter(inWindow);
+  if (windowFrames.length === 0) {
+    throw new Error('empty replay window');
+  }
+  const maxFrames = windowFrames.length;
+  let lastWallUs = windowFrames[0].wallUs;
+  for (const frame of windowFrames) {
     const deltaUs = Math.max(0, frame.wallUs - lastWallUs);
     lastWallUs = frame.wallUs;
     const delayMs = deltaUs / 1000 / options.speed;
@@ -200,7 +215,7 @@ function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
   const sessionId = values.get('--session-id');
   if (!sessionId) {
     throw new Error(
-      'usage: replay-raw-capture.ts --session-id <id> [--data-dir data] [--replay-session-id <id>] [--server-url <url>] [--speed 1] [--worker-command <path>]',
+      'usage: replay-raw-capture.ts --session-id <id> [--data-dir data] [--replay-session-id <id>] [--server-url <url>] [--speed 1] [--max-seconds <s>] [--worker-command <path>]',
     );
   }
   const dataDir = values.get('--data-dir') ?? 'data';
@@ -210,6 +225,8 @@ function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
     serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
     replaySessionId: values.get('--replay-session-id') ?? `${sessionId}-replay`,
     speed: values.get('--speed') ? Number(values.get('--speed')) : 1,
+    maxSeconds: values.get('--max-seconds') ? Number(values.get('--max-seconds')) : undefined,
+    skipSeconds: values.get('--skip-seconds') ? Number(values.get('--skip-seconds')) : undefined,
     noImuDeskew: argv.includes('--no-imu-deskew'),
     ...(values.get('--imu-gravity-tau-ms') ? { imuGravityTauMs: Number(values.get('--imu-gravity-tau-ms')) } : {}),
     ...(values.get('--min-range') ? { minRange: Number(values.get('--min-range')) } : {}),
