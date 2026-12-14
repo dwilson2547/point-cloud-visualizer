@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.9.5] — 2026-12-15
+
+### Loop closure on the chirality-fixed trajectory
+
+`pcv-align` on `vlp16-batterywalk3-fixed` finally has a pose graph worth
+trusting: **197 accepted closures** (was 75 on the pre-chirality diverged
+trajectory, most of them wrong) with a **max correction of 3.03 m** (was
+10.12 m — corrections that big were the alignment actively scattering rooms).
+Fitness up to 0.88 at rmse 0.122 m on accepted revisits. Installed and
+re-fused; combined with the ray-clean filter the viewer shows a coherent
+floor plan.
+
+Notes from the run:
+
+- The fused extent (~110 m x) is dominated by long-range through-window
+  returns plus residual translation drift — NOT by the closures (the raw,
+  uncorrected rebuild spans the same extent). The ray-clean mask removes the
+  window ghosts; translation drift over a walk remains scan-matching-only.
+- Raw vs aligned: the corrections tighten revisit alignment without
+  inflating the scene; the .log stays the source of truth either way.
+
 ## [0.9.4] — 2026-12-15
 
 ### Ray cleaning is now a live serve-time filter
