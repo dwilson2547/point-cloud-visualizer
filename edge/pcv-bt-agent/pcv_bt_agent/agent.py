@@ -7,7 +7,7 @@ The object tree BlueZ expects for a peripheral (see docs/phone-control.md):
     /org/pcv/edge/service0/char0     GattCharacteristic1 (command, write)
     /org/pcv/edge/service0/char1      GattCharacteristic1 (status, read+notify)
 
-Registration is two bus calls: GattManager1.RegisterApp(tree) and
+Registration is two bus calls: GattManager1.RegisterApplication(tree) and
 LEAdvertisingManager1.RegisterAdvertisement(advert). BlueZ then drives the
 characteristic callbacks on the bus loop. Command writes are handed to a
 worker thread (handlers run nmcli/netplan — seconds, not milliseconds) and
@@ -239,7 +239,9 @@ class Agent:
         for adapter_path in adapters:
             await self._set_adapter_property(adapter_path, "Powered", Variant("b", True))
             await self._set_adapter_property(adapter_path, "Pairable", Variant("b", True))
-            await self._call(adapter_path, f"{BLUEZ}.GattManager1", "RegisterApp",
+            # BlueZ 5.64 (Ubuntu 22.04) names this RegisterApplication; newer
+            # upstream renamed it RegisterApp — busctl introspect is the truth.
+            await self._call(adapter_path, f"{BLUEZ}.GattManager1", "RegisterApplication",
                              "oa{sv}", [AGENT_PATH, {}])
             await self._call(adapter_path, f"{BLUEZ}.LEAdvertisingManager1",
                              "RegisterAdvertisement", "oa{sv}", [ADVERT_PATH, {}])
