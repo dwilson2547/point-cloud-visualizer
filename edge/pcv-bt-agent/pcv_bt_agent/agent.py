@@ -23,7 +23,7 @@ import logging
 import threading
 from pathlib import Path
 
-from dbus_fast import BusType, Message, Variant
+from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method
 
@@ -280,7 +280,7 @@ class Agent:
                 body=body,
             )
         )
-        if reply.message_flag == MessageFlag.ERROR:
+        if reply.message_type == MessageType.ERROR:
             raise RuntimeError(f"bluez call {member} failed: {reply.error_name} {reply.body}")
 
 
