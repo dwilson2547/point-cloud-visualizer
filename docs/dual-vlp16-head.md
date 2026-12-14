@@ -206,3 +206,26 @@ Production fixes this implies: (a) the CDC-reopen deskew-offset invalidation for
 (the measure tool → forwarder reopen sequence resets the ESP32 clock base), (b) B's live deskew
 from the same IMU server-side (the worker has both the IMU records and B's offset available in
 the raw-capture pipeline).
+
+## Why slow walking didn't fix it (measured, 2026-12-14)
+
+The "walk slower" theory is wrong, and the automotive comparison clarifies why: scan matching
+doesn't care about translation speed (a car at 45 mph has yaw rates of a few deg/s and glass-smooth
+motion), it cares about *angular rate over the 100 ms spin*. A handheld rig's wrist-level
+30–100°/s turns smear each scan by 3–10° at 1–2 m room ranges — tens of cm of intra-scan
+distortion. Deskew removes exactly this, and the July A/B on the same sensor family measured it:
+raw house walk Z std 5.82 m / 2.85× yaw inflation vs 1.73 m / clean with deskew. Raw handheld
+needs deskew; pacing cannot substitute.
+
+Additional measured findings from the walk4 batches:
+
+- **walk1's deskew was invalid** — the measure-tool → forwarder sequence reopens `/dev/ttyACM0`,
+  resetting the ESP32 clock base (the recorded CDC-reopen gotcha), so the offset measured
+  immediately before was already dead when the forwarder applied it. `analyze-imu-sync`: gyro
+  alive (225° integrated yaw) but 0.000 correlation with lidar motion at any lag. A wrong-offset
+  deskewed channel is worse than raw — explains walk1's A being the worst diverger.
+- **The dual head shadows its own sensors**: a 60° rigid dead azimuth sector (zero points across
+  parked and walked batches, e.g. A's 240–300°) — mount, cable bundle, or forearm near the handle
+  blocking the belt — and 73–77% of returns under 1.5 m vs 50% on the July single head. Narrows
+  the matching margin; not the primary breaker. Candidate v2 print change: move the handle/grip
+  out of the belt's dip, or accept the sector and note it.
