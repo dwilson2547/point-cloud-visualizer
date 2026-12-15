@@ -71,6 +71,53 @@
       #timeline-bar select { background: #0b0e13; border: 1px solid #2a3550; color: #cdd6e4;
         border-radius: 5px; padding: 3px 6px; font: inherit; }
       #tl-info { color: #e6edf7; font-variant-numeric: tabular-nums; white-space: nowrap; }
+      #pipeline-toggle { position: fixed; top: 12px; right: 100px; background: #1b2740;
+        border: 1px solid #2a3550; color: #cdd6e4; border-radius: 5px; padding: 4px 10px;
+        font: inherit; cursor: pointer; }
+      #pipeline-toggle:hover { background: #24345a; }
+      #pipeline-rail { position: fixed; top: 48px; right: 12px; width: 300px;
+        max-height: calc(100vh - 110px); overflow-y: auto; display: none; padding: 10px;
+        background: rgba(14,18,26,0.78); border: 1px solid #223; border-radius: 8px;
+        backdrop-filter: blur(6px); }
+      #pipeline-rail.open { display: block; }
+      #pipeline-rail.with-sidebar { right: 288px; }
+      #pipeline-rail .head { font-size: 12px; font-weight: 600; letter-spacing: 0.04em;
+        color: #8fb7ff; text-transform: uppercase; margin: 0 0 6px; }
+      .stage-card { border: 1px solid #2a3550; border-radius: 6px; padding: 8px 10px; margin-bottom: 8px; }
+      .stage-card .card-head { display: flex; align-items: center; gap: 8px; }
+      .stage-card .num-badge { color: #6b7891; font-size: 11px; }
+      .stage-card .card-title { font-weight: 600; letter-spacing: 0.04em; color: #cdd6e4;
+        flex: 1; }
+      .stage-card .ribbon { font-size: 11px; padding: 1px 8px; border-radius: 4px;
+        border: 1px solid #2a3550; color: #6b7891; }
+      .stage-card .ribbon.done { color: #57c77a; border-color: #2c5a3c; }
+      .stage-card .ribbon.running { color: #e8c468; border-color: #6b5a2c; }
+      .stage-card .ribbon.failed { color: #d4564b; border-color: #6b3430; }
+      .stage-card .body { margin-top: 6px; font-size: 12px; color: #9aa7bd; }
+      .stage-card .param-row { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
+      .stage-card .param-row label { color: #6b7891; min-width: 110px; }
+      .stage-card input { background: #0b0e13; border: 1px solid #2a3550; color: #cdd6e4;
+        border-radius: 5px; padding: 3px 6px; font: inherit; width: 70px; }
+      .stage-card button { background: #1b2740; border: 1px solid #2a3550; color: #cdd6e4;
+        border-radius: 5px; padding: 3px 10px; font: inherit; cursor: pointer; }
+      .stage-card button:hover { background: #24345a; }
+      .stage-card button.primary { background: #2e4f8f; border-color: #4a6db3; color: #fff; }
+      .stage-card button.on { background: #2c5a3c; border-color: #57c77a; color: #c9f2d4; }
+      .stage-card .run-list { margin-top: 6px; border-top: 1px solid #223; padding-top: 4px; }
+      .stage-card .run-item { display: flex; gap: 6px; align-items: center; margin: 3px 0;
+        color: #9aa7bd; font-size: 11px; }
+      .stage-card .run-item .meta { flex: 1; overflow: hidden; text-overflow: ellipsis;
+        white-space: nowrap; }
+      .stage-card .err { color: #d4564b; margin-top: 6px; white-space: pre-wrap; }
+      .stage-card .bars { display: flex; gap: 3px; align-items: flex-end; height: 44px;
+        margin: 6px 0 2px; }
+      .stage-card .bar { flex: 1; min-height: 2px; border-radius: 2px 2px 0 0; position: relative; }
+      .stage-card .bar span { position: absolute; top: -16px; left: 0; right: 0;
+        text-align: center; color: #6b7891; font-size: 10px; }
+      .stage-card .bar-labels { display: flex; gap: 3px; }
+      .stage-card .bar-labels div { flex: 1; text-align: center; color: #6b7891; font-size: 10px; }
+      .stage-card .empty { color: #6b7891; font-style: italic; }
+      #pipeline-rail .hint { color: #6b7891; font-size: 12px; padding: 6px 2px; }
     </style>
     <script type="importmap">
       { "imports": { "three": "./vendor/three.module.js" } }
@@ -100,8 +147,6 @@
       <input id="min-hits" type="number" min="1" step="1" value="1" class="num" />
       <label for="min-ratio" title="hide voxels whose hits / opportunities ratio is below this">min ratio</label>
       <input id="min-ratio" type="number" min="0" max="1" step="0.05" value="0" class="num" />
-      <label for="ray-clean" title="drop voxels the ray-traversal cleaner marked as shot-through (run scripts/clean-session-rays.py --out-mask; no-op without a mask)">ray clean</label>
-      <input id="ray-clean" type="checkbox" />
       <span class="sep"></span>
       <label for="overlay" title="stream the newest batches, culled to this view">overlay</label>
       <input id="overlay" type="checkbox" checked />
@@ -152,6 +197,11 @@
     <aside id="sidebar" class="open">
       <div class="head">sessions</div>
       <div id="session-list"></div>
+    </aside>
+    <button id="pipeline-toggle" title="show or hide the processing pipeline rail">pipeline</button>
+    <aside id="pipeline-rail">
+      <div class="head">pipeline</div>
+      <div id="pipeline-cards"></div>
     </aside>
     <script type="module" src="./viewer.js"></script>
   </body>

@@ -1,6 +1,11 @@
 # Pipeline Studio — UI design for the processing future
 **Date:** 2026-12-15
-**Status:** planned (design only — no code changed)
+**Status:** P0s implemented (0.9.16): run-record + registry skeleton (TRIM/ALIGN
+as virtual status runs), the CLEAN stage as a real server-side job with the
+stage rail card — params, status ribbon, kept/removed bars, layer toggle
+(disabled until a mask exists; the old silent `ray clean` checkbox is retired),
+run history and delete. Stage-implementation order items 3-5 (ALIGN card,
+CLASSIFY/DETECT/MEASURE, EXPORT) remain planned.
 **Companion analysis:** [`workflow-analysis-2026-12-15.md`](./workflow-analysis-2026-12-15.md)
 
 ## Vision (from the operator's notes)

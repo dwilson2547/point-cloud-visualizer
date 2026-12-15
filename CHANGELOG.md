@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.9.16] — 2026-12-15
+
+### Pipeline studio P0s: stage-run model + the CLEAN run-and-tune loop
+
+P0-1 (observability): `src/pipeline-runs.ts` — pipeline-run records under
+`data/runs/<session>/`, a stage registry served at `GET /pipeline/stages`, and
+`GET/POST /sessions/:id/runs`, `GET/DELETE /sessions/:id/runs/:runId`. Trim and
+pose-corrections are listed as virtual runs (their lifecycle stays with the
+existing endpoints), and a pre-registry mask surfaces as `clean-legacy`.
+
+P0-2 (the silent checkbox dies): the CLEAN stage is a real server-side job
+spawning `scripts/clean-session-rays.py` (new `--out-json` machine-readable
+summary), one run per stage per session, completion broadcasting the existing
+`session_rebuilt` re-fetch. The viewer gains a pipeline rail: TRIM/ALIGN
+status cards, and a CLEAN card with params (min_hits, max_pass_ratio), honest
+status ribbon, kept/removed bars, removed-%, run history, delete-with-confirm,
+and a layer toggle that is DISABLED until a mask exists — the `ray clean`
+checkbox (a silent no-op without a mask) is retired.
+
+Tests: `test/pipeline-runs.test.ts` (real python job end-to-end: registry,
+param validation, run lifecycle, artifact + summary, virtual runs, delete with
+log-untouched invariant); browser verification kept reproducible at
+`scripts/verify-pipeline-rail.mjs` (16 checks on a real replayed walk). Design:
+`docs/pipeline-studio-ui-design.md`.
+
 ## [0.9.15] — 2026-12-15
 
 ### Merged-cloud pre-pipeline for the dual head (replay-based, sensors-off)

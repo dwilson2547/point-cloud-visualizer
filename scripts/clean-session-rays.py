@@ -146,6 +146,10 @@ def main() -> None:
         "the .log and chunk files are never modified. Requires --voxel-size to equal the server's "
         "fuse voxel size (0.04 m).",
     )
+    parser.add_argument(
+        "--out-json",
+        help="Optional machine-readable run summary JSON path (pipeline-run records consume this).",
+    )
     args = parser.parse_args()
 
     t_start = time.time()
@@ -337,6 +341,38 @@ def main() -> None:
             f"  Wrote serve-time mask: {out_mask} ({len(removed_ijk):,} shot-through voxels "
             f"in {len(uniq_packed)} chunks, voxel={vsz}m)"
         )
+
+    if args.out_json:
+        # Machine-readable summary for the pipeline-run record (P0-2): the
+        # server's clean stage parses this instead of scraping stdout.
+        total_voxels = int(len(uniq_keys))
+        kept_voxels = int(keep.sum())
+        out_json = Path(args.out_json)
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(
+            json.dumps(
+                {
+                    "session_id": args.session_id,
+                    "voxel_size_m": vsz,
+                    "params": {
+                        "min_hits": args.min_hits,
+                        "max_pass_ratio": args.max_pass_ratio,
+                        "ray_stride": args.ray_stride,
+                        "max_ray_range_m": args.max_ray_range,
+                    },
+                    "total_voxels": total_voxels,
+                    "kept_voxels": kept_voxels,
+                    "removed_min_hits": int((hit_counts < args.min_hits).sum()),
+                    "removed_shot_through": int(((hit_counts >= args.min_hits) & ~keep).sum()),
+                    "removed_pct": round(100.0 * (1.0 - keep.mean()), 2) if total_voxels else 0.0,
+                    "duration_s": round(time.time() - t_start, 2),
+                    "mask_path": str(Path(args.out_mask)) if args.out_mask else None,
+                    "trim": {"min_sequence": min_seq, "max_sequence": max_seq},
+                }
+            ),
+            encoding="utf-8",
+        )
+        print(f"  Wrote run summary: {out_json}")
 
 
 if __name__ == "__main__":

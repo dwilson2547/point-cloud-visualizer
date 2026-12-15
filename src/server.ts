@@ -35,6 +35,7 @@ import { RAW_IMU_FORMAT } from './protocol.js';
 import { RawJournalWriter } from './raw-journal.js';
 import { RawCapture, RAW_CAPTURE_DEFAULTS } from './raw-capture.js';
 import { OdomWorker } from './odom-worker.js';
+import { PipelineRuns, PipelineRunError, stageRegistry } from './pipeline-runs.js';
 import type { LaserCalibration } from './vlp32-calibration.js';
 import {
   INGEST_FORMATS,
@@ -129,6 +130,20 @@ const chunkStore = new ChunkStore({
 });
 const sessionStore = new SessionStore({ maxPointsPerBatch, maxRetainedPoses });
 sessionStore.restoreSessions(chunkStore.loadSessions());
+// Pipeline runs (P0-1/P0-2): stage-run records + the clean job runner. A run
+// completing re-notifies viewers exactly like a rebuild — the ray mask is a
+// serve-time artifact, so every viewer must re-fetch its chunks.
+const pipelineRuns = new PipelineRuns({
+  dataDir: path.resolve(process.env.DATA_DIR ?? 'data'),
+  chunkStore,
+  onRunDone: (sessionId) => {
+    notifySessionRebuilt(sessionId, {
+      batches: sessionStore.listSessions().find((s) => s.sessionId === sessionId)?.pointBatches ?? 0,
+      chunks: 0,
+      mode: 'unchanged',
+    });
+  },
+});
 const viewerSockets = new Map<string, Set<WebSocket>>();
 const publisherSockets = new Map<string, WebSocket>();
 // Per-viewer connection state, so the live-refresh tick can reach each LOD viewer's
@@ -164,7 +179,7 @@ const STATIC_CONTENT_TYPES: Record<string, string> = {
   '.json': 'application/json',
 };
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   if (!req.url) {
     res.writeHead(400).end('Missing URL');
     return;
@@ -238,6 +253,57 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Pipeline runs (P0-1/P0-2, docs/pipeline-studio-ui-design.md):
+  //   GET    /sessions/:id/runs            list runs (records + synthesized
+  //                                       trim/align/legacy-mask status)
+  //   GET    /pipeline/stages              the stage registry (labels, params)
+  //   POST   /sessions/:id/runs            start a stage job {stage, params}
+  //   GET    /sessions/:id/runs/:runId     one run (status polling)
+  //   DELETE /sessions/:id/runs/:runId     delete a finished run record
+  const stagesMatch = url.pathname.match(/^\/pipeline\/stages$/);
+  if (stagesMatch && req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ stages: stageRegistry() }));
+    return;
+  }
+  const runsListMatch = url.pathname.match(/^\/sessions\/([^/]+)\/runs$/);
+  if (runsListMatch) {
+    const sessionId = decodeURIComponent(runsListMatch[1]);
+    if (req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ runs: pipelineRuns.listRuns(sessionId) }));
+      return;
+    }
+    if (req.method === 'POST') {
+      try {
+      const body = (await readJsonBody(req, 16 * 1024)) as { stage?: string; params?: Record<string, unknown> };
+      if (typeof body.stage !== 'string') {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'body must name a stage' }));
+        return;
+      }
+      try {
+        const run = pipelineRuns.startRun(sessionId, body.stage, body.params ?? {});
+        res.writeHead(202, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(run));
+      } catch (error) {
+        const status = error instanceof PipelineRunError ? error.statusCode : 500;
+        res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: (error as Error).message }));
+      }
+      } catch (error) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: (error as Error).message }));
+      }
+      return;
+    }
+  }
+  const runsItemMatch = url.pathname.match(/^\/sessions\/([^/]+)\/runs\/([^/]+)$/);
+  if (runsItemMatch) {
+    void handleRunItem(req, res, decodeURIComponent(runsItemMatch[1]), decodeURIComponent(runsItemMatch[2]));
+    return;
+  }
+
   if (serveStatic(req, res, url.pathname)) {
     return;
   }
@@ -251,6 +317,52 @@ const server = http.createServer((req, res) => {
 //   PUT    /sessions/:id/pose-corrections  install corrections and rebuild the session
 //   DELETE /sessions/:id/pose-corrections  remove corrections and rebuild from raw poses
 //   POST   /sessions/:id/rebuild           re-fuse from the log under current poses
+// Pipeline-run item routes: GET polls one run; DELETE removes a finished run's
+// record (and the mask artifact when it was the last clean run).
+async function handleRunItem(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  sessionId: string,
+  runId: string,
+): Promise<void> {
+  if (req.method === 'GET') {
+    const run = pipelineRuns.getRun(sessionId, runId);
+    if (!run) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: `no run '${runId}' for session '${sessionId}'` }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(run));
+    return;
+  }
+  if (req.method === 'DELETE') {
+    try {
+      const deleted = pipelineRuns.deleteRun(sessionId, runId);
+      if (!deleted) {
+        res.writeHead(404, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: `no run '${runId}' for session '${sessionId}'` }));
+        return;
+      }
+    } catch (error) {
+      const status = error instanceof PipelineRunError ? error.statusCode : 500;
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: (error as Error).message }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ deleted: runId }));
+    return;
+  }
+  if (req.method === 'POST') {
+    // POST /sessions/:id/runs (list-level) starts a job; the item route only
+    // supports GET/DELETE, so a POST here is a malformed run id at best.
+    res.writeHead(405, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'method not allowed on a run item' }));
+    return;
+  }
+}
+
 async function handleSessionResource(
   req: http.IncomingMessage,
   res: http.ServerResponse,
