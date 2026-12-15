@@ -187,6 +187,7 @@ function renderStatus(value) {
 }
 
 async function sendOp(op, extra = {}) {
+  showErr('stErr', '');
   const payload = new TextEncoder().encode(JSON.stringify({ op, ...extra }));
   await cmdChar.writeValue(payload); // 512-byte write limit; our payloads are tiny
 }
