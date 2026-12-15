@@ -260,3 +260,49 @@ the real live capture with six spliced text lines: **3935/3935 records recovered
 to the pristine stream — text insertion costs zero records**. The next capture with this framer
 will have a clean IMU journal; the calibration recapture (per-boot deskew offset measured after
 the forwarder opens the port) then unblocks the hand-eye calibration path.
+
+## Merged-cloud pre-pipeline: built and measured (2026-12-15, replay-based)
+
+`scripts/replay-merged-dual.ts` implements the frozen-extrinsic fusion offline, replayable from
+the existing journals (no sensors needed): both journals' spins assembled independently, paired
+by wall clock, B's points transformed into A's frame with the frozen X_AB
+(`src/dual-head-extrinsics.ts` — CAD nominal in code, calibrated replacement via
+`--extrinsic-json`), ONE odometry worker over each merged cloud, and the fused batches + poses
+published through the standard durable ingest path (the session is stored/viewable like any
+other). `--trajectory-out` dumps the trajectory for calibration analysis.
+
+Two replay-only traps found and fixed on the walk4 data:
+
+- **Per-journal-relative windows starve the pairing**: the two forwarders boot at different wall
+  times (walk4: B's journal starts 22.8 s after A's), so skip/max windows are ABSOLUTE wall time
+  derived from A's first frame.
+- **Arrival bursts corrupt the wall-interval estimates**: the journal's wall stamps are receive
+  times, and buffering flushed three whole B spins within 2 ms (true period 100 ms) — the naive
+  `[arrival − duration, arrival]` interval is shifted late by whole spin periods for every spin
+  but the last in a burst, making 28% of B's spins unmatchable. The spin list is burst-grouped
+  (gaps < 20 ms) and earlier spins are pushed back by their SENSOR-clock separation from the
+  burst's anchor, reconstructing the true intervals. Pairing went 214/298 → 296/298.
+- **The publisher owns its sequence space**: taking the sequence counter from point-batch acks
+  rewinds it while acks lag in-flight sends ("Expected sequence 159, received 150"); the merged
+  publisher keeps a monotonic local counter, and a full drain waits for the server's acks before
+  close (a 500 ms close dropped 75% of the batches in flight).
+
+Walk4, 30 s window (skip 30), raw (no deskew — walks 3/4 have no IMU), same KISS-ICP worker:
+
+| run | spins | path | net | rotation |
+|---|---|---|---|---|
+| single-A | 298 | 1.58 m | 0.33 m | 38.2° |
+| single-B | 297 | 1.03 m | 0.01 m | 24.7° |
+| merged (nominal X_AB) | 296 dual + 2 A-only | 0.50 m | 0.00 m | 20.0° |
+
+The merged numbers are NOT claimed as better tracking yet — the nominal X_AB is the CAD seed,
+and the singles' disagreement (1.58 vs 1.03 m) confirms raw room-scale tracking itself is the
+bursty stage (documented above). What is established: the fusion stage works mechanically
+(99% pairing, B ≈ 49% of the merged points, complete session persistence, no phantom paths),
+and the merged path is where the calibrated extrinsic slots in. The end-to-end regression
+(`test/merged-dual-replay.test.ts`) runs this on the walk4 journals and asserts usable output:
+≥90% dual-fused spins, complete batch storage, and room-scale physics sanity.
+
+Still pending for the merged pipeline: IMU deskew inside the merge (blocked on the calibration
+recapture — walk1's IMU journal is the corrupt one; the deskew constants slot into the worker
+config unchanged), and the calibrated X_AB to replace the nominal seed.

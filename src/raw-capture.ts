@@ -296,7 +296,9 @@ export class RawCapture {
 // Same wire colouring as the standalone KISS-ICP publisher's v1 path: shade by range,
 // so the deskewed point order (which KISS-ICP's range filter changes) never matters.
 // Non-finite rows are dropped (count comes from the payload, mirroring the publisher).
-function encodeDeskewed(points: Float32Array): {
+// Exported for the merged-dual replay publisher (scripts/replay-merged-dual.ts),
+// which feeds worker-odometered clouds through the same durable batch path.
+export function encodeDeskewed(points: Float32Array): {
   payload: Buffer;
   bounds: { min: [number, number, number]; max: [number, number, number] };
 } {

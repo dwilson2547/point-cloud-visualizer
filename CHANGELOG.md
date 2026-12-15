@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.15] — 2026-12-15
+
+### Merged-cloud pre-pipeline for the dual head (replay-based, sensors-off)
+
+`scripts/replay-merged-dual.ts` + `src/dual-head-extrinsics.ts`: both journals' spins
+assembled independently, paired by wall clock (burst-corrected), B transformed into A's
+frame with the FROZEN X_AB (CAD nominal in code; calibrated replacement via
+`--extrinsic-json`), one odometry worker per merged cloud, published through the standard
+durable ingest path. Walk4 30 s window: 296/298 dual-fused spins, B ≈ 49% of points,
+complete session persistence. End-to-end regression `test/merged-dual-replay.test.ts`
+asserts ≥90% fusion, complete batch storage and room-scale physics sanity. Details and
+measured numbers: docs/dual-vlp16-head.md.
+
 ## [0.9.14] — 2026-12-15
 
 ### Fixed
