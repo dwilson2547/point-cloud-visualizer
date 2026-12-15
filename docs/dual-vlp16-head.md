@@ -229,3 +229,10 @@ Additional measured findings from the walk4 batches:
   blocking the belt — and 73–77% of returns under 1.5 m vs 50% on the July single head. Narrows
   the matching margin; not the primary breaker. Candidate v2 print change: move the handle/grip
   out of the belt's dip, or accept the sector and note it.
+
+## Status (2026-12-14, end of session)
+
+Sensors powered down pending connectors + integration PCB — the two-box-plus-battery handheld
+cable situation rules out live house walks until the hardware catches up. All remaining software
+work is replay-based (the journals are lossless): no captures are needed to finish the extrinsic
+calibration or build the merged-cloud runtime.
