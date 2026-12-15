@@ -236,3 +236,27 @@ Sensors powered down pending connectors + integration PCB — the two-box-plus-b
 cable situation rules out live house walks until the hardware catches up. All remaining software
 work is replay-based (the journals are lossless): no captures are needed to finish the extrinsic
 calibration or build the merged-cloud runtime.
+
+## IMU journal corruption root-caused and fixed (2026-12-15)
+
+The "no captures needed" claim above has one casualty: **walk1's `.imu` sidecar is unusable**
+(452 rec/s emitted by the device vs ~57 valid records/s in the journal, 55% of the sidecar
+structurally corrupt, 100+ phantom clock resets). Walks 3/4 have no IMU at all. So offline
+deskew reprocessing of walk1 — the calibration development dataset — is blocked until a
+recapture; the merged-cloud runtime work (tagged B packets, `--imu-journal` injection,
+frozen-X_AB fusion pre-pipeline) is still fully replay-based.
+
+Root cause (measured, then fixed — full write-up in
+`docs/issues/2026_12_15_imu_framer_sync_once_text_corruption.md`): the CDC port carries BLE
+`PCVEVT`/`PCVSRC` text lines interleaved with the 20-byte binary records; the forwarder's IMU
+reader framed records once at port open and never validated, so the first text line shifted the
+phase permanently and everything after it was garbage. The 10s live capture (`/tmp/imu-live.bin`,
+3935 records, 0 text) proved the device and link healthy.
+
+Fix: `ImuRecordFramer` (`src/imu-framer.ts`, forwarder rewired to it) — phase-scan sync,
+validate-while-forwarding, slide-don't-drop resync, gap-tolerant seq continuity (live deltas are
++1 for 92% but 2–8 occur legitimately; strict +1 rejected 8% of valid records). Verified against
+the real live capture with six spliced text lines: **3935/3935 records recovered, byte-identical
+to the pristine stream — text insertion costs zero records**. The next capture with this framer
+will have a clean IMU journal; the calibration recapture (per-boot deskew offset measured after
+the forwarder opens the port) then unblocks the hand-eye calibration path.
