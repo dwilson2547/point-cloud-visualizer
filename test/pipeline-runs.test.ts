@@ -207,6 +207,60 @@ test('pipeline runs: registry, clean job lifecycle, virtual runs, delete', async
     // Virtual runs refuse DELETE through the run API.
     const virtualDelete = await fetch(`${base}/sessions/pipe-session/runs/trim-current`, { method: 'DELETE' });
     assert.equal(virtualDelete.status, 400);
+
+    // --- P1-7: export stage produces a downloadable PLY honoring the trim ---
+    const exportStart = await fetch(`${base}/sessions/pipe-session/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stage: 'export', params: {} }),
+    });
+    assert.equal(exportStart.status, 202);
+    const exportRun0 = (await exportStart.json()) as { id: string; status: string };
+    let exportRun = exportRun0 as { id: string; status: string; artifact?: string; summary?: Record<string, unknown>; error?: string };
+    const exportDeadline = Date.now() + 60_000;
+    while (Date.now() < exportDeadline) {
+      await sleep(500);
+      const pollResponse = await fetch(`${base}/sessions/pipe-session/runs/${exportRun0.id}`);
+      exportRun = (await pollResponse.json()) as typeof exportRun;
+      if (exportRun.status !== 'running') break;
+    }
+    assert.equal(exportRun.status, 'done', `export run finished (error: ${exportRun.error ?? 'none'})`);
+    assert.ok(exportRun.artifact && fs.existsSync(exportRun.artifact), 'PLY artifact written');
+    assert.ok(Number(exportRun.summary?.bytes) > 0, 'artifact size in summary');
+    assert.ok(typeof exportRun.summary?.file === 'string');
+    // download route serves the artifact, path-traversal is refused
+    const download = await fetch(`${base}/exports/${exportRun.summary!.file}`);
+    assert.ok(download.ok, 'PLY downloadable');
+    assert.ok((await download.arrayBuffer()).byteLength > 0);
+    const traversal = await fetch(`${base}/exports/..%2F..%2Fpackage.json`);
+    assert.equal(traversal.status, 404, 'no path traversal through the exports route');
+    // deleting the export run removes its unique artifact
+    const exportDelete = await fetch(`${base}/sessions/pipe-session/runs/${exportRun.id}`, { method: 'DELETE' });
+    assert.ok(exportDelete.ok);
+    assert.equal(fs.existsSync(exportRun.artifact!), false, 'export artifact removed with its run');
+
+    // --- P1-6: finalize marks a live session closed over HTTP ---
+    const ingest2 = await connect(`ws://127.0.0.1:${port}/ws/ingest`);
+    const messages2 = messagesOf(ingest2);
+    ingest2.send(
+      JSON.stringify({
+        type: 'create_session',
+        protocol_version: 1,
+        session_id: 'finalize-me',
+        publisher_id: 'pipe-pub',
+        started_at: '2026-12-15T00:00:00Z',
+        frame_id: 'map',
+        units: 'meters',
+      }),
+    );
+    assert.equal((await messages2.nextJson()).type, 'session_ack');
+    ingest2.close();
+    const finalize = await fetch(`${base}/sessions/finalize-me/finalize`, { method: 'POST' });
+    assert.ok(finalize.ok, 'finalize works on a live session');
+    const sessionsAfter = (await (await fetch(`${base}/sessions`)).json()) as { sessionId: string; closed: boolean }[];
+    assert.ok(sessionsAfter.find((s) => s.sessionId === 'finalize-me')?.closed, 'session closed after finalize');
+    const finalizeMissing = await fetch(`${base}/sessions/no-such-session/finalize`, { method: 'POST' });
+    assert.equal(finalizeMissing.status, 404, 'finalize of unknown session is 404');
   } finally {
     if (server) await stopServer(server);
     fs.rmSync(dataDir, { recursive: true, force: true });

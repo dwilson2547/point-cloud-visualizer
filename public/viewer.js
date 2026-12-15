@@ -641,6 +641,8 @@ function connect(sessionId) {
   ws.binaryType = 'arraybuffer';
   setStatus('connecting', false);
   els.session.textContent = sessionId;
+  heldCorrections = null; // the held corrections belong to the previous session
+  void refreshTrimBadge();
 
   ws.onopen = () => {
     setStatus('connected', true);
@@ -967,6 +969,7 @@ async function refreshRail() {
     railCards.innerHTML = `<div class="hint">runs unavailable: ${escapeHtml(error.message)}</div>`;
     return;
   }
+  await fetchInstalledCorrections();
   const unchanged = JSON.stringify(runs) === JSON.stringify(railRuns);
   railRuns = runs;
   if (unchanged && railCards.querySelector('.stage-card')) return; // never steal input focus
@@ -978,11 +981,49 @@ function renderRail() {
   for (const stage of stagesRegistry) {
     if (stage.id === 'trim') cards.push(renderTrimCard(stage));
     else if (stage.id === 'align') cards.push(renderAlignCard(stage));
-    else if (stage.kind === 'job') cards.push(renderCleanCard(stage));
+    else if (stage.id === 'clean') cards.push(renderCleanCard(stage));
+    else if (stage.kind === 'job') cards.push(renderJobCard(stage));
   }
   railCards.innerHTML = cards.join('');
-  wireCleanCard();
+  wireStageCards();
 }
+
+// HUD trim badge (P1-4): the trim state visible outside timeline mode. The
+// rail's virtual trim-current run is fetched on session switch and after every
+// trim change; the HUD row and the timeline region both read it.
+const trimBadge = document.getElementById('s-trim');
+let sessionTrim = null;
+async function refreshTrimBadge() {
+  if (!currentSession) {
+    trimBadge.textContent = '—';
+    return;
+  }
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`);
+    sessionTrim = res.ok ? await res.json() : null;
+  } catch {
+    sessionTrim = null;
+  }
+  trimBadge.textContent = sessionTrim
+    ? `seq ${sessionTrim.min_sequence ?? 'start'}..${sessionTrim.max_sequence ?? 'end'} ✕`
+    : '—';
+  trimBadge.style.color = sessionTrim ? '#8fb7ff' : '';
+  trimBadge.style.cursor = sessionTrim ? 'pointer' : '';
+  trimBadge.title = sessionTrim ? 'clear the trim and rebuild the full session' : '';
+}
+
+// One-click undo (P1-4): the badge itself clears the trim — no timeline trip.
+trimBadge.addEventListener('click', async () => {
+  if (!currentSession || !sessionTrim) return;
+  if (!confirm('Clear the trim and rebuild the full session?')) return;
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, { method: 'DELETE' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    await refreshTrimBadge();
+  } catch (err) {
+    alert(`clear trim failed: ${err.message}`);
+  }
+});
 
 function runsFor(stageId) {
   return railRuns.filter((r) => r.stage === stageId);
@@ -1008,15 +1049,36 @@ function renderTrimCard(stage) {
   </div>`;
 }
 
+// The alignment sidecar's corrections JSON, held client-side after install so
+// "view raw" (uninstall, confirm) can restore them without a re-upload.
+let heldCorrections = null;
+
 function renderAlignCard(stage) {
   const run = runsFor('align')[0];
-  const body = run
-    ? 'pose corrections installed'
+  const installed = Boolean(run) || heldCorrections !== null;
+  const statusLine = run
+    ? `${escapeHtml(String(run.summary?.note ?? 'corrections installed'))}`
     : '<span class="empty">no corrections — raw poses</span>';
+  const correctionsMeta = heldCorrections
+    ? `${heldCorrections.poses.length} poses · ${escapeHtml(heldCorrections.generated_at ?? '?')}`
+    : '';
+  const actions = heldCorrections
+    ? `<div class="param-row">
+        <button id="align-restore" class="primary" title="re-install the held corrections JSON and rebuild">restore</button>
+        <button id="align-remove" title="uninstall corrections and rebuild from raw poses">view raw</button>
+      </div>`
+    : `<div class="param-row">
+        <label class="corrections-file" for="align-file" title="install the alignment sidecar's corrections JSON (PUT /pose-corrections)">install corrections JSON…</label>
+        <input type="file" id="align-file" accept="application/json,.json" style="width:170px" />
+      </div>`;
   return `<div class="stage-card" id="card-align">
     <div class="card-head"><span class="num-badge">${stage.order}</span>
       <span class="card-title">${stage.label}</span>${ribbonHtml(run)}</div>
-    <div class="body">${body}</div>
+    <div class="body">${statusLine}
+      ${correctionsMeta ? `<div class="body">${correctionsMeta}</div>` : ''}
+      ${actions}
+      <div class="err" id="align-err" style="display:none"></div>
+    </div>
   </div>`;
 }
 
@@ -1083,13 +1145,59 @@ function renderCleanBars(summary) {
     <div class="body">removed ${summary.removed_pct}% of ${compactPts(Number(summary.total_voxels) || 0)} voxels</div>`;
 }
 
-function wireCleanCard() {
+function renderJobCard(stage) {
+  const runs = runsFor(stage.id);
+  const activeRun = runs.find((r) => r.status === 'running' || r.status === 'queued');
+  const last = runs.find((r) => r.status === 'done') || runs.find((r) => r.status === 'failed') || null;
+  const failedRun = runs.find((r) => r.status === 'failed');
+  const artifacts = runs
+    .filter((r) => r.status === 'done' && r.summary && r.summary.file)
+    .map(
+      (r) => `<div class="run-item"><span class="meta">${compactPts(Number(r.summary.bytes) || 0)} B${
+        r.summary.vertices ? ` · ${compactPts(Number(r.summary.vertices))} vertices` : ''
+      }</span><a class="download" href="/exports/${encodeURIComponent(r.summary.file)}" download>download PLY</a>
+        <button data-run-view="${r.id}" title="delete this run and its file">✕</button></div>`,
+    )
+    .join('');
+  const err = failedRun && failedRun.error ? `<div class="err">${escapeHtml(failedRun.error)}</div>` : '';
+  return `<div class="stage-card" id="card-${stage.id}">
+    <div class="card-head"><span class="num-badge">${stage.order}</span>
+      <span class="card-title">${stage.label}</span>${ribbonHtml(activeRun || last)}</div>
+    <div class="body">
+      <div class="param-row"><button id="${stage.id}-run" class="primary">${activeRun ? 'exporting…' : 'export PLY'}</button></div>
+      ${artifacts ? `<div class="run-list">${artifacts}</div>` : ''}
+      ${!runs.length ? `<div class="empty">nothing exported yet</div>` : ''}
+      ${err}
+    </div>
+  </div>`;
+}
+
+function wireStageCards() {
   const trimBtn = document.getElementById('trim-open-timeline');
   if (trimBtn) trimBtn.addEventListener('click', () => document.getElementById('timeline-toggle').click());
+  // ALIGN (P1-3): install / view raw / restore.
+  const alignFile = document.getElementById('align-file');
+  if (alignFile) {
+    alignFile.addEventListener('change', () => void installCorrections(alignFile.files?.[0]));
+  }
+  const alignRestore = document.getElementById('align-restore');
+  if (alignRestore) alignRestore.addEventListener('click', () => void putCorrections(heldCorrections));
+  const alignRemove = document.getElementById('align-remove');
+  if (alignRemove) {
+    alignRemove.addEventListener('click', () => {
+      if (!confirm('View raw? The corrections are uninstalled and the session rebuilds; restore puts them back.')) return;
+      void deleteCorrections();
+    });
+  }
+  // EXPORT (P1-7) and any future param-less job stage.
+  for (const btn of railCards.querySelectorAll('button[id$="-run"]')) {
+    if (btn.id === 'clean-run') continue; // the clean card wires its own
+    btn.addEventListener('click', () => void startStageRun(btn.id.replace('-run', ''), {}));
+  }
   const runBtn = document.getElementById('clean-run');
   const layerBtn = document.getElementById('clean-layer');
   if (runBtn) {
-    runBtn.addEventListener('click', () => void startCleanRun());
+    runBtn.addEventListener('click', () => void startStageRun('clean', readCleanParams()));
   }
   if (layerBtn) {
     layerBtn.addEventListener('click', () => {
@@ -1109,24 +1217,88 @@ function wireCleanCard() {
   }
 }
 
-async function startCleanRun() {
-  if (!currentSession) return;
+function readCleanParams() {
   const params = {};
   for (const input of railCards.querySelectorAll('input[id^="clean-param-"]')) {
     params[input.id.replace('clean-param-', '')] = Number(input.value);
   }
-  const runBtn = document.getElementById('clean-run');
+  return params;
+}
+
+async function startStageRun(stage, params) {
+  if (!currentSession) return;
+  const runBtn = document.getElementById(`${stage}-run`);
   if (runBtn) runBtn.disabled = true;
   try {
     const run = await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ stage: 'clean', params }),
+      body: JSON.stringify({ stage, params }),
     });
     pollRun(run.id);
   } catch (error) {
     alert(`run failed to start: ${error.message}`);
-    renderRail();
+    refreshRail();
+  }
+}
+
+// ALIGN helpers (P1-3). Errors land inline on the card, not in an alert — the
+// server's validation messages are the useful part.
+function alignError(message) {
+  const el = document.getElementById('align-err');
+  if (el) {
+    el.style.display = 'block';
+    el.textContent = message;
+  }
+}
+
+async function putCorrections(corrections) {
+  if (!currentSession || !corrections) return;
+  try {
+    await railJSON(`/sessions/${encodeURIComponent(currentSession)}/pose-corrections`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(corrections),
+    });
+    await fetchInstalledCorrections();
+    refreshRail();
+  } catch (error) {
+    alignError(error.message);
+  }
+}
+
+async function deleteCorrections() {
+  if (!currentSession) return;
+  try {
+    await railJSON(`/sessions/${encodeURIComponent(currentSession)}/pose-corrections`, {
+      method: 'DELETE',
+    });
+    refreshRail();
+  } catch (error) {
+    alignError(error.message);
+  }
+}
+
+async function installCorrections(file) {
+  if (!file || !currentSession) return;
+  try {
+    const corrections = JSON.parse(await file.text());
+    await putCorrections(corrections);
+  } catch (error) {
+    alignError(`not valid JSON: ${error.message}`);
+  }
+}
+
+async function fetchInstalledCorrections() {
+  if (!currentSession) return;
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/pose-corrections`);
+    // Only overwrite the held copy on a successful read: after "view raw" the
+    // GET 404s, and clobbering the held JSON here would defeat restore (found
+    // by the P1 browser verification — restore never reappeared).
+    if (res.ok) heldCorrections = await res.json();
+  } catch {
+    // keep whatever is held
   }
 }
 
@@ -1156,7 +1328,18 @@ function pollRun(runId) {
 setInterval(() => {
   if (railOpen && currentSession && !railPollTimer) void refreshRail();
 }, 4000);
+setInterval(() => {
+  if (currentSession) void refreshTrimBadge();
+}, 8000);
 
+
+const advancedToggle = document.getElementById('advanced-toggle');
+const advancedConnect = document.getElementById('advanced-connect');
+advancedToggle.addEventListener('click', () => {
+  const showing = advancedConnect.style.display !== 'none';
+  advancedConnect.style.display = showing ? 'none' : 'inline';
+  advancedToggle.classList.toggle('active', !showing);
+});
 
 connect(sessionInput.value.trim());
 });
@@ -1222,8 +1405,9 @@ function renderSessions(sessions, nowMs) {
   const rest = sessions.filter((s) => !isLive(s)).sort(bySeen);
   sessionList.replaceChildren(
     ...[...live, ...rest].map((s) => {
-      const item = document.createElement('button');
+      const item = document.createElement('div');
       item.className = 'session-item' + (s.sessionId === currentSession ? ' current' : '');
+      item.style.cursor = 'pointer';
       const name = document.createElement('span');
       name.className = 'name';
       name.textContent = s.sessionId;
@@ -1238,6 +1422,21 @@ function renderSessions(sessions, nowMs) {
       }
       meta.append(`${compactPts(s.totalPoints)} pts`);
       item.append(name, meta);
+      if (isLive(s)) {
+        const finalize = document.createElement('button');
+        finalize.className = 'finalize';
+        finalize.textContent = 'finalize';
+        finalize.title = 'mark this session closed (finalize the capture)';
+        finalize.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (!confirm(`Finalize ${s.sessionId}? It is marked closed; its data is untouched.`)) return;
+          fetch(`/sessions/${encodeURIComponent(s.sessionId)}/finalize`, { method: 'POST' })
+            .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+            .then(() => refreshSessions())
+            .catch((err) => alert(`finalize failed: ${err.message}`));
+        });
+        item.append(finalize);
+      }
       item.addEventListener('click', () => {
         if (s.sessionId === currentSession) return;
         firstData = true; // recenter onto the new session's bounds
@@ -1277,12 +1476,36 @@ const tlClearTrim = document.getElementById('tl-clear-trim');
 let trimStartSeq = undefined;
 let trimEndSeq = undefined;
 
+const tlTrimRegion = document.getElementById('tl-trim-region');
+
 function updateTrimInfo() {
   if (trimStartSeq === undefined && trimEndSeq === undefined) {
     tlTrimInfo.textContent = '';
+    tlTrimRegion.style.display = 'none';
     return;
   }
   tlTrimInfo.textContent = `trim ${trimStartSeq ?? 'start'}..${trimEndSeq ?? 'end'}`;
+  // shaded region on the scrub slider between the trim handles: map the trim
+  // sequences to slider fractions via the loaded batch list (sorted by seq).
+  const n = timelineBatches.length;
+  if (n > 1) {
+    const fracOf = (seq) => {
+      if (seq === undefined) return null;
+      let lo = 0, hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (timelineBatches[mid].sequence < seq) lo = mid + 1; else hi = mid;
+      }
+      return lo / (n - 1);
+    };
+    const startFrac = fracOf(trimStartSeq) ?? 0;
+    const endFrac = fracOf(trimEndSeq) ?? 1;
+    tlTrimRegion.style.display = 'block';
+    tlTrimRegion.style.left = `${100 * Math.min(startFrac, endFrac)}%`;
+    tlTrimRegion.style.width = `${100 * Math.abs(endFrac - startFrac)}%`;
+  } else {
+    tlTrimRegion.style.display = 'none';
+  }
 }
 
 function setTimelinePlaying(playing) {
@@ -1493,6 +1716,13 @@ tlSetEnd.addEventListener('click', () => {
 });
 tlApplyTrim.addEventListener('click', async () => {
   if (!currentSession) return;
+  if (
+    !confirm(
+      `Apply trim ${trimStartSeq ?? 'start'}..${trimEndSeq ?? 'end'}? The fused chunks rebuild ` +
+        `for this range; the lossless log is never modified.`,
+    )
+  )
+    return;
   tlInfo.textContent = 'trimming…';
   try {
     const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, {
@@ -1508,12 +1738,14 @@ tlApplyTrim.addEventListener('click', async () => {
       return;
     }
     clearTimelineData();
+    void refreshTrimBadge();
   } catch (err) {
     tlInfo.textContent = `trim error: ${err.message}`;
   }
 });
 tlClearTrim.addEventListener('click', async () => {
   if (!currentSession) return;
+  if (!confirm('Clear the trim and rebuild the full session?')) return;
   tlInfo.textContent = 'clearing trim…';
   try {
     const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, { method: 'DELETE' });
@@ -1632,6 +1864,7 @@ async function refreshRail() {
     railCards.innerHTML = `<div class="hint">runs unavailable: ${escapeHtml(error.message)}</div>`;
     return;
   }
+  await fetchInstalledCorrections();
   const unchanged = JSON.stringify(runs) === JSON.stringify(railRuns);
   railRuns = runs;
   if (unchanged && railCards.querySelector('.stage-card')) return; // never steal input focus
@@ -1647,11 +1880,49 @@ function renderRail() {
   for (const stage of stagesRegistry) {
     if (stage.id === 'trim') cards.push(renderTrimCard(stage));
     else if (stage.id === 'align') cards.push(renderAlignCard(stage));
-    else if (stage.kind === 'job') cards.push(renderCleanCard(stage));
+    else if (stage.id === 'clean') cards.push(renderCleanCard(stage));
+    else if (stage.kind === 'job') cards.push(renderJobCard(stage));
   }
   railCards.innerHTML = cards.join('');
-  wireCleanCard();
+  wireStageCards();
 }
+
+// HUD trim badge (P1-4): the trim state visible outside timeline mode. The
+// rail's virtual trim-current run is fetched on session switch and after every
+// trim change; the HUD row and the timeline region both read it.
+const trimBadge = document.getElementById('s-trim');
+let sessionTrim = null;
+async function refreshTrimBadge() {
+  if (!currentSession) {
+    trimBadge.textContent = '—';
+    return;
+  }
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`);
+    sessionTrim = res.ok ? await res.json() : null;
+  } catch {
+    sessionTrim = null;
+  }
+  trimBadge.textContent = sessionTrim
+    ? `seq ${sessionTrim.min_sequence ?? 'start'}..${sessionTrim.max_sequence ?? 'end'} ✕`
+    : '—';
+  trimBadge.style.color = sessionTrim ? '#8fb7ff' : '';
+  trimBadge.style.cursor = sessionTrim ? 'pointer' : '';
+  trimBadge.title = sessionTrim ? 'clear the trim and rebuild the full session' : '';
+}
+
+// One-click undo (P1-4): the badge itself clears the trim — no timeline trip.
+trimBadge.addEventListener('click', async () => {
+  if (!currentSession || !sessionTrim) return;
+  if (!confirm('Clear the trim and rebuild the full session?')) return;
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, { method: 'DELETE' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    await refreshTrimBadge();
+  } catch (err) {
+    alert(`clear trim failed: ${err.message}`);
+  }
+});
 
 function runsFor(stageId) {
   return railRuns.filter((r) => r.stage === stageId);
@@ -1677,15 +1948,36 @@ function renderTrimCard(stage) {
   </div>`;
 }
 
+// The alignment sidecar's corrections JSON, held client-side after install so
+// "view raw" (uninstall, confirm) can restore them without a re-upload.
+let heldCorrections = null;
+
 function renderAlignCard(stage) {
   const run = runsFor('align')[0];
-  const body = run
-    ? 'pose corrections installed'
+  const installed = Boolean(run) || heldCorrections !== null;
+  const statusLine = run
+    ? `${escapeHtml(String(run.summary?.note ?? 'corrections installed'))}`
     : '<span class="empty">no corrections — raw poses</span>';
+  const correctionsMeta = heldCorrections
+    ? `${heldCorrections.poses.length} poses · ${escapeHtml(heldCorrections.generated_at ?? '?')}`
+    : '';
+  const actions = heldCorrections
+    ? `<div class="param-row">
+        <button id="align-restore" class="primary" title="re-install the held corrections JSON and rebuild">restore</button>
+        <button id="align-remove" title="uninstall corrections and rebuild from raw poses">view raw</button>
+      </div>`
+    : `<div class="param-row">
+        <label class="corrections-file" for="align-file" title="install the alignment sidecar's corrections JSON (PUT /pose-corrections)">install corrections JSON…</label>
+        <input type="file" id="align-file" accept="application/json,.json" style="width:170px" />
+      </div>`;
   return `<div class="stage-card" id="card-align">
     <div class="card-head"><span class="num-badge">${stage.order}</span>
       <span class="card-title">${stage.label}</span>${ribbonHtml(run)}</div>
-    <div class="body">${body}</div>
+    <div class="body">${statusLine}
+      ${correctionsMeta ? `<div class="body">${correctionsMeta}</div>` : ''}
+      ${actions}
+      <div class="err" id="align-err" style="display:none"></div>
+    </div>
   </div>`;
 }
 
@@ -1752,13 +2044,59 @@ function renderCleanBars(summary) {
     <div class="body">removed ${summary.removed_pct}% of ${compactPts(Number(summary.total_voxels) || 0)} voxels</div>`;
 }
 
-function wireCleanCard() {
+function renderJobCard(stage) {
+  const runs = runsFor(stage.id);
+  const activeRun = runs.find((r) => r.status === 'running' || r.status === 'queued');
+  const last = runs.find((r) => r.status === 'done') || runs.find((r) => r.status === 'failed') || null;
+  const failedRun = runs.find((r) => r.status === 'failed');
+  const artifacts = runs
+    .filter((r) => r.status === 'done' && r.summary && r.summary.file)
+    .map(
+      (r) => `<div class="run-item"><span class="meta">${compactPts(Number(r.summary.bytes) || 0)} B${
+        r.summary.vertices ? ` · ${compactPts(Number(r.summary.vertices))} vertices` : ''
+      }</span><a class="download" href="/exports/${encodeURIComponent(r.summary.file)}" download>download PLY</a>
+        <button data-run-view="${r.id}" title="delete this run and its file">✕</button></div>`,
+    )
+    .join('');
+  const err = failedRun && failedRun.error ? `<div class="err">${escapeHtml(failedRun.error)}</div>` : '';
+  return `<div class="stage-card" id="card-${stage.id}">
+    <div class="card-head"><span class="num-badge">${stage.order}</span>
+      <span class="card-title">${stage.label}</span>${ribbonHtml(activeRun || last)}</div>
+    <div class="body">
+      <div class="param-row"><button id="${stage.id}-run" class="primary">${activeRun ? 'exporting…' : 'export PLY'}</button></div>
+      ${artifacts ? `<div class="run-list">${artifacts}</div>` : ''}
+      ${!runs.length ? `<div class="empty">nothing exported yet</div>` : ''}
+      ${err}
+    </div>
+  </div>`;
+}
+
+function wireStageCards() {
   const trimBtn = document.getElementById('trim-open-timeline');
   if (trimBtn) trimBtn.addEventListener('click', () => document.getElementById('timeline-toggle').click());
+  // ALIGN (P1-3): install / view raw / restore.
+  const alignFile = document.getElementById('align-file');
+  if (alignFile) {
+    alignFile.addEventListener('change', () => void installCorrections(alignFile.files?.[0]));
+  }
+  const alignRestore = document.getElementById('align-restore');
+  if (alignRestore) alignRestore.addEventListener('click', () => void putCorrections(heldCorrections));
+  const alignRemove = document.getElementById('align-remove');
+  if (alignRemove) {
+    alignRemove.addEventListener('click', () => {
+      if (!confirm('View raw? The corrections are uninstalled and the session rebuilds; restore puts them back.')) return;
+      void deleteCorrections();
+    });
+  }
+  // EXPORT (P1-7) and any future param-less job stage.
+  for (const btn of railCards.querySelectorAll('button[id$="-run"]')) {
+    if (btn.id === 'clean-run') continue; // the clean card wires its own
+    btn.addEventListener('click', () => void startStageRun(btn.id.replace('-run', ''), {}));
+  }
   const runBtn = document.getElementById('clean-run');
   const layerBtn = document.getElementById('clean-layer');
   if (runBtn) {
-    runBtn.addEventListener('click', () => void startCleanRun());
+    runBtn.addEventListener('click', () => void startStageRun('clean', readCleanParams()));
   }
   if (layerBtn) {
     layerBtn.addEventListener('click', () => {
@@ -1778,24 +2116,88 @@ function wireCleanCard() {
   }
 }
 
-async function startCleanRun() {
-  if (!currentSession) return;
+function readCleanParams() {
   const params = {};
   for (const input of railCards.querySelectorAll('input[id^="clean-param-"]')) {
     params[input.id.replace('clean-param-', '')] = Number(input.value);
   }
-  const runBtn = document.getElementById('clean-run');
+  return params;
+}
+
+async function startStageRun(stage, params) {
+  if (!currentSession) return;
+  const runBtn = document.getElementById(`${stage}-run`);
   if (runBtn) runBtn.disabled = true;
   try {
     const run = await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ stage: 'clean', params }),
+      body: JSON.stringify({ stage, params }),
     });
     pollRun(run.id);
   } catch (error) {
     alert(`run failed to start: ${error.message}`);
-    renderRail();
+    refreshRail();
+  }
+}
+
+// ALIGN helpers (P1-3). Errors land inline on the card, not in an alert — the
+// server's validation messages are the useful part.
+function alignError(message) {
+  const el = document.getElementById('align-err');
+  if (el) {
+    el.style.display = 'block';
+    el.textContent = message;
+  }
+}
+
+async function putCorrections(corrections) {
+  if (!currentSession || !corrections) return;
+  try {
+    await railJSON(`/sessions/${encodeURIComponent(currentSession)}/pose-corrections`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(corrections),
+    });
+    await fetchInstalledCorrections();
+    refreshRail();
+  } catch (error) {
+    alignError(error.message);
+  }
+}
+
+async function deleteCorrections() {
+  if (!currentSession) return;
+  try {
+    await railJSON(`/sessions/${encodeURIComponent(currentSession)}/pose-corrections`, {
+      method: 'DELETE',
+    });
+    refreshRail();
+  } catch (error) {
+    alignError(error.message);
+  }
+}
+
+async function installCorrections(file) {
+  if (!file || !currentSession) return;
+  try {
+    const corrections = JSON.parse(await file.text());
+    await putCorrections(corrections);
+  } catch (error) {
+    alignError(`not valid JSON: ${error.message}`);
+  }
+}
+
+async function fetchInstalledCorrections() {
+  if (!currentSession) return;
+  try {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/pose-corrections`);
+    // Only overwrite the held copy on a successful read: after "view raw" the
+    // GET 404s, and clobbering the held JSON here would defeat restore (found
+    // by the P1 browser verification — restore never reappeared).
+    if (res.ok) heldCorrections = await res.json();
+  } catch {
+    // keep whatever is held
   }
 }
 
@@ -1825,6 +2227,17 @@ function pollRun(runId) {
 setInterval(() => {
   if (railOpen && currentSession && !railPollTimer) void refreshRail();
 }, 4000);
+setInterval(() => {
+  if (currentSession) void refreshTrimBadge();
+}, 8000);
 
+
+const advancedToggle = document.getElementById('advanced-toggle');
+const advancedConnect = document.getElementById('advanced-connect');
+advancedToggle.addEventListener('click', () => {
+  const showing = advancedConnect.style.display !== 'none';
+  advancedConnect.style.display = showing ? 'none' : 'inline';
+  advancedToggle.classList.toggle('active', !showing);
+});
 
 connect(sessionInput.value.trim());

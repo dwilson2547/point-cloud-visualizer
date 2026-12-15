@@ -266,6 +266,51 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ stages: stageRegistry() }));
     return;
   }
+  // Finalize (P1-6): mark a live session closed from the UI — the same
+  // semantics as the raw-capture close path (drain happens naturally: HTTP is
+  // fire-and-forget after this).
+  const finalizeMatch = url.pathname.match(/^\/sessions\/([^/]+)\/finalize$/);
+  if (finalizeMatch && req.method === 'POST') {
+    const sessionId = decodeURIComponent(finalizeMatch[1]);
+    try {
+      const session = sessionStore.markClosed(sessionId);
+      runStorageOperation('persist closed session', () => {
+        chunkStore.flushSession(sessionId);
+        chunkStore.syncSession(session);
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ closed: sessionId }));
+    } catch (error) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: (error as Error).message }));
+    }
+    return;
+  }
+  // Export artifacts (P1-7): download a PLY an export run produced.
+  const exportDownloadMatch = url.pathname.match(/^\/exports\/([A-Za-z0-9._-]+)$/);
+  if (exportDownloadMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+    const fileName = exportDownloadMatch[1];
+    const filePath = path.join(path.resolve(process.env.DATA_DIR ?? 'data'), 'exports', fileName);
+    if (
+      filePath === path.join(path.resolve(process.env.DATA_DIR ?? 'data'), 'exports', fileName) &&
+      fs.existsSync(filePath) &&
+      fs.statSync(filePath).isFile()
+    ) {
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': fs.statSync(filePath).size,
+        'content-disposition': `attachment; filename="${fileName}"`,
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+    res.writeHead(404).end('Not found');
+    return;
+  }
   const runsListMatch = url.pathname.match(/^\/sessions\/([^/]+)\/runs$/);
   if (runsListMatch) {
     const sessionId = decodeURIComponent(runsListMatch[1]);

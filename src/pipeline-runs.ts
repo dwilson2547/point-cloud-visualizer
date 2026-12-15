@@ -75,6 +75,16 @@ export const STAGES: StageSpec[] = [
       },
     ],
   },
+  {
+    // P1-7: PLY export of the current fused state (trim and pose corrections
+    // are honored — the script reads the same artifacts the server serves).
+    id: 'export',
+    order: 7,
+    label: 'EXPORT',
+    description: 'PLY export of the fused session (voxel centroids, post trim/corrections)',
+    kind: 'job',
+    params: [],
+  },
 ];
 
 const VIRTUAL_STAGES: StageSpec[] = [
@@ -248,7 +258,13 @@ export class PipelineRuns {
     const dir = this.runDir(sessionId);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(this.runPath(sessionId, runId), JSON.stringify(run, null, 2));
-    this.spawnClean(sessionId, run);
+    if (stageId === 'clean') {
+      this.spawnClean(sessionId, run);
+    } else if (stageId === 'export') {
+      this.spawnExport(sessionId, run);
+    } else {
+      this.finish(sessionId, run, 'failed', { error: `stage '${stageId}' has no runner` });
+    }
     return run;
   }
 
@@ -316,6 +332,62 @@ export class PipelineRuns {
     });
   }
 
+  // P1-7: PLY export. Reuses the clean script's traversal with permissive
+  // keep-rules (min_hits 1, no shot-through drop) so the export is the current
+  // fused state — the same voxels the viewer shows — as voxel centroids,
+  // honoring trim and pose corrections. Artifact is unique per run, so the
+  // generic delete path removes it cleanly.
+  private spawnExport(sessionId: string, run: PipelineRun): void {
+    const exportsDir = path.join(this.dataDir, 'exports');
+    fs.mkdirSync(exportsDir, { recursive: true });
+    const fileName = `${this.safe(sessionId)}-${run.id}.ply`;
+    const plyPath = path.join(exportsDir, fileName);
+    const args = [
+      'scripts/clean-session-rays.py',
+      '--session-id',
+      sessionId,
+      '--data-dir',
+      this.dataDir,
+      '--voxel-size',
+      String(FUSE_VOXEL_SIZE),
+      '--min-hits',
+      '1',
+      '--max-pass-ratio',
+      '1e9',
+      '--out-ply',
+      plyPath,
+    ];
+    const child = spawn('python3', args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString();
+      if (stdout.length > 64_000) stdout = stdout.slice(-32_000);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString();
+      if (stderr.length > 64_000) stderr = stderr.slice(-32_000);
+    });
+    child.on('error', (error: Error) => this.finish(sessionId, run, 'failed', { error: error.message }));
+    child.on('close', (code: number | null) => {
+      if (code === 0 && fs.existsSync(plyPath)) {
+        const verticesMatch = stdout.match(/([\d,]+) vertices/);
+        this.finish(sessionId, run, 'done', {
+          artifact: plyPath,
+          summary: {
+            bytes: fs.statSync(plyPath).size,
+            vertices: verticesMatch ? Number(verticesMatch[1].replace(/,/g, '')) : undefined,
+            file: fileName,
+          },
+        });
+      } else {
+        this.finish(sessionId, run, 'failed', {
+          error: stderr.trim() || stdout.trim() || `export exited with code ${code}`,
+        });
+      }
+    });
+  }
+
   private finish(
     sessionId: string,
     run: PipelineRun,
@@ -355,11 +427,13 @@ export class PipelineRuns {
     fs.unlinkSync(p);
     const summaryPath = path.join(dir, `${runId}.summary.json`);
     if (fs.existsSync(summaryPath)) fs.unlinkSync(summaryPath);
-    // The mask artifact is shared per session; removing the latest clean run's
-    // mask is the honest undo (the durable log was never touched).
-    const remainingClean = this.listJobRuns('clean', sessionId);
-    if (run.artifact && fs.existsSync(run.artifact) && remainingClean.length === 0) {
-      fs.unlinkSync(run.artifact);
+    // Artifacts: the clean mask is shared per session (remove only with the
+    // last clean run — the honest undo, the durable log was never touched);
+    // an export's PLY is unique per run and always removed with it.
+    const sameStage = this.listJobRuns(run.stage, sessionId);
+    if (run.artifact && fs.existsSync(run.artifact)) {
+      const sharedWithSibling = sameStage.some((r) => r.artifact === run.artifact);
+      if (!sharedWithSibling) fs.unlinkSync(run.artifact);
     }
     return true;
   }

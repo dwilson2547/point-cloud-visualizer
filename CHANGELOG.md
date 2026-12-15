@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.9.17] — 2026-12-15
+
+### Pipeline studio P1s: ALIGN actionable, trim UX, finalize, PLY export
+
+- **ALIGN (P1-3)**: the card installs the alignment sidecar's corrections JSON
+  (file picker → PUT, server validation errors inline on the card), offers
+  "view raw" (uninstall + rebuild, confirm) with a client-held copy for
+  one-click "restore" — the held JSON survives the uninstall GET-404 (a bug
+  the browser verification caught: refreshRail clobbered it).
+- **Trim UX (P1-4)**: shaded trim region on the scrub slider, apply/clear
+  confirmations, and a HUD trim badge that is also the one-click undo (click →
+  confirm → clear + rebuild).
+- **Session input (P1-5)**: the free-text session_id connect field is demoted
+  behind an "advanced" toggle; the sidebar is the connect path.
+- **Finalize (P1-6)**: live session rows get a finalize button;
+  `POST /sessions/:id/finalize` marks closed with the raw-capture close
+  semantics.
+- **Export (P1-7)**: an EXPORT stage (job) produces a downloadable PLY of the
+  fused session (voxel centroids, honoring trim and corrections) via the clean
+  script's traversal; `GET /exports/:file` serves artifacts with a
+  traversal-refusing route; deleting the run deletes its file.
+- Browser verification kept at `scripts/verify-pipeline-rail-p1.mjs` and
+  `scripts/verify-pipeline-finalize.mjs`; HTTP-level lifecycle in
+  `test/pipeline-runs.test.ts` (export + finalize coverage). Suite 71/0.
+
 ## [0.9.16] — 2026-12-15
 
 ### Pipeline studio P0s: stage-run model + the CLEAN run-and-tune loop

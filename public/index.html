@@ -118,6 +118,11 @@
       .stage-card .bar-labels div { flex: 1; text-align: center; color: #6b7891; font-size: 10px; }
       .stage-card .empty { color: #6b7891; font-style: italic; }
       #pipeline-rail .hint { color: #6b7891; font-size: 12px; padding: 6px 2px; }
+      .session-item .finalize { margin-left: auto; background: #1b2740; border: 1px solid #2a3550;
+        color: #9aa7bd; border-radius: 4px; padding: 1px 6px; font-size: 11px; cursor: pointer; }
+      .session-item .finalize:hover { background: #24345a; color: #e6edf7; }
+      .stage-card a.download { color: #8fb7ff; }
+      .stage-card .corrections-file { font-size: 11px; }
     </style>
     <script type="importmap">
       { "imports": { "three": "./vendor/three.module.js" } }
@@ -135,11 +140,15 @@
       <div class="row"><span class="k">seq</span><span class="v" id="s-seq">—</span></div>
       <div class="row"><span class="k">base rx</span><span class="v" id="s-base">0 MB</span></div>
       <div class="row"><span class="k">frame</span><span class="v" id="s-frame">0</span></div>
+      <div class="row"><span class="k">trim</span><span class="v" id="s-trim">—</span></div>
     </div>
     <div id="controls">
-      <label for="session">session_id</label>
-      <input id="session" placeholder="session id" />
-      <button id="connect">connect</button>
+      <button id="advanced-toggle" title="show the manual session-id connect field">advanced</button>
+      <span id="advanced-connect" style="display:none">
+        <label for="session">session_id</label>
+        <input id="session" placeholder="session id" />
+        <button id="connect">connect</button>
+      </span>
       <button id="recenter">recenter</button>
       <button id="nav-mode" title="toggle orbit / WASD walk camera (WASD + Space/E up, C/Q down, Shift to boost)">orbit</button>
       <span class="sep"></span>
@@ -172,7 +181,10 @@
       <button id="tl-play">play</button>
       <button id="tl-prev" title="previous batch">&lt;</button>
       <button id="tl-next" title="next batch">&gt;</button>
-      <input id="tl-slider" type="range" min="0" max="0" value="0" />
+      <span id="tl-slider-wrap" style="position:relative;flex:1;display:inline-flex;align-items:center">
+        <span id="tl-trim-region" style="position:absolute;top:0;bottom:0;background:rgba(75,109,179,0.28);border-left:1px solid #4a6db3;border-right:1px solid #4a6db3;pointer-events:none;display:none"></span>
+        <input id="tl-slider" type="range" min="0" max="0" value="0" style="flex:1;position:relative" />
+      </span>
       <span id="tl-info">0 / 0</span>
       <button id="tl-set-start" title="mark current batch as trim start">set start</button>
       <button id="tl-set-end" title="mark current batch as trim end">set end</button>
