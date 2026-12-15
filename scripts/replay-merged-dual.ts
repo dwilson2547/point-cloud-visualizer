@@ -41,7 +41,8 @@ import {
   type ExtrinsicMatrix,
 } from '../src/dual-head-extrinsics.js';
 import type { LaserCalibration } from '../src/vlp32-calibration.js';
-import { RAW_FRAME_KIND_PACKET } from '../src/protocol.js';
+import { RAW_FRAME_KIND_PACKET, RAW_FRAME_KIND_IMU, IMU_RECORD_BYTES } from '../src/protocol.js';
+import { DeskewWorker } from '../src/deskew-worker.js';
 
 export interface MergedReplayOptions {
   journalAPath: string;
@@ -61,6 +62,16 @@ export interface MergedReplayOptions {
   // Test hook: skip publishing (compute-only; still runs the worker and
   // returns the trajectory).
   noPublish?: boolean;
+  // Per-sensor gyro deskew (docs/dual-vlp16-head.md: "merged fusion needs
+  // pairing + per-sensor deskew, not common time"). The IMU records come from
+  // a tagged journal (default: A's — its forwarder declares the imu stream);
+  // each sensor's cloud is deskewed in its own frame against that one gyro
+  // stream with its own measured sensor->IMU clock offset, THEN B is
+  // transformed into A's frame, THEN the merged cloud is registered (with
+  // KISS-ICP's internal deskew disabled — the clouds are already corrected).
+  imuJournalPath?: string;
+  deskewOffsetAUs?: number;
+  deskewOffsetBUs?: number;
 }
 
 export interface MergedReplayResult {
@@ -75,6 +86,8 @@ export interface MergedReplayResult {
   totalRotationDeg: number;
   wallSeconds: number;
   trajectory: TrajectorySample[];
+  deskewAppliedA: number;
+  deskewAppliedB: number;
 }
 
 export interface TrajectorySample {
@@ -172,6 +185,26 @@ function collectSpins(
   return { spins, calibration, odometry };
 }
 
+// Collect the IMU payload frames (tagged kind 0x02) from a journal over the
+// absolute wall window, keeping each blob's wall stamp so the deskew feed can
+// pace with the spins (the worker's gyro buffer trims its oldest records; a
+// feed that runs ahead of the spins would trim away coverage for later spins).
+function collectImuFrames(
+  journal: ReturnType<typeof readRawJournal>,
+  startUs: number,
+  endUs: number,
+): { wallUs: number; payload: Buffer }[] {
+  if (!journal.header.tagged) return [];
+  const frames: { wallUs: number; payload: Buffer }[] = [];
+  for (const frame of journal.frames) {
+    if (frame.wallUs > endUs) break;
+    if (frame.wallUs < startUs) continue;
+    if (frame.payload.byteLength === 0 || frame.payload[0] !== RAW_FRAME_KIND_IMU) continue;
+    frames.push({ wallUs: frame.wallUs, payload: frame.payload.subarray(1) });
+  }
+  return frames;
+}
+
 // Two-pointer pairing on wall-clock intervals: each A spin takes the B spin
 // with the largest temporal overlap; each B spin is used at most once. A B spin
 // with no overlap is skipped (the rig's two spins start within ~100 ms of each
@@ -212,21 +245,23 @@ export function pairSpins(a: TimedSpin[], b: TimedSpin[]): { a: TimedSpin; b: Ti
 function mergePair(
   pair: { a: TimedSpin; b: TimedSpin | null },
   x: ExtrinsicMatrix,
+  aPoints: Float64Array,
+  bPoints: Float64Array | null,
 ): { points: Float64Array; timestamps: Float64Array; durationUs: number; hasB: boolean } {
   const { a, b } = pair;
   const winStartUs = b ? Math.min(a.wallStartUs, b.wallStartUs) : a.wallStartUs;
   const winEndUs = b ? Math.max(a.wallEndUs, b.wallEndUs) : a.wallEndUs;
   const spanUs = Math.max(1, winEndUs - winStartUs);
-  const nA = a.spin.points.length / 3;
-  const nB = b ? b.spin.points.length / 3 : 0;
+  const nA = aPoints.length / 3;
+  const nB = bPoints ? bPoints.length / 3 : 0;
   const points = new Float64Array((nA + nB) * 3);
   const timestamps = new Float64Array(nA + nB);
-  points.set(a.spin.points, 0);
+  points.set(aPoints, 0);
   for (let i = 0; i < nA; i += 1) {
     timestamps[i] = (a.wallStartUs + a.spin.timestamps[i] * a.spin.durationUs - winStartUs) / spanUs;
   }
-  if (b) {
-    transformInto(x, b.spin.points, points, nA * 3);
+  if (b && bPoints) {
+    transformInto(x, bPoints, points, nA * 3);
     for (let i = 0; i < nB; i += 1) {
       timestamps[nA + i] =
         (b.wallStartUs + b.spin.timestamps[i] * b.spin.durationUs - winStartUs) / spanUs;
@@ -263,7 +298,38 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
     min_range?: number;
     max_range?: number;
     voxel_size?: number;
+    imu_deskew?: { yaw_axis?: string; sign?: number; offset_us?: number; bias_tau_ms?: number };
   };
+
+  // Per-sensor gyro deskew against the shared IMU stream (A's journal's
+  // tagged frames). Enabled by passing offsets; A's journal's recorded
+  // imu_deskew config supplies the yaw axis/sign/bias defaults.
+  const imuJournalPath = options.imuJournalPath ?? options.journalAPath;
+  const deskewImuFrames =
+    options.deskewOffsetAUs !== undefined || options.deskewOffsetBUs !== undefined
+      ? collectImuFrames(readRawJournal(imuJournalPath), windowStartUs, windowEndUs)
+      : [];
+  const deskewEnabled = deskewImuFrames.length > 0 && options.deskewOffsetAUs !== undefined;
+  if ((options.deskewOffsetAUs !== undefined || options.deskewOffsetBUs !== undefined) && !deskewEnabled) {
+    throw new Error(
+      `--deskew-offset-a-us is required with deskew (B's offset alone cannot enable it); ` +
+        `got ${deskewImuFrames.length} IMU frames from ${imuJournalPath}`,
+    );
+  }
+  const offsetA = options.deskewOffsetAUs ?? odometry.imu_deskew?.offset_us;
+  const offsetB = options.deskewOffsetBUs;
+  const deskewWorker = deskewEnabled
+    ? new DeskewWorker({
+        cwd: path.resolve('clients/kiss-icp'),
+        python: process.env.ODOM_WORKER_PYTHON ?? 'clients/kiss-icp/.venv/bin/python',
+        yawAxis: (odometry.imu_deskew?.yaw_axis as 'x' | 'y' | 'z' | undefined) ?? 'z',
+        sign: odometry.imu_deskew?.sign ?? 1,
+        offsetUs: offsetA,
+        biasTauMs: odometry.imu_deskew?.bias_tau_ms,
+      })
+    : null;
+  if (deskewWorker) await deskewWorker.ready();
+
   const worker = new OdomWorker(
     [process.env.ODOM_WORKER_PYTHON ?? 'clients/kiss-icp/.venv/bin/python', '-m', 'pcv_kiss_icp.odom_worker'],
     {
@@ -271,6 +337,9 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
       minRange: options.minRange ?? odometry.min_range ?? 0.5,
       maxRange: options.maxRange ?? odometry.max_range ?? 100.0,
       voxelSize: options.voxelSize ?? odometry.voxel_size,
+      // The merged clouds are already gyro-deskewed per sensor; leaving
+      // KISS-ICP's internal deskew on would double-correct the timestamps.
+      ...(deskewEnabled ? { noKissDeskew: true } : {}),
     },
   );
   await worker.ready();
@@ -329,6 +398,9 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   let aOnly = 0;
   let pointsA = 0;
   let pointsB = 0;
+  let deskewAppliedA = 0;
+  let deskewAppliedB = 0;
+  let imuFeedIndex = 0;
   let prev: { xyz: [number, number, number]; q: [number, number, number, number] } | null = null;
   let pathLengthM = 0;
   let totalRotationDeg = 0;
@@ -336,7 +408,42 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
 
   try {
     for (const pair of pairs) {
-      const mergedSpin = mergePair(pair, x);
+      // Pace the gyro feed with the spins: records up to the pair's wall end
+      // (the buffer trims oldest, so a full-upfront feed loses early coverage).
+      if (deskewWorker) {
+        while (imuFeedIndex < deskewImuFrames.length && deskewImuFrames[imuFeedIndex].wallUs <= pair.a.wallEndUs) {
+          deskewWorker.sendImu(deskewImuFrames[imuFeedIndex].payload);
+          imuFeedIndex += 1;
+        }
+      }
+      // Per-sensor deskew (each in its own frame, own clock offset), then the
+      // frozen X_AB maps B's deskewed cloud into A's frame — deskew keeps the
+      // points in B's spin-START frame, so the static extrinsic composes.
+      let aPoints: Float64Array = pair.a.spin.points;
+      let bPoints: Float64Array | null = pair.b ? pair.b.spin.points : null;
+      if (deskewWorker && offsetA !== undefined) {
+        const result = await deskewWorker.deskew(aPoints, pair.a.spin.timestamps, {
+          t0Us: pair.a.spin.timestampUs,
+          durationUs: pair.a.spin.durationUs,
+          offsetUs: offsetA,
+        });
+        if (result.applied) {
+          aPoints = Float64Array.from(result.points);
+          deskewAppliedA += 1;
+        }
+      }
+      if (deskewWorker && pair.b && offsetB !== undefined) {
+        const result = await deskewWorker.deskew(bPoints!, pair.b.spin.timestamps, {
+          t0Us: pair.b.spin.timestampUs,
+          durationUs: pair.b.spin.durationUs,
+          offsetUs: offsetB,
+        });
+        if (result.applied) {
+          bPoints = Float64Array.from(result.points);
+          deskewAppliedB += 1;
+        }
+      }
+      const mergedSpin = mergePair(pair, x, aPoints, bPoints);
       const nA = pair.a.spin.points.length / 3;
       pointsA += nA;
       if (mergedSpin.hasB) {
@@ -408,6 +515,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   } catch (error) {
     lastError = error instanceof Error ? error : new Error(String(error));
   } finally {
+    deskewWorker?.close();
     worker.close();
     if (ws && ws.readyState === WebSocket.OPEN) {
       // Drain: a full replay can buffer hundreds of MB on the socket (spin
@@ -472,6 +580,8 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
     totalRotationDeg,
     wallSeconds: (Date.now() - started) / 1000,
     trajectory,
+    deskewAppliedA,
+    deskewAppliedB,
   };
 }
 
@@ -496,6 +606,9 @@ function parseArgs(argv: string[]): MergedReplayOptions {
     skipSeconds: values.get('--skip-seconds') ? Number(values.get('--skip-seconds')) : undefined,
     maxSeconds: values.get('--max-seconds') ? Number(values.get('--max-seconds')) : undefined,
     trajectoryOut: values.get('--trajectory-out'),
+    imuJournalPath: values.get('--imu-journal'),
+    ...(values.get('--deskew-offset-a-us') ? { deskewOffsetAUs: Number(values.get('--deskew-offset-a-us')) } : {}),
+    ...(values.get('--deskew-offset-b-us') ? { deskewOffsetBUs: Number(values.get('--deskew-offset-b-us')) } : {}),
     ...(values.get('--extrinsic-json')
       ? { extrinsic: loadExtrinsics(values.get('--extrinsic-json')!) }
       : {}),
@@ -508,10 +621,14 @@ if (process.argv[1] && path.resolve(process.argv[1]).endsWith(path.join('scripts
   if (!fs.existsSync(options.journalBPath)) throw new Error(`no journal at ${options.journalBPath}`);
   replayMergedDual(options)
     .then((result) => {
+      const deskew =
+        result.deskewAppliedA || result.deskewAppliedB
+          ? `, deskew A ${result.deskewAppliedA}/${result.mergedSpins + result.aOnlySpins} B ${result.deskewAppliedB}/${result.mergedSpins}`
+          : '';
       console.log(
         `merged ${result.mergedSpins} dual spins (+${result.aOnlySpins} A-only) from ${result.pointsA + result.pointsB} points ` +
           `(${result.pointsB} from B) -> path ${result.pathLengthM.toFixed(1)} m, net ${result.netDisplacementM.toFixed(1)} m, ` +
-          `rotation ${result.totalRotationDeg.toFixed(0)}° in ${result.wallSeconds.toFixed(1)}s (session ${options.replaySessionId})`,
+          `rotation ${result.totalRotationDeg.toFixed(0)}°${deskew} in ${result.wallSeconds.toFixed(1)}s (session ${options.replaySessionId})`,
       );
     })
     .catch((error: Error) => {

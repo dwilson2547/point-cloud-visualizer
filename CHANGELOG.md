@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.18] — 2026-12-15
+
+### Merged-dual pipeline: per-sensor gyro deskew (validation pending the recapture)
+
+The merged pre-pipeline can now deskew each sensor's cloud in its own frame
+against the shared IMU stream before the frozen-X_AB fusion: the odom worker
+gained a deskew-only request (per-call `offset_us` override — one worker serves
+both sensors' clock offsets), the merged replay feeds A's tagged-journal IMU
+records paced with the spins (`--imu-journal`, `--deskew-offset-a-us`,
+`--deskew-offset-b-us`), and the merged cloud registers with KISS-ICP's
+internal deskew disabled (`no_deskew` init — no double correction). Verified
+against the real worker with hand-computed constant-rate rotations
+(`test/deskew-worker.test.ts`) and end-to-end on walk1 (honest coverage
+fallbacks on the corrupt journal); the raw path is regression-identical. Real
+validation lands with the calibration recapture.
+
 ## [0.9.17] — 2026-12-15
 
 ### Pipeline studio P1s: ALIGN actionable, trim UX, finalize, PLY export

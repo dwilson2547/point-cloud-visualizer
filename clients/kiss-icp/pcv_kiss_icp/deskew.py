@@ -147,6 +147,7 @@ class GyroDeskewer:
         timestamps: np.ndarray,
         t0_us: float,
         duration_us: float,
+        offset_us: float | None = None,
     ) -> np.ndarray | None:
         if duration_us <= 0 or len(self._times) < 2 or points.shape[0] == 0:
             return None
@@ -162,8 +163,12 @@ class GyroDeskewer:
             return None
 
         # Point times: sensor clock -> IMU clock (offset) -> unwrapped buffer frame.
+        # offset_us overrides the configured offset per call — the merged-dual
+        # pipeline deskews BOTH sensors' clouds against this one gyro buffer,
+        # each with its own measured sensor->IMU clock offset.
+        off = self._offset_us if offset_us is None else float(offset_us)
         point_us = t0_us + np.asarray(timestamps, dtype=np.float64) * duration_us
-        point_us = (point_us + self._offset_us - raw[0]) % _TS_MODULUS
+        point_us = (point_us + off - raw[0]) % _TS_MODULUS
         # A modulo distance larger than half the modulus means "before the buffer".
         point_us = np.where(point_us > _TS_MODULUS / 2, point_us - _TS_MODULUS, point_us)
         first = float(point_us.min())

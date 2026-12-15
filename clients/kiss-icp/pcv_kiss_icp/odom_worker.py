@@ -96,6 +96,11 @@ def main() -> None:
             config.mapping.voxel_size = float(
                 message.get("voxel_size") or min(0.25, config.data.max_range / 100.0)
             )
+            # Merged-dual odometry consumes clouds already gyro-deskewed per
+            # sensor; KISS-ICP's internal deskew must stay off so it does not
+            # double-correct the merged timestamps.
+            if message.get("no_deskew"):
+                config.data.deskew = False
             imu = message.get("imu")
             if imu:
                 # Gyro integration replaces KISS-ICP's delta-extrapolated
@@ -138,6 +143,37 @@ def main() -> None:
                 deskewer.add_records(blob)
             if aligner is not None:
                 aligner.add_records(blob)
+            continue
+
+        if kind == "deskew":
+            # Deskew-only request (merged-dual pipeline): correct a cloud's
+            # within-spin rotation against the buffered gyro WITHOUT running
+            # registration. offset_us overrides the init offset per call so
+            # one worker can serve both sensors' clock offsets. applied=False
+            # echoes the points unchanged (gyro did not cover the window).
+            if deskewer is None:
+                raise RuntimeError("deskew without an imu init block")
+            count = int(message["n"])
+            points = np.frombuffer(_read_exact(stdin, count * 12), dtype="<f4").reshape(-1, 3)
+            timestamps = np.frombuffer(_read_exact(stdin, count * 4), dtype="<f4")
+            offset = message.get("offset_us")
+            corrected = deskewer.deskew(
+                points.astype(np.float64),
+                timestamps.astype(np.float64),
+                float(message.get("t0_us", 0.0)),
+                float(message.get("duration_us", 0.0)),
+                offset_us=None if offset is None else float(offset),
+            )
+            applied = corrected is not None
+            frame = corrected if applied else points.astype(np.float64)
+            header = {
+                "type": "deskewed",
+                "deskewed_n": int(frame.shape[0]),
+                "applied": bool(applied),
+            }
+            stdout.write((json.dumps(header) + "\n").encode("utf-8"))
+            stdout.write(np.ascontiguousarray(frame, dtype="<f4").tobytes())
+            stdout.flush()
             continue
 
         if kind == "spin":

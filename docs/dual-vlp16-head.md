@@ -303,6 +303,20 @@ and the merged path is where the calibrated extrinsic slots in. The end-to-end r
 (`test/merged-dual-replay.test.ts`) runs this on the walk4 journals and asserts usable output:
 ≥90% dual-fused spins, complete batch storage, and room-scale physics sanity.
 
-Still pending for the merged pipeline: IMU deskew inside the merge (blocked on the calibration
-recapture — walk1's IMU journal is the corrupt one; the deskew constants slot into the worker
-config unchanged), and the calibrated X_AB to replace the nominal seed.
+**Merged-pipeline deskew — built (2026-12-15, 0.9.18), validation pending the recapture.**
+`replay-merged-dual.ts --imu-journal <A's .raw> --deskew-offset-a-us <µs> --deskew-offset-b-us <µs>`:
+the IMU records come from A's tagged journal frames (paced with the spins so the worker's gyro
+buffer keeps coverage), each sensor's cloud is deskewed IN ITS OWN FRAME against that one gyro
+stream with its own clock offset (the worker grew a deskew-only request with a per-call
+`offset_us` override — `deskew.py`), then B's deskewed cloud is transformed by the frozen X_AB
+(composition is correct: deskew keeps points in B's spin-START frame), and the merged cloud is
+registered with KISS-ICP's internal deskew disabled (init `no_deskew`) — no double correction.
+Verified: unit test against the real worker (`test/deskew-worker.test.ts`: constant-rate rotation
+matches hand-computed angles, the per-call offset override maps shifted windows, uncovered
+windows fall back to raw), and the full pipeline runs end-to-end on walk1 (deskew A 40/288 —
+the corrupt walk1 gyro mostly fails coverage as expected; B 0/286 with a placeholder offset —
+honest fallbacks, garbage in raw out). Real-data validation waits on the calibration recapture;
+the raw (no-IMU) path is regression-identical to the pre-change numbers.
+
+Still pending for the merged pipeline: the calibrated X_AB to replace the nominal seed, and the
+recapture's measured per-sensor offsets to feed the flags above.

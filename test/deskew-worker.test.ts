@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { DeskewWorker } from '../src/deskew-worker.js';
+
+// Deskew-only worker bridge (merged-dual pipeline): exercises the real
+// pcv_kiss_icp.odom_worker 'deskew' request end-to-end — the protocol round
+// trip, the gyro integration math against a hand-computable constant-rate
+// rotation, the per-call offset_us override (the mechanism that lets ONE
+// worker deskew BOTH sensors' clouds with their own clock offsets), and the
+// coverage fallback (gyro not covering the window → applied=false, points
+// echoed unchanged).
+
+const RECORD_BYTES = 20;
+
+function gyroRecord(tsUs: number, seq: number, rateZ: number): Buffer {
+  const b = Buffer.alloc(RECORD_BYTES);
+  b[0] = 2; // gyro kind
+  b[1] = 0; // flags
+  b.writeUInt16LE(seq & 0xffff, 2);
+  b.writeUInt32LE(tsUs >>> 0, 4);
+  b.writeFloatLE(0, 8);
+  b.writeFloatLE(0, 12);
+  b.writeFloatLE(rateZ, 16);
+  return b;
+}
+
+const ROOT = path.resolve(import.meta.dirname, '..');
+const PY = fs.existsSync(path.join(ROOT, 'clients/kiss-icp/.venv/bin/python'))
+  ? path.join(ROOT, 'clients/kiss-icp/.venv/bin/python')
+  : undefined;
+const SKIP = !PY || process.env.SKIP_DUAL === '1';
+
+test('deskew worker: constant-rate rotation, offset override, coverage fallback', { skip: SKIP }, async () => {
+  const worker = new DeskewWorker({
+    cwd: path.join(ROOT, 'clients/kiss-icp'),
+    python: PY,
+    yawAxis: 'z',
+    sign: 1,
+    offsetUs: 0,
+  });
+  try {
+    await worker.ready();
+
+    // 1 s of 400 Hz constant yaw at 0.5 rad/s, IMU clock starting at 1e6 µs.
+    const records: Buffer[] = [];
+    for (let i = 0; i < 400; i += 1) {
+      records.push(gyroRecord(1_000_000 + i * 2500, i, 0.5));
+    }
+    worker.sendImu(Buffer.concat(records));
+
+    // A spin entirely inside the buffer: t0=1.01e6, duration 100 ms.
+    const t0Us = 1_010_000;
+    const durationUs = 100_000;
+    // One point at the spin start (unchanged), one at the spin end.
+    // The rig rotates by R_z(ω·Δt) between the spin start and the point's
+    // capture; the deskew applies exactly that rotation to the point.
+    const points = new Float64Array([2, 0, 0, 2, 0, 0]);
+    const timestamps = new Float64Array([0, 1]);
+    const result = await worker.deskew(points, timestamps, { t0Us, durationUs, offsetUs: 0 });
+
+    assert.equal(result.applied, true, 'deskew applied with gyro coverage');
+    assert.equal(result.points.length, 6, 'all points returned');
+    // Point 0 (spin start): unchanged.
+    assert.ok(Math.abs(result.points[0] - 2) < 1e-4, `point 0 x unchanged, got ${result.points[0]}`);
+    assert.ok(Math.abs(result.points[1]) < 1e-4, 'point 0 y unchanged');
+    assert.ok(Math.abs(result.points[2]) < 1e-4, 'point 0 z unchanged');
+    // Point 1 (spin end): rotated by ω·duration = 0.5 rad/s × 0.1 s = 0.05 rad.
+    const angle = 0.05;
+    const expectedX = 2 * Math.cos(angle);
+    const expectedY = 2 * Math.sin(angle);
+    assert.ok(
+      Math.abs(result.points[3] - expectedX) < 1e-3 && Math.abs(result.points[4] - expectedY) < 1e-3,
+      `point 1 rotated by ${angle} rad: got (${result.points[3]}, ${result.points[4]}), ` +
+        `want (${expectedX.toFixed(3)}, ${expectedY.toFixed(3)})`,
+    );
+
+    // Offset override: the SAME worker, a window that only maps into coverage
+    // with B's offset (t0 shifted out of the buffer; offset pulls it back in).
+    const t0Shifted = 2_000_000; // 1 s after the buffer start — uncovered without the offset
+    const shifted = await worker.deskew(points, timestamps, {
+      t0Us: t0Shifted,
+      durationUs,
+      offsetUs: -990_000, // maps the window back onto 1.01e6..1.11e6 (buffer-relative 10_000..110_000)
+    });
+    assert.equal(shifted.applied, true, 'per-call offset override maps the window into coverage');
+    assert.ok(Math.abs(shifted.points[3] - expectedX) < 1e-3, 'same correction under the shifted clock');
+
+    // Coverage fallback: a window nowhere near the buffer, no offset rescue.
+    const fallback = await worker.deskew(points, timestamps, {
+      t0Us: 50_000_000,
+      durationUs,
+      offsetUs: 0,
+    });
+    assert.equal(fallback.applied, false, 'uncovered window falls back');
+    assert.ok(
+      fallback.points[0] === 2 && fallback.points[3] === 2,
+      'fallback echoes the original points',
+    );
+  } finally {
+    worker.close();
+  }
+});

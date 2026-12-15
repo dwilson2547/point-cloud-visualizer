@@ -74,6 +74,9 @@ export class OdomWorker {
       minRange: number;
       maxRange: number;
       voxelSize?: number;
+      // Merged-dual odometry consumes clouds already gyro-deskewed per sensor;
+      // set to disable KISS-ICP's internal deskew (double correction otherwise).
+      noKissDeskew?: boolean;
       // When set, the worker gets an "imu" block in init and gyro records via
       // sendImu, and disables KISS-ICP's internal deskew (see odom_worker.py).
       imuDeskew?: ImuDeskewOptions;
@@ -122,6 +125,7 @@ export class OdomWorker {
         min_range: options.minRange,
         max_range: options.maxRange,
         ...(options.voxelSize !== undefined ? { voxel_size: options.voxelSize } : {}),
+        ...(options.noKissDeskew ? { no_deskew: true } : {}),
         ...(this.imuDeskew
           ? {
               imu: {
