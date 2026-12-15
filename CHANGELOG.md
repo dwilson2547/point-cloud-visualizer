@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.14] — 2026-12-15
+
+### Fixed
+
+- IMU record framing no longer corrupts the journal after the first BLE text line —
+  `ImuRecordFramer` (`src/imu-framer.ts`) replaces the forwarder's sync-once reader with
+  continuously-validated framing (phase scan, validate-while-forwarding, slide-don't-drop
+  resync, gap-tolerant seq continuity). Measured on walk1: device 452 rec/s vs journal
+  ~57 valid/s and a 55% corrupt sidecar; on the clean 10s live capture with six spliced
+  `PCVEVT` text lines it now recovers 3935/3935 records byte-identical to the pristine
+  stream — see
+  [docs/issues/2026_12_15_imu_framer_sync_once_text_corruption.md](docs/issues/2026_12_15_imu_framer_sync_once_text_corruption.md).
+
 ## [0.9.13] — 2026-12-15
 
 ### ESP32 BLE bridge: the control channel moves off the host radio

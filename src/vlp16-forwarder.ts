@@ -28,6 +28,7 @@ import { WebSocket } from 'ws';
 
 import { FrameSpool } from './forwarder-spool.js';
 import { RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET, RAW_IMU_FORMAT, IMU_RECORD_BYTES } from './protocol.js';
+import { ImuRecordFramer } from './imu-framer.js';
 
 interface Options {
   serverUrl: string;
@@ -453,62 +454,16 @@ function main(): void {
 
   // IMU stream: the device-side source can open mid-record (the Windows serial
   // relay attaches to an already-streaming CDC port), so every connect starts at
-  // an unknown byte phase. Resync before forwarding: scan the phase 0-19 for a
-  // run of structurally valid consecutive records (kind 1-3, flags ≤3, seq +1,
-  // finite floats), then forward whole records from that boundary on.
-  let imuRemainder: Buffer = Buffer.alloc(0);
-  let imuSynced = false;
-
-  function validRecordAt(buffer: Buffer, offset: number): boolean {
-    const kind = buffer[offset];
-    if (kind < 1 || kind > 3 || buffer[offset + 1] > 3) return false;
-    if (
-      !Number.isFinite(buffer.readFloatLE(offset + 8)) ||
-      !Number.isFinite(buffer.readFloatLE(offset + 12)) ||
-      !Number.isFinite(buffer.readFloatLE(offset + 16))
-    ) {
-      return false;
-    }
-    return true;
-  }
-
-  function resyncImu(): void {
-    // Need at least two candidate records to validate seq continuity.
-    while (imuRemainder.byteLength >= 2 * IMU_RECORD_BYTES) {
-      for (let phase = 0; phase < IMU_RECORD_BYTES; phase += 1) {
-        if (
-          validRecordAt(imuRemainder, phase) &&
-          validRecordAt(imuRemainder, phase + IMU_RECORD_BYTES) &&
-          imuRemainder.readUInt16LE(phase + 2) ===
-            ((imuRemainder.readUInt16LE(phase + IMU_RECORD_BYTES + 2) - 1) & 0xffff)
-        ) {
-          imuRemainder = imuRemainder.subarray(phase);
-          imuSynced = true;
-          return;
-        }
-      }
-      // No phase matched: drop all but a tail that can still complete a record.
-      imuRemainder = imuRemainder.subarray(imuRemainder.byteLength - IMU_RECORD_BYTES);
-    }
-  }
+  // an unknown byte phase — and text lines (BLE PCVEVT passthrough, command
+  // replies) share the port, so framing must stay validated for the stream's
+  // life. ImuRecordFramer handles sync, continuous validation and resync.
+  const imuFramer = new ImuRecordFramer(() => console.log('imu source: record stream synced'));
 
   function onImuChunk(chunk: Buffer): void {
-    imuRemainder = Buffer.concat([imuRemainder, chunk]);
-    if (!imuSynced) {
-      resyncImu();
-      if (!imuSynced) {
-        return;
-      }
-      console.log('imu source: record stream synced');
+    for (const records of imuFramer.push(chunk)) {
+      emit(Buffer.concat([Buffer.from([RAW_FRAME_KIND_IMU]), records]));
+      imuSent += records.byteLength / IMU_RECORD_BYTES;
     }
-    const whole = imuRemainder.byteLength - (imuRemainder.byteLength % IMU_RECORD_BYTES);
-    if (whole === 0) {
-      return;
-    }
-    const records = imuRemainder.subarray(0, whole);
-    imuRemainder = Buffer.from(imuRemainder.subarray(whole));
-    emit(Buffer.concat([Buffer.from([RAW_FRAME_KIND_IMU]), records]));
-    imuSent += whole / IMU_RECORD_BYTES;
   }
 
   function openImuSource(): void {
