@@ -1,0 +1,13 @@
+(version 1)
+(rule "IMU LGA pad pitch"
+  (constraint clearance (min 0.1mm))
+  (condition "A.Type == 'Pad' && B.Type == 'Pad' && A.memberOfFootprint('U_IMU') && B.memberOfFootprint('U_IMU')"))
+(rule "HUSB238 DFN pad pitch"
+  (constraint clearance (min 0.1mm))
+  (condition "A.Type == 'Pad' && B.Type == 'Pad' && A.memberOfFootprint('U_PD') && B.memberOfFootprint('U_PD')"))
+(rule "Thermal vias in EPADs"
+  (constraint hole_size (min 0.2mm))
+  (condition "A.memberOfFootprint('U_PD') || A.memberOfFootprint('U_BUCK') || A.memberOfFootprint('U_ETH_A') || A.memberOfFootprint('U_ETH_B') || A.memberOfFootprint('U_MCU')"))
+(rule "GPS RF line: pour kept back"
+  (constraint clearance (min 0.6mm))
+  (condition "A.NetName == '/GPS_RF' && B.Type == 'Zone'"))
