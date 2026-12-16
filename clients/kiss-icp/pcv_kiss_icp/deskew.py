@@ -12,6 +12,11 @@ computed modulo 2^32 and the buffer is unwrapped from its first sample. Point ti
 are mapped onto that unwrapped frame with the same modulus, which keeps the deskew
 correct across wraps as long as the buffer actually covers the spin window — the
 coverage check rejects it otherwise and the caller falls back to the raw frame.
+
+Axes: the gyro measures in the IMU's own axes, the points are in the lidar's.
+`lidar_from_imu` is the fixed mount rotation between them. It is identity on the
+single head (IMU bolted axis-aligned) and about 45 deg on the dual head, where both
+lidars are tilted and the IMU is not (docs/dual-vlp16-head.md).
 """
 
 from __future__ import annotations
@@ -73,6 +78,24 @@ def _rotate_points(vec: np.ndarray, points: np.ndarray) -> np.ndarray:
     return out
 
 
+def mount_matrix(xyzw) -> np.ndarray | None:
+    """Rotation matrix (lidar <- imu) from a wire quaternion; None means aligned."""
+    if xyzw is None:
+        return None
+    q = np.asarray(xyzw, dtype=np.float64)
+    norm = float(np.linalg.norm(q)) if q.shape == (4,) else 0.0
+    if not np.isfinite(norm) or norm < 1e-6:
+        raise ValueError(f"lidar_from_imu_xyzw must be a finite quaternion, got {xyzw!r}")
+    x, y, z, w = q / norm
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
 class GyroDeskewer:
     def __init__(
         self,
@@ -80,6 +103,7 @@ class GyroDeskewer:
         sign: float = 1.0,
         offset_us: float = 0.0,
         bias: GyroBiasEstimator | None = None,
+        lidar_from_imu: np.ndarray | None = None,
     ):
         if yaw_axis not in "xyz":
             raise ValueError(f"yaw_axis must be x, y or z, got {yaw_axis!r}")
@@ -87,6 +111,7 @@ class GyroDeskewer:
         self._sign = float(sign)
         self._offset_us = float(offset_us)
         self._bias = bias
+        self._mount = lidar_from_imu  # 3x3, None = IMU axes are the lidar axes
         self._times: list[float] = []  # raw u32 µs, arrival order
         self._rates: list[float] = []  # yaw-axis gyro, rad/s (deskew)
         self._all_rates: list[tuple[float, float, float]] = []  # full 3-axis (estimator prior)
@@ -118,9 +143,10 @@ class GyroDeskewer:
             return
         self._times.extend(float(t) for t in gyro["ts_us"])
         self._rates.extend(float(r) for r in gyro["xyz"[self._axis]])
-        # The full 3-axis rates: all axes share the calibrated sign (the right-handed
-        # BNO085 frame matches the lidar frame — the yaw calibration pins z, and x/y
-        # follow from the rigid, axis-aligned mount).
+        # The full 3-axis rates, buffered in the IMU's own axes (the bias estimate
+        # lives there too); all axes share the calibrated sign. The mount rotation
+        # into a lidar's axes is applied to the integrals, so one buffer can serve
+        # two lidars with different mounts.
         self._all_rates.extend(
             (self._sign * float(r[0]), self._sign * float(r[1]), self._sign * float(r[2]))
             for r in zip(gyro["x"], gyro["y"], gyro["z"])
@@ -148,6 +174,7 @@ class GyroDeskewer:
         t0_us: float,
         duration_us: float,
         offset_us: float | None = None,
+        lidar_from_imu: np.ndarray | None = None,
     ) -> np.ndarray | None:
         if duration_us <= 0 or len(self._times) < 2 or points.shape[0] == 0:
             return None
@@ -203,10 +230,15 @@ class GyroDeskewer:
         vec = np.empty((points.shape[0], 3), dtype=np.float64)
         for k in range(3):
             vec[:, k] = np.interp(point_us, unwrapped, integral[:, k]) - base[k]
+        # IMU axes -> this lidar's axes. R·integral(w) = integral(R·w) for a fixed R,
+        # so rotating the integral is exact.
+        mount = self._mount if lidar_from_imu is None else lidar_from_imu
+        if mount is not None:
+            vec = vec @ mount.T
         return _rotate_points(vec, points)
 
     # Rotation accumulated between two absolute sensor-clock times (µs), in the
-    # body frame of the first time — the IMU-propagated prior the estimator uses
+    # lidar's frame at the first time — the IMU-propagated prior the estimator uses
     # between spins. Full 3-axis strapdown integral (handheld rigs tilt, not just
     # yaw); the rotation vector is integrated with the trapezoid rule, accurate
     # for the per-spin windows (~100 ms, a few degrees) this serves.
@@ -240,4 +272,5 @@ class GyroDeskewer:
         )
         ia = np.array([np.interp(a, unwrapped, integral[:, k]) for k in range(3)])
         ib = np.array([np.interp(b, unwrapped, integral[:, k]) for k in range(3)])
-        return ib - ia
+        vec = ib - ia
+        return vec if self._mount is None else self._mount @ vec

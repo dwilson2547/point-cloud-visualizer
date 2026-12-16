@@ -6,13 +6,16 @@
 // fusion needs pairing + per-sensor deskew, not common time").
 //
 // Wire: line-JSON headers + raw binary, mirroring odom_worker.py:
-//   init   {type:'init', imu:{yaw_axis, sign, offset_us, bias_tau_ms, ...}}
+//   init   {type:'init', imu:{yaw_axis, sign, offset_us, bias_tau_ms, ...}, lidar_from_imu_xyzw?}
 //   imu    {type:'imu', n} + n*20-byte records
-//   deskew {type:'deskew', n, t0_us, duration_us, offset_us?} + n*12 xyz + n*4 ts
+//   deskew {type:'deskew', n, t0_us, duration_us, offset_us?, lidar_from_imu_xyzw?}
+//          + n*12 xyz + n*4 ts
 //   <-     {type:'deskewed', deskewed_n, applied} + deskewed_n*12 xyz float32
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
+
+import type { Quaternion } from './dual-head-extrinsics.js';
 
 export interface DeskewWorkerOptions {
   cwd: string;
@@ -22,6 +25,9 @@ export interface DeskewWorkerOptions {
   // Default sensor->IMU offset (µs); overridable per deskew call.
   offsetUs?: number;
   biasTauMs?: number;
+  // Default mount rotation, IMU axes -> lidar axes (xyzw; omitted = aligned);
+  // overridable per deskew call.
+  lidarFromImuXyzw?: Quaternion;
 }
 
 export interface DeskewResult {
@@ -74,6 +80,7 @@ export class DeskewWorker {
           offset_us: options.offsetUs ?? 0,
           bias_tau_ms: options.biasTauMs ?? 10_000,
         },
+        ...(options.lidarFromImuXyzw ? { lidar_from_imu_xyzw: options.lidarFromImuXyzw } : {}),
       }) + '\n',
     );
   }
@@ -160,13 +167,14 @@ export class DeskewWorker {
 
   /**
    * Deskew one cloud. t0Us/durationUs describe the cloud's sensor-clock window;
-   * offsetUs overrides the configured sensor->IMU offset for this call (the
-   * merged pipeline passes A's and B's measured offsets for their clouds).
+   * offsetUs and lidarFromImuXyzw override the configured sensor->IMU clock
+   * offset and mount rotation for this call (the merged pipeline passes A's and
+   * B's own values for their clouds).
    */
   deskew(
     points: Float64Array,
     timestamps: Float64Array,
-    timing: { t0Us: number; durationUs: number; offsetUs?: number },
+    timing: { t0Us: number; durationUs: number; offsetUs?: number; lidarFromImuXyzw?: Quaternion },
   ): Promise<DeskewResult> {
     const stdin = this.child.stdin;
     const count = points.length / 3;
@@ -192,6 +200,7 @@ export class DeskewWorker {
               t0_us: timing.t0Us,
               duration_us: timing.durationUs,
               ...(timing.offsetUs !== undefined ? { offset_us: timing.offsetUs } : {}),
+              ...(timing.lidarFromImuXyzw ? { lidar_from_imu_xyzw: timing.lidarFromImuXyzw } : {}),
             }) + '\n',
           );
           stdin.write(wire);

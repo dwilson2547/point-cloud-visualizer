@@ -1,45 +1,84 @@
-// Dual-head extrinsics: the frozen sensor-B → sensor-A transform the merged-cloud
-// pre-pipeline applies before odometry (docs/dual-vlp16-head.md). The user-facing
-// architecture is explicit: the sensor-to-sensor extrinsic is calibrated ONCE
-// offline (rigidity-gated hand-eye on a dedicated capture) and then HARD-CODED —
-// the runtime never estimates it on the fly. This module owns that frozen value:
-// the CAD-nominal seed ships in code, and a calibrated replacement is a JSON file
-// (`--extrinsic-json`) with the same shape.
+// Dual-head geometry: the fixed rotations and offsets between the head's two
+// lidars (A, B) and its IMU (docs/dual-vlp16-head.md). Calibrated offline from
+// recorded walks and frozen here; the runtime never estimates them.
 //
-// Convention (docs/dual-vlp16-head.md, "pose of sensor B in sensor A's frame"):
-//   p_A = R_AB · p_B + t_AB
-// with R_AB = Ry(-90°) — the two mount planes form a right angle hinged on the
-// tilt axis — and t_AB = (-99.98, 0, -99.98) mm, the pure bisector offset
-// (|t| = 141.351 mm, the CAD-measured origin separation; each sensor's cloud
-// origin sits 37.7 mm above its base per the VLP-16 manual).
+// Conventions:
+//   p_A = R_AB · p_B + t_AB          pose of sensor B in sensor A's frame
+//   v_lidar = R_lidar←imu · v_imu    IMU mount rotation
 //
-// The point coordinates this transforms are the SpinAssembler's native sensor
-// frames (x forward in the belt's azimuthal sense, y hinge axis, z out of the
-// base plate), which is exactly the frame the CAD derivation used. The nominal
-// assumes the two sensors' x azimuths correspond as bolted; the print/bolt
-// misalignment the calibration removes (expected ≲1-2°, mm-scale) is well
-// inside the convergence basin of the downstream ICP.
+// Sensor frame = the SpinAssembler's: x = r·cos(azimuth), y = −r·sin(azimuth),
+// z = spin axis, out of the base plate. The head tilts the two spin axes 90°
+// apart about a hinge line, and as bolted that line is each sensor's **x** axis.
+// The CAD alone cannot say which azimuth faces the hinge: a build with the
+// sensors turned 90° in their mounts has the same CAD numbers and puts the hinge
+// on y. An earlier version assumed exactly that (Ry(−90°)), 119° away from the
+// truth; only recorded data settles it (docs/issues/2026_12_16_dual_head_wrong_hinge_axis.md).
 
 import fs from 'node:fs';
 
-export interface DualHeadExtrinsics {  // Rotation as a unit quaternion, xyzw order (same convention as the wire
-  // protocol's poses).
-  rotation_xyzw: [number, number, number, number];
+export type Quaternion = [number, number, number, number]; // xyzw, as on the wire
+
+export interface DualHeadExtrinsics {
+  rotation_xyzw: Quaternion;
   // Translation of B's origin in A's frame, meters.
   translation_m: [number, number, number];
   // Provenance note: which calibration produced this value.
   source?: string;
 }
 
-// Ry(-90°) as xyzw quaternion: q = (0, sin(-45°), 0, cos(-45°)).
+// Rx(−90°): x_B → x_A, y_B → −z_A, z_B → +y_A. The translation is the symmetric
+// bisector offset, 99.98 mm along each spin axis. A sanity reference and
+// calibration seed, not what the replay uses.
 export const NOMINAL_DUAL_HEAD_AB: DualHeadExtrinsics = {
-  rotation_xyzw: [0, -Math.SQRT1_2, 0, Math.SQRT1_2],
-  translation_m: [-0.09998, 0, -0.09998],
-  source: 'CAD nominal (docs/dual-vlp16-head.md, 2026-12-14)',
+  rotation_xyzw: [-Math.SQRT1_2, 0, 0, Math.SQRT1_2],
+  translation_m: [0, 0.09998, -0.09998],
+  source: 'CAD nominal, hinge on sensor x (docs/dual-vlp16-head.md)',
 };
 
+// The v1 printed head as measured: mean of 7 fits (parked and moving stretches of
+// the four 2026-12-14 room walks), which agree to 0.35° and 3.4 mm. Refit after
+// anything on the head is unbolted.
+export const MEASURED_DUAL_HEAD_AB: DualHeadExtrinsics = {
+  rotation_xyzw: [-0.70529, -0.01009, -0.00072, 0.70884],
+  translation_m: [-0.0022, 0.1139, -0.1039],
+  source: 'range-image fit over dual-room-walk 1-4, 2026-12-14 captures',
+};
+
+// Sensor A ← IMU. The IMU sits level on the head (its z is up when the head is
+// upright) while A leans 45° about the hinge, so the mount is Rx(−45°). The tilt is
+// measured from gravity. The IMU's heading on the plate is assumed square to the
+// hinge: walk 1 pins it to about ±10°.
+export const NOMINAL_A_FROM_IMU_XYZW: Quaternion = [-Math.sin(Math.PI / 8), 0, 0, Math.cos(Math.PI / 8)];
+
+/** Sensor B ← IMU, from A's mount and the A/B extrinsic: R_AB⁻¹ · R_A←IMU. */
+export function bFromImu(ab: DualHeadExtrinsics, aFromImu: Quaternion): Quaternion {
+  const [x, y, z, w] = ab.rotation_xyzw;
+  return multiplyQuaternions([-x, -y, -z, w], aFromImu);
+}
+
+/** Hamilton product a·b (xyzw): apply b first, then a. */
+export function multiplyQuaternions(a: Quaternion, b: Quaternion): Quaternion {
+  const [ax, ay, az, aw] = a;
+  const [bx, by, bz, bw] = b;
+  return [
+    aw * bx + ax * bw + ay * bz - az * by,
+    aw * by - ax * bz + ay * bw + az * bx,
+    aw * bz + ax * by - ay * bx + az * bw,
+    aw * bw - ax * bx - ay * by - az * bz,
+  ];
+}
+
+export function isUnitQuaternion(value: unknown): value is Quaternion {
+  return (
+    Array.isArray(value) &&
+    value.length === 4 &&
+    value.every((v) => typeof v === 'number' && Number.isFinite(v)) &&
+    Math.abs(Math.hypot(...(value as number[])) - 1) < 1e-2
+  );
+}
+
 /** Quaternion (xyzw) → 3x3 rotation matrix (row-major). */
-export function quaternionToMatrix(xyzw: [number, number, number, number]): number[] {
+export function quaternionToMatrix(xyzw: Quaternion): number[] {
   const [x, y, z, w] = xyzw;
   return [
     1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
@@ -84,7 +123,8 @@ export function transformInto(
   }
 }
 
-/** Load a calibrated extrinsic JSON file (same keys as DualHeadExtrinsics). */
+/** Load a calibrated extrinsic JSON file (same keys as DualHeadExtrinsics;
+ * `pcv_align.dual_calibrate --json-out` writes them). */
 export function loadExtrinsics(filePath: string): DualHeadExtrinsics {
   const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as DualHeadExtrinsics;
   if (!Array.isArray(raw.rotation_xyzw) || raw.rotation_xyzw.length !== 4) {

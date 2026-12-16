@@ -89,6 +89,23 @@ test('deskew worker: constant-rate rotation, offset override, coverage fallback'
     assert.equal(shifted.applied, true, 'per-call offset override maps the window into coverage');
     assert.ok(Math.abs(shifted.points[3] - expectedX) < 1e-3, 'same correction under the shifted clock');
 
+    // Mount override: a lidar leaning 45° about x sees the same level turn split
+    // over its y and z. The head turns by `angle` about "up" = (0, √½, √½).
+    const h = Math.SQRT1_2;
+    const mounted = await worker.deskew(points, timestamps, {
+      t0Us,
+      durationUs,
+      lidarFromImuXyzw: [-Math.sin(Math.PI / 8), 0, 0, Math.cos(Math.PI / 8)],
+    });
+    assert.equal(mounted.applied, true);
+    const want = [2 * Math.cos(angle), 2 * h * Math.sin(angle), -2 * h * Math.sin(angle)];
+    for (let k = 0; k < 3; k += 1) {
+      assert.ok(
+        Math.abs(mounted.points[3 + k] - want[k]) < 1e-3,
+        `tilted mount: got ${Array.from(mounted.points.slice(3))}, want ${want}`,
+      );
+    }
+
     // Coverage fallback: a window nowhere near the buffer, no offset rescue.
     const fallback = await worker.deskew(points, timestamps, {
       t0Us: 50_000_000,

@@ -52,6 +52,10 @@ setsid nohup npx tsx src/vlp16-forwarder.ts \
   > ~/pcv-forwarder.log 2>&1 < /dev/null &
 ```
 
+On the dual head, add `--lidar-from-imu-xyzw -0.382683,0,0,0.923880` to sensor A's forwarder (the one
+that carries the IMU). Without it the gyro corrects about the wrong axes, which is worse than no
+deskew on fast turns ([`dual-vlp16-head.md`](dual-vlp16-head.md), "IMU mount").
+
 Watch: `tail -f ~/pcv-forwarder.log` (packets/spins/records climbing), and the server's
 health line (`curl http://192.168.0.179:8080/sessions`, or the dev server console) for
 `imu deskew N/M spins, gravity A/M spins` — both fractions should hit ~100% after the

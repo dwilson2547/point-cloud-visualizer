@@ -30,10 +30,11 @@ import numpy as np
 
 from .log import Batch, parse_log, pose_to_matrix
 
-# CAD nominal for the dual head (docs/dual-vlp16-head.md): exactly 90 deg about the
-# tilt axis; t = (-(59.25+h), 0, -(59.25+h)) mm with h = 37.7 mm base->origin.
-NOMINAL_R_AB = np.array([[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
-NOMINAL_T_AB = np.array([-99.975, 0.0, -99.975]) / 1000.0  # |t| = 141.351 mm
+# CAD nominal for the dual head: exactly 90 deg about the hinge, which is each
+# sensor's x axis, so R = Rx(-90). Same values as NOMINAL_DUAL_HEAD_AB in
+# src/dual-head-extrinsics.ts.
+NOMINAL_R_AB = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]])
+NOMINAL_T_AB = np.array([0.0, 0.09998, -0.09998])
 
 
 @dataclass
@@ -106,6 +107,36 @@ def log_rotation(r: np.ndarray) -> np.ndarray:
         return np.zeros(3)
     axis = np.array([r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]])
     return axis / (2.0 * np.sin(angle)) * angle
+
+
+def rotation_to_xyzw(r: np.ndarray) -> list[float]:
+    """Unit quaternion (xyzw, w >= 0) of a rotation matrix."""
+    # The eigenvector form stays accurate at every angle (no division by w).
+    k = np.array(
+        [
+            [r[0, 0] - r[1, 1] - r[2, 2], r[0, 1] + r[1, 0], r[0, 2] + r[2, 0], r[2, 1] - r[1, 2]],
+            [r[0, 1] + r[1, 0], r[1, 1] - r[0, 0] - r[2, 2], r[1, 2] + r[2, 1], r[0, 2] - r[2, 0]],
+            [r[0, 2] + r[2, 0], r[1, 2] + r[2, 1], r[2, 2] - r[0, 0] - r[1, 1], r[1, 0] - r[0, 1]],
+            [r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1], np.trace(r)],
+        ]
+    )
+    q = np.linalg.eigh(k)[1][:, -1]
+    return [float(v) for v in (q if q[3] >= 0 else -q)]
+
+
+def result_json(result: CalibrationResult, source: str) -> dict:
+    """--json-out document. The top-level keys are the ones the merged replay's
+    --extrinsic-json reads (loadExtrinsics in src/dual-head-extrinsics.ts)."""
+    return {
+        "rotation_xyzw": rotation_to_xyzw(result.x_ab[:3, :3]),
+        "translation_m": result.x_ab[:3, 3].tolist(),
+        "source": source,
+        "map_fitness": result.map_fitness,
+        "map_rmse_m": result.map_rmse,
+        "m_consistency_spread_deg": result.ref_spread_deg,
+        "clean_windows": result.clean_windows,
+        "total_windows": result.total_windows,
+    }
 
 
 def batch_matrix(batch: Batch) -> np.ndarray:
@@ -448,15 +479,9 @@ def main(argv: list[str] | None = None) -> int:
     result = calibrate(session_a, session_b, stride=args.stride, voxel=args.voxel)
     print(result.summary())
     if args.json_out:
-        npose = {"translation_m": result.x_ab[:3, 3].tolist(),
-                 "rotation": result.x_ab[:3, :3].tolist()}
+        source = f"pcv_align.dual_calibrate: {args.log_a or args.session_a} / {args.log_b or args.session_b}"
         with open(args.json_out, "w") as f:
-            json.dump({"x_ab": npose,
-                       "map_fitness": result.map_fitness,
-                       "map_rmse_m": result.map_rmse,
-                       "m_consistency_spread_deg": result.ref_spread_deg,
-                       "clean_windows": result.clean_windows,
-                       "total_windows": result.total_windows}, f, indent=2)
+            json.dump(result_json(result, source), f, indent=2)
     return 0
 
 

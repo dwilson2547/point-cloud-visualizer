@@ -172,6 +172,13 @@ forwarder also carries an external IMU — a BNO085 sampled by an ESP32
   versioned header, then records verbatim) and logs per-10 s health (record rate, sequence gaps,
   malformed frames).
 
+`raw_capture.imu.lidar_from_imu_xyzw` (optional) is the IMU's mounting rotation as a unit quaternion
+`[x, y, z, w]`, with `v_lidar = R · v_imu`. Deskew and gravity alignment both use it. With `imu_gravity` on,
+the session's poses and points are in the IMU's (upright) axes instead of the tilted lidar's. Leave it out
+when the IMU and lidar axes are parallel; the dual head's tilted lidars need it
+([`dual-vlp16-head.md`](dual-vlp16-head.md), "IMU mount"). Example:
+`"imu": { "format": "bno085_v1", "lidar_from_imu_xyzw": [-0.382683, 0, 0, 0.92388] }`.
+
 `raw_capture.odometry.imu_deskew` (requires `raw_capture.imu`) opts the session into gyro-based
 deskew: `{ "yaw_axis": "z", "sign": 1, "offset_us": -8760000 }` — the fusion constants from
 `scripts/analyze-imu-sync.ts`, with the clock convention `imu_us = lidar_us + offset_us`. The

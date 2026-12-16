@@ -35,6 +35,7 @@ import { RAW_IMU_FORMAT } from './protocol.js';
 import { RawJournalWriter } from './raw-journal.js';
 import { RawCapture, RAW_CAPTURE_DEFAULTS } from './raw-capture.js';
 import { OdomWorker } from './odom-worker.js';
+import { isUnitQuaternion } from './dual-head-extrinsics.js';
 import { PipelineRuns, PipelineRunError, stageRegistry } from './pipeline-runs.js';
 import type { LaserCalibration } from './vlp32-calibration.js';
 import {
@@ -873,6 +874,10 @@ function createRawCapture(
   if (config.imu && config.imu.format !== RAW_IMU_FORMAT) {
     throw new Error(`raw_capture imu format must be "${RAW_IMU_FORMAT}"`);
   }
+  const lidarFromImuXyzw = config.imu?.lidar_from_imu_xyzw;
+  if (lidarFromImuXyzw !== undefined && !isUnitQuaternion(lidarFromImuXyzw)) {
+    throw new Error('raw_capture imu.lidar_from_imu_xyzw must be a unit quaternion [x, y, z, w]');
+  }
   if (config.odometry?.imu_deskew && !config.imu) {
     throw new Error('raw_capture odometry.imu_deskew requires raw_capture.imu');
   }
@@ -916,6 +921,7 @@ function createRawCapture(
     voxelSize: odometry.voxel_size,
     ...(imuDeskew ? { imuDeskew } : {}),
     ...(imuGravity ? { imuGravity } : {}),
+    ...(lidarFromImuXyzw ? { lidarFromImuXyzw } : {}),
   });
   return new RawCapture({
     sessionId: session.sessionId,

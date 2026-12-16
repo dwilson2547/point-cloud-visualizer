@@ -103,6 +103,10 @@ export interface RawCaptureConfig {
   // sidecar (log-lossless) for the odometry fusion path.
   imu?: {
     format: typeof RAW_IMU_FORMAT;
+    // Mount rotation of the IMU on this lidar, IMU axes -> lidar axes (xyzw).
+    // Used by imu_deskew and imu_gravity; omitted = axes aligned. The dual head
+    // needs it: its lidars are tilted 45 deg and its IMU is not.
+    lidar_from_imu_xyzw?: [number, number, number, number];
   };
 }
 

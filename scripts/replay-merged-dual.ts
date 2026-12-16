@@ -2,7 +2,7 @@
 // (docs/dual-vlp16-head.md). Replays TWO raw-capture journals (the same walk,
 // one per sensor) offline, assembles each sensor's spins independently, pairs
 // them by wall-clock, transforms B's points into A's frame with the FROZEN
-// extrinsic (CAD nominal or a calibrated JSON), and runs ONE odometry worker
+// extrinsic (measured value in code, or a calibrated JSON), and runs ONE odometry worker
 // (KISS-ICP) over each merged cloud — exactly the user's architecture: build
 // the pre-pipeline point cloud ourselves, then feed it in for global odometry.
 // The fused batches + poses publish through the standard durable ingest path
@@ -16,7 +16,8 @@
 //     [--trajectory-out <file.json>]
 //
 // The extrinsic is NEVER estimated here. `--extrinsic-json` points at a file in
-// src/dual-head-extrinsics.ts's shape; without it the CAD nominal ships in code.
+// src/dual-head-extrinsics.ts's shape; without it the measured v1-head value in
+// that module is used.
 //
 // Two clocks note: the sensors' µs counters are independent, so pairing goes by
 // the journal frames' wall-clock stamps (arrival), and per-point timestamps for
@@ -33,15 +34,19 @@ import { SpinAssembler, type Spin } from '../src/spin-assembler.js';
 import { OdomWorker } from '../src/odom-worker.js';
 import { encodeDeskewed } from '../src/raw-capture.js';
 import {
-  NOMINAL_DUAL_HEAD_AB,
+  MEASURED_DUAL_HEAD_AB,
+  NOMINAL_A_FROM_IMU_XYZW,
+  bFromImu,
   extrinsicMatrix,
   loadExtrinsics,
   transformInto,
   type DualHeadExtrinsics,
   type ExtrinsicMatrix,
+  type Quaternion,
 } from '../src/dual-head-extrinsics.js';
 import type { LaserCalibration } from '../src/vlp32-calibration.js';
-import { RAW_FRAME_KIND_PACKET, RAW_FRAME_KIND_IMU, IMU_RECORD_BYTES } from '../src/protocol.js';
+import { RAW_FRAME_KIND_PACKET, RAW_FRAME_KIND_IMU } from '../src/protocol.js';
+import { ImuRecordFramer } from '../src/imu-framer.js';
 import { DeskewWorker } from '../src/deskew-worker.js';
 
 export interface MergedReplayOptions {
@@ -72,6 +77,9 @@ export interface MergedReplayOptions {
   imuJournalPath?: string;
   deskewOffsetAUs?: number;
   deskewOffsetBUs?: number;
+  // IMU axes -> A's axes (default: the journal's recorded mount, else the dual
+  // head's nominal). B's follows from it and the extrinsic.
+  aFromImuXyzw?: Quaternion;
 }
 
 export interface MergedReplayResult {
@@ -115,7 +123,7 @@ export type { TimedSpin };
 // Wall-clock interval per spin: the completing frame's arrival stamp minus the
 // spin's sensor-clock duration (the two clocks run at the same nominal rate;
 // sub-ms error is irrelevant for pairing and merged timestamp normalization).
-function collectSpins(
+export function collectSpins(
   journal: ReturnType<typeof readRawJournal>,
   label: string,
   startUs: number,
@@ -185,10 +193,18 @@ function collectSpins(
   return { spins, calibration, odometry };
 }
 
+// How far the gyro feed runs ahead of the spins. The record that covers a spin's end
+// can arrive well after the spin's last packet (walk 1: 0.3 s late for 10% of spins,
+// 1.2 s at worst), and a spin without full coverage is not deskewed at all. Small
+// against the worker's ~60 s gyro buffer.
+const IMU_FEED_LEAD_US = 5_000_000;
+
 // Collect the IMU payload frames (tagged kind 0x02) from a journal over the
 // absolute wall window, keeping each blob's wall stamp so the deskew feed can
 // pace with the spins (the worker's gyro buffer trims its oldest records; a
 // feed that runs ahead of the spins would trim away coverage for later spins).
+// Payloads are re-framed: captures made before ImuRecordFramer existed (walk 1)
+// hold good records at the wrong byte phase, and this recovers them.
 function collectImuFrames(
   journal: ReturnType<typeof readRawJournal>,
   startUs: number,
@@ -196,11 +212,14 @@ function collectImuFrames(
 ): { wallUs: number; payload: Buffer }[] {
   if (!journal.header.tagged) return [];
   const frames: { wallUs: number; payload: Buffer }[] = [];
+  const framer = new ImuRecordFramer();
   for (const frame of journal.frames) {
     if (frame.wallUs > endUs) break;
     if (frame.wallUs < startUs) continue;
     if (frame.payload.byteLength === 0 || frame.payload[0] !== RAW_FRAME_KIND_IMU) continue;
-    frames.push({ wallUs: frame.wallUs, payload: frame.payload.subarray(1) });
+    for (const payload of framer.push(frame.payload.subarray(1))) {
+      frames.push({ wallUs: frame.wallUs, payload });
+    }
   }
   return frames;
 }
@@ -272,7 +291,7 @@ function mergePair(
 
 export async function replayMergedDual(options: MergedReplayOptions): Promise<MergedReplayResult> {
   const started = Date.now();
-  const extrinsic = options.extrinsic ?? NOMINAL_DUAL_HEAD_AB;
+  const extrinsic = options.extrinsic ?? MEASURED_DUAL_HEAD_AB;
   const x = extrinsicMatrix(extrinsic);
   const minimumPoints = options.minimumPoints ?? 1000;
   const skip = options.skipSeconds ?? 0;
@@ -307,7 +326,11 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   const imuJournalPath = options.imuJournalPath ?? options.journalAPath;
   const deskewImuFrames =
     options.deskewOffsetAUs !== undefined || options.deskewOffsetBUs !== undefined
-      ? collectImuFrames(readRawJournal(imuJournalPath), windowStartUs, windowEndUs)
+      ? collectImuFrames(
+          readRawJournal(imuJournalPath),
+          windowStartUs - IMU_FEED_LEAD_US,
+          windowEndUs + IMU_FEED_LEAD_US,
+        )
       : [];
   const deskewEnabled = deskewImuFrames.length > 0 && options.deskewOffsetAUs !== undefined;
   if ((options.deskewOffsetAUs !== undefined || options.deskewOffsetBUs !== undefined) && !deskewEnabled) {
@@ -318,6 +341,11 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   }
   const offsetA = options.deskewOffsetAUs ?? odometry.imu_deskew?.offset_us;
   const offsetB = options.deskewOffsetBUs;
+  // The IMU is level on the head and both lidars are tilted, so each cloud needs
+  // the gyro in its own axes.
+  const recordedImu = (journalA.header.create_raw_capture as { imu?: { lidar_from_imu_xyzw?: Quaternion } }).imu;
+  const mountA = options.aFromImuXyzw ?? recordedImu?.lidar_from_imu_xyzw ?? NOMINAL_A_FROM_IMU_XYZW;
+  const mountB = bFromImu(extrinsic, mountA);
   const deskewWorker = deskewEnabled
     ? new DeskewWorker({
         cwd: path.resolve('clients/kiss-icp'),
@@ -408,10 +436,13 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
 
   try {
     for (const pair of pairs) {
-      // Pace the gyro feed with the spins: records up to the pair's wall end
-      // (the buffer trims oldest, so a full-upfront feed loses early coverage).
+      // Pace the gyro feed with the spins, a little ahead of them (the buffer
+      // trims oldest, so a full-upfront feed loses early coverage).
       if (deskewWorker) {
-        while (imuFeedIndex < deskewImuFrames.length && deskewImuFrames[imuFeedIndex].wallUs <= pair.a.wallEndUs) {
+        while (
+          imuFeedIndex < deskewImuFrames.length &&
+          deskewImuFrames[imuFeedIndex].wallUs <= pair.a.wallEndUs + IMU_FEED_LEAD_US
+        ) {
           deskewWorker.sendImu(deskewImuFrames[imuFeedIndex].payload);
           imuFeedIndex += 1;
         }
@@ -426,6 +457,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
           t0Us: pair.a.spin.timestampUs,
           durationUs: pair.a.spin.durationUs,
           offsetUs: offsetA,
+          lidarFromImuXyzw: mountA,
         });
         if (result.applied) {
           aPoints = Float64Array.from(result.points);
@@ -437,6 +469,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
           t0Us: pair.b.spin.timestampUs,
           durationUs: pair.b.spin.durationUs,
           offsetUs: offsetB,
+          lidarFromImuXyzw: mountB,
         });
         if (result.applied) {
           bPoints = Float64Array.from(result.points);

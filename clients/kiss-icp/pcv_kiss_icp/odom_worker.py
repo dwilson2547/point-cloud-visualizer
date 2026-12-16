@@ -6,7 +6,8 @@ Python itself:
 
     stdin:  {"type": "init", "min_range": 1.0, "max_range": 100.0, "voxel_size": 0.5,
              "imu": {"yaw_axis": "z", "sign": 1, "offset_us": -8760000.0},
-             "imu_gravity": {"tau_ms": 1500}}
+             "imu_gravity": {"tau_ms": 1500},
+             "lidar_from_imu_xyzw": [0, 0, 0, 1]}
             {"type": "imu", "n": 40}
             <n*20 bytes of BNO085 wire records>          (init.imu/imu_gravity sessions only)
             {"type": "spin", "n": 22654, "t0_us": 1.2e9, "duration_us": 99996.0}
@@ -25,7 +26,9 @@ reference and each spin's frame is levelled to it (pcv_kiss_icp.gravity) before
 registration — independent of deskew, and it composes: gyro deskew first, then
 gravity levelling. "imu_deskew"/"imu_gravity" in the pose header report, per spin,
 whether each correction actually applied (an uncovered spin or a cold filter
-falls back to the raw frame). Poses are sensor-to-world at the end of each spin,
+falls back to the raw frame). "lidar_from_imu_xyzw" is the IMU's mount rotation
+(absent = axes aligned) and applies to both; with gravity levelling on, frames and
+poses are then in the IMU's axes. Poses are sensor-to-world at the end of each spin,
 identical in convention to the standalone publisher (which this worker shares its
 odometry core with). A malformed frame aborts the worker: the server restarts it
 and surfaces the error on the ingest connection. Diagnostics go to stderr, never
@@ -42,7 +45,7 @@ from kiss_icp.kiss_icp import KissICP
 import numpy as np
 
 from .bias import GyroBiasEstimator
-from .deskew import IMU_RECORD_BYTES, GyroDeskewer
+from .deskew import IMU_RECORD_BYTES, GyroDeskewer, mount_matrix
 from .gravity import GravityAligner
 from .imu_prior import register_frame_with_prior, rodrigues
 from .publisher import matrix_to_pose
@@ -79,6 +82,7 @@ def main() -> None:
     prev_spin_end_us: float | None = None
     min_range_m = 0.0
     max_range_m = float("inf")
+    mount: np.ndarray | None = None  # lidar <- imu
 
     while True:
         try:
@@ -102,6 +106,7 @@ def main() -> None:
             if message.get("no_deskew"):
                 config.data.deskew = False
             imu = message.get("imu")
+            mount = mount_matrix(message.get("lidar_from_imu_xyzw"))
             if imu:
                 # Gyro integration replaces KISS-ICP's delta-extrapolated
                 # compensation; leaving both on would double-correct the spin.
@@ -114,6 +119,7 @@ def main() -> None:
                         tau_s=float(imu.get("bias_tau_ms", 10_000.0)) / 1000.0,
                         stationary_rad_s=float(imu.get("bias_stationary_rad_s", 0.01)),
                     ),
+                    lidar_from_imu=mount,
                 )
                 yaw_axis_idx = "xyz".index(str(imu.get("yaw_axis", "z")))
             else:
@@ -149,7 +155,9 @@ def main() -> None:
             # Deskew-only request (merged-dual pipeline): correct a cloud's
             # within-spin rotation against the buffered gyro WITHOUT running
             # registration. offset_us overrides the init offset per call so
-            # one worker can serve both sensors' clock offsets. applied=False
+            # one worker can serve both sensors' clock offsets, and
+            # lidar_from_imu_xyzw overrides the init mount the same way (the two
+            # lidars sit at different angles to the one IMU). applied=False
             # echoes the points unchanged (gyro did not cover the window).
             if deskewer is None:
                 raise RuntimeError("deskew without an imu init block")
@@ -163,6 +171,7 @@ def main() -> None:
                 float(message.get("t0_us", 0.0)),
                 float(message.get("duration_us", 0.0)),
                 offset_us=None if offset is None else float(offset),
+                lidar_from_imu=mount_matrix(message.get("lidar_from_imu_xyzw")),
             )
             applied = corrected is not None
             frame = corrected if applied else points.astype(np.float64)
@@ -196,6 +205,13 @@ def main() -> None:
                     imu_deskew = True
             imu_gravity = False
             if aligner is not None:
+                # A tilted lidar is first turned into the IMU's axes, which are level
+                # on the head. From here on (cold start, levelling, yaw prior, map) it
+                # is the same as an upright lidar. Levelling straight from the tilted
+                # axes would start the map tilted until the filter is warm, and would
+                # turn head tilt into yaw the prior knows nothing about.
+                if mount is not None:
+                    frame = frame @ mount  # row vectors: mount transposed, lidar -> imu
                 aligned = aligner.align(frame)
                 if aligned is not None:
                     frame = aligned
@@ -238,7 +254,8 @@ def main() -> None:
                     # axis when the leveller runs; the full 3-axis prior is
                     # only coherent without levelling.
                     if aligner is not None:
-                        rotation = rotation.copy()
+                        # The frame is in IMU axes here (see above), so is the prior.
+                        rotation = rotation.copy() if mount is None else mount.T @ rotation
                         for i in range(3):
                             if i != yaw_axis_idx:
                                 rotation[i] = 0.0

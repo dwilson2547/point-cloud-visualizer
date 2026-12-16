@@ -22,6 +22,25 @@ import { IMU_RECORD_BYTES } from './protocol.js';
 // perfectly valid records and forced a resync per gap.
 const MAX_SEQ_DELTA = 16;
 
+// The stream sometimes loses the last 12 bytes of a record (13 times in walk 1), so
+// the next record's header lands where this one's floats belong. Read as floats
+// those bytes are finite and wildly wrong (2.7e31 m/s²), which one sample is enough
+// to wreck the gravity filter with. No real reading looks like a header that
+// continues this record's sequence number and clock.
+const CUT_AT = 8;
+const MAX_HEADER_GAP_US = 1_000_000;
+
+function cutShort(buffer: Buffer, offset: number): boolean {
+  const next = offset + CUT_AT;
+  return (
+    buffer[next] >= 1 &&
+    buffer[next] <= 3 &&
+    buffer[next + 1] <= 3 &&
+    seqGapAcceptable(buffer.readUInt16LE(offset + 2), buffer.readUInt16LE(next + 2)) &&
+    ((buffer.readUInt32LE(next + 4) - buffer.readUInt32LE(offset + 4)) >>> 0) < MAX_HEADER_GAP_US
+  );
+}
+
 function seqGapAcceptable(prevSeq: number, nextSeq: number): boolean {
   const delta = (nextSeq - prevSeq) & 0xffff;
   return delta >= 1 && delta <= MAX_SEQ_DELTA;
@@ -44,12 +63,15 @@ export class ImuRecordFramer {
     ) {
       return false;
     }
-    return true;
+    return !cutShort(buffer, offset);
   }
 
   private resync(): void {
-    while (this.remainder.byteLength >= 2 * IMU_RECORD_BYTES) {
+    for (;;) {
       for (let phase = 0; phase < IMU_RECORD_BYTES; phase += 1) {
+        // Judging a phase takes two whole records. With fewer bytes than that,
+        // keep them all and wait: sliding now would drop phases never looked at.
+        if (this.remainder.byteLength < phase + 2 * IMU_RECORD_BYTES) return;
         if (
           ImuRecordFramer.validRecordAt(this.remainder, phase) &&
           ImuRecordFramer.validRecordAt(this.remainder, phase + IMU_RECORD_BYTES) &&

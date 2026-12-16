@@ -129,3 +129,39 @@ test('resyncs repeatedly across alternating text insertions', () => {
   assert.ok(emittedRecords >= 100 - 3 * 2, `recovered ${emittedRecords} of 100 records`);
   assert.ok(emittedRecords <= 100, 'no phantom records');
 });
+
+test('resync waits for more bytes instead of reading past a short buffer', () => {
+  // Whatever the chunking, a shifted stream must sync without throwing. With 40-58
+  // bytes buffered only some phases have two whole records to judge; the reader used
+  // to run off the end there (walk 1's journal, 2026-12-14).
+  const records = Array.from({ length: 12 }, (_, i) => record(2, 100 + i, 1000 + i * 2500));
+  for (let garbage = 0; garbage < 20; garbage += 1) {
+    for (const chunkBytes of [1, 7, 20, 40, 43, 58, 59]) {
+      const stream = Buffer.concat([Buffer.alloc(garbage, 0x50), ...records]);
+      const framer = new ImuRecordFramer();
+      const out: Buffer[] = [];
+      for (let at = 0; at < stream.byteLength; at += chunkBytes) {
+        out.push(...framer.push(stream.subarray(at, at + chunkBytes)));
+      }
+      assert.deepEqual(
+        Buffer.concat(out),
+        Buffer.concat(records),
+        `garbage ${garbage}, chunks of ${chunkBytes}: every record recovered`,
+      );
+    }
+  }
+});
+
+test('drops a record that was cut short and keeps the one after it', () => {
+  const records = Array.from({ length: 8 }, (_, i) => record(1 + (i % 2), 65533 + i, 0xffffff00 + i * 2500));
+  const stream = Buffer.concat([...records.slice(0, 4), records[4].subarray(0, 8), ...records.slice(5)]);
+  const expected = Buffer.concat([...records.slice(0, 4), ...records.slice(5)]);
+  for (const chunkBytes of [stream.byteLength, 20, 7]) {
+    const framer = new ImuRecordFramer();
+    const out: Buffer[] = [];
+    for (let at = 0; at < stream.byteLength; at += chunkBytes) {
+      out.push(...framer.push(stream.subarray(at, at + chunkBytes)));
+    }
+    assert.deepEqual(Buffer.concat(out), expected, `chunks of ${chunkBytes}`);
+  }
+});

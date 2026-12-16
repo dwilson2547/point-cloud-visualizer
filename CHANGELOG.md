@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.9.19] — 2026-12-16
+
+### Dual head: correct lidar geometry and IMU rotation
+
+- **Lidar transform**: the two lidars tilt about the sensors' x axis, not y. The nominal is corrected and
+  the merged replay now uses a transform measured from the recorded walks. Agreement between the two
+  lidars goes from 8% to 77% (walk 4).
+- **IMU mount**: gyro and gravity readings are rotated into each lidar's axes before use. New optional
+  `raw_capture.imu.lidar_from_imu_xyzw` and forwarder flag `--lidar-from-imu-xyzw`; dual-head captures
+  need it, single-head ones do not. Agreement on fast turns goes from 64% to 84% (walk 1).
+- **IMU reader**: no longer throws on a short unsynced buffer, which would have ended a live capture, and
+  drops records that were cut short instead of passing on values like 1e31.
+- **Merged replay**: recovers walk 1's IMU records on load, and feeds the gyro ahead of the spins so every
+  spin is deskewed (it was 834 of 3,002).
+- `dual_calibrate --json-out` writes the format `--extrinsic-json` reads.
+- `hardware/carrier_v1/`: first carrier board design added. Not ready to order, see its README.
+
+Write-up: `docs/issues/2026_12_16_dual_head_wrong_hinge_axis.md`.
+
 ## [0.9.18] — 2026-12-15
 
 ### Merged-dual pipeline: per-sensor gyro deskew (validation pending the recapture)

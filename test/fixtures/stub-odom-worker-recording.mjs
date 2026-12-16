@@ -72,6 +72,7 @@ process.stdin.on('data', (chunk) => {
         max_range: message.max_range,
         imu: initImu,
         imu_gravity: message.imu_gravity ?? null,
+        lidar_from_imu_xyzw: message.lidar_from_imu_xyzw ?? null,
       });
       process.stdout.write(JSON.stringify({ type: 'ready' }) + '\n');
       continue;

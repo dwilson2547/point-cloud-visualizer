@@ -13,6 +13,8 @@
 // source required) the session additionally enables gyro-based deskew: the server
 // streams gyro records to the odometry worker, which integrates them per spin
 // (docs/vlp16-moving-odometry.md). Constants come from scripts/analyze-imu-sync.ts.
+// On the dual head also pass --lidar-from-imu-xyzw: its lidars are tilted 45 deg
+// and its IMU is not (docs/dual-vlp16-head.md).
 //
 // With --spool-dir the forwarder becomes outage-tolerant (docs/nuc-capture-relay.md):
 // a lost server connection no longer ends the capture — frames spool to the buffer
@@ -29,6 +31,7 @@ import { WebSocket } from 'ws';
 import { FrameSpool } from './forwarder-spool.js';
 import { RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET, RAW_IMU_FORMAT, IMU_RECORD_BYTES } from './protocol.js';
 import { ImuRecordFramer } from './imu-framer.js';
+import { isUnitQuaternion, type Quaternion } from './dual-head-extrinsics.js';
 
 interface Options {
   serverUrl: string;
@@ -59,6 +62,9 @@ interface Options {
   // Gravity alignment (raw_capture.odometry.imu_gravity): accel EMA levels each
   // spin's frame. Presence enables it.
   imuGravityTauMs?: number;
+  // Mount rotation IMU axes -> this lidar's axes (raw_capture.imu.
+  // lidar_from_imu_xyzw). Needed on the dual head; omitted = aligned.
+  lidarFromImuXyzw?: Quaternion;
   // Outage buffering (docs/nuc-capture-relay.md): with --spool-dir the
   // forwarder survives a lost server connection — frames spool to the buffer
   // SSD while disconnected, the session auto-resumes on reconnect (the server
@@ -88,6 +94,11 @@ function parseArgs(argv: string[]): Options {
   if (imuDeskewYawAxis && !['x', 'y', 'z'].includes(imuDeskewYawAxis)) {
     throw new Error(`--imu-deskew-yaw-axis must be x, y or z, got ${imuDeskewYawAxis}`);
   }
+  const mount = values.get('--lidar-from-imu-xyzw');
+  const lidarFromImuXyzw = mount ? mount.split(',').map(Number) : undefined;
+  if (lidarFromImuXyzw && !isUnitQuaternion(lidarFromImuXyzw)) {
+    throw new Error(`--lidar-from-imu-xyzw must be a unit quaternion x,y,z,w, got ${mount}`);
+  }
   return {
     serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
     sessionId: need('--session-id'),
@@ -108,6 +119,7 @@ function parseArgs(argv: string[]): Options {
     imuDeskewSign: optional('--imu-deskew-sign'),
     imuDeskewOffsetUs: optional('--imu-deskew-offset-us'),
     imuGravityTauMs: optional('--imu-gravity-tau-ms'),
+    lidarFromImuXyzw,
     spoolDir: values.get('--spool-dir') || undefined,
     spoolMaxGb: optional('--spool-max-gb'),
   };
@@ -227,7 +239,14 @@ function main(): void {
     return {
       sensor: 'vlp16',
       calibration,
-      ...(hasImu ? { imu: { format: RAW_IMU_FORMAT } } : {}),
+      ...(hasImu
+        ? {
+            imu: {
+              format: RAW_IMU_FORMAT,
+              ...(options.lidarFromImuXyzw ? { lidar_from_imu_xyzw: options.lidarFromImuXyzw } : {}),
+            },
+          }
+        : {}),
       odometry: {
         ...(options.minRange !== undefined ? { min_range: options.minRange } : {}),
         ...(options.maxRange !== undefined ? { max_range: options.maxRange } : {}),
@@ -442,6 +461,9 @@ function main(): void {
   const hasDeskew = Boolean(
     options.imuDeskewYawAxis || options.imuDeskewSign !== undefined || options.imuDeskewOffsetUs !== undefined,
   );
+  if (options.lidarFromImuXyzw && !hasImu) {
+    throw new Error('--lidar-from-imu-xyzw requires --imu-serial or --imu-tcp');
+  }
   if (hasDeskew && !hasImu) {
     throw new Error('--imu-deskew-* requires --imu-serial or --imu-tcp');
   }

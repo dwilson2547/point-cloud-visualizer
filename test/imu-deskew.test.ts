@@ -94,6 +94,23 @@ test('imu_deskew without an imu stream is rejected at session creation', async (
   assert.match(String(error.message), /imu_deskew requires raw_capture\.imu/);
 });
 
+test('a mount rotation that is not a unit quaternion is rejected at session creation', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-deskew-'));
+  const port = await reservePort();
+  const server = await startServer(port, dataDir);
+  t.after(async () => {
+    await stopServer(server);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const ws = await connect(`ws://127.0.0.1:${port}/ws/ingest`, 'imu-mount-reject');
+  const messages = messagesOf(ws);
+  createSession(ws, { imu: { format: 'bno085_v1', lidar_from_imu_xyzw: [45, 0, 0] } });
+  const error = await messages.nextJson();
+  assert.equal(error.type, 'error');
+  assert.match(String(error.message), /lidar_from_imu_xyzw must be a unit quaternion/);
+});
+
 test('a deskew-configured capture forwards gyro records and spin timing to the worker', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-deskew-'));
   const stubLog = path.join(dataDir, 'stub-log.jsonl');
@@ -114,7 +131,7 @@ test('a deskew-configured capture forwards gyro records and spin timing to the w
   const ws = await connect(`ws://127.0.0.1:${port}/ws/ingest`, 'imu-deskew');
   const messages = messagesOf(ws);
   createSession(ws, {
-    imu: { format: 'bno085_v1' },
+    imu: { format: 'bno085_v1', lidar_from_imu_xyzw: [-0.6, 0, 0, 0.8] },
     odometry: {
       imu_deskew: { yaw_axis: 'z', sign: -1, offset_us: -8_760_000 },
       imu_gravity: { time_constant_ms: 800 },
@@ -148,6 +165,7 @@ test('a deskew-configured capture forwards gyro records and spin timing to the w
   // explicit config value would flow through the same path.
   assert.deepEqual(init.imu, { yaw_axis: 'z', sign: -1, offset_us: -8_760_000, bias_tau_ms: 10_000 });
   assert.deepEqual(init.imu_gravity, { tau_ms: 800 });
+  assert.deepEqual(init.lidar_from_imu_xyzw, [-0.6, 0, 0, 0.8], 'mount rotation reaches the worker');
 
   const imu = events.find((event) => event.event === 'imu');
   assert.ok(imu, 'worker saw an imu message');

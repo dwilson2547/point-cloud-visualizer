@@ -14,8 +14,10 @@ records), yet the journal on the NUC received only ~57 valid records/s:
 
 - 55% of the `.imu` sidecar bytes failed structural validation,
 - 100+ "clock reset" resets appeared in the record stream,
-- the resulting deskew offsets derived from the journal were garbage, making walk1 unusable for
-  offline deskew reprocessing / extrinsic calibration.
+- deskew from the journal as written was useless.
+
+The journal itself is recoverable (2026-12-16): no bytes were lost, only the record boundaries, and
+running the stored payloads through `ImuRecordFramer` returns 105,680 usable records.
 
 The 10s live stream test (`/tmp/imu-live.bin`, 3935 records) was clean — 0 text bytes, all records
 structurally valid — proving the device and the serial link were healthy and the corruption happened in
@@ -100,6 +102,27 @@ Against the real 10s live capture (3935 records) fed in 512-byte serial chunks, 
   **byte-identical** to the pristine run — text insertion now costs zero records,
 - 4 unit tests in `test/imu-framer.test.ts` cover phase sync, mid-stream text recovery, seq-gap
   forwarding, and repeated alternating-text resync; full suite 65 pass / 0 fail.
+
+## Follow-up (2026-12-16): resync read past short buffers
+
+`resync` tried all 20 phases as soon as 40 bytes were buffered, but judging phase *p* takes *p* + 40
+bytes. An unsynced buffer of 40–58 bytes could therefore read past its end and throw
+`ERR_OUT_OF_RANGE`, which nothing in the forwarder catches: a live capture would have ended. Found by
+re-framing walk 1. `resync` now keeps the bytes and waits when a phase cannot be judged yet. The test
+`resync waits for more bytes instead of reading past a short buffer` runs every phase against seven
+chunk sizes.
+
+## Follow-up (2026-12-16): records cut short passed validation
+
+13 times in walk 1 a record is missing its last 12 bytes and the next record follows directly. The next
+header then sits where the floats belong. Those bytes are finite floats, so the record passed, with
+values such as 2.7e31 m/s² or 32.5 rad/s. One such accelerometer sample swamps the gravity filter
+(1.5 s time constant) for over a minute; one such gyro sample adds about 9° to a spin.
+
+`ImuRecordFramer` now rejects a record whose floats begin with a header that continues its sequence
+number and clock, then resyncs onto that header, so only the cut record is lost. Test: `drops a record
+that was cut short and keeps the one after it`. Where the 12 bytes go missing (firmware, USB or reader)
+is not known.
 
 ## Files changed
 

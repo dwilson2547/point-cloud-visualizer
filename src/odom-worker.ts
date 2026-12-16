@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 
+import type { Quaternion } from './dual-head-extrinsics.js';
+
 // Bridge to the Python KISS-ICP odometry worker (clients/kiss-icp/pcv_kiss_icp/odom_worker.py).
 // Framing on the child's stdin/stdout (see that file for the full protocol):
 //   stdin:  JSON line {"type":"spin","n":N,"t0_us":T0,"duration_us":D} + N*3 float32 LE xyz
@@ -83,6 +85,9 @@ export class OdomWorker {
       // When set, the worker also gets an "imu_gravity" block in init and accel
       // records via sendImu; each spin's frame is levelled to the gravity EMA.
       imuGravity?: ImuGravityOptions;
+      // Mount rotation, IMU axes -> lidar axes (xyzw). Applies to both the gyro
+      // and the gravity reference; omitted = axes aligned (the single head).
+      lidarFromImuXyzw?: Quaternion;
     },
   ) {
     this.imuDeskew = options.imuDeskew ?? null;
@@ -140,6 +145,7 @@ export class OdomWorker {
             }
           : {}),
         ...(this.imuGravity ? { imu_gravity: { tau_ms: this.imuGravity.timeConstantMs ?? 1500 } } : {}),
+        ...(options.lidarFromImuXyzw ? { lidar_from_imu_xyzw: options.lidarFromImuXyzw } : {}),
       }) + '\n',
     );
   }
