@@ -33,3 +33,48 @@ Yaw propagation already existed (gyro prior between spin ends, 20° ICP gate, co
 
 - ICP-feedback bias refinement was deliberately excluded (per-spin ICP noise ≫ the 0.011° a 100 ms window of this bias accumulates); revisit only if a capture shows mid-walk bias drift the parked-start estimate misses.
 - The replay is not batch-deterministic (6,570 vs 6,226 batches across runs of the same journal) — worth understanding before relying on replay A/Bs for fine-grained comparisons; loop-count / closure-yaw / ray-clean retention are the robust cross-session metrics.
+
+## Follow-up 2026-12-16: offsets above 0.57 °/s were never learned (0.9.20)
+
+The mean gate in step 5 compares the raw reading with zero, so it only works while the sensor's own offset
+is below the gate (0.01 rad/s = 0.57 °/s). The BNO085's is. The ICM-42688-P planned for the handheld is
+specified at ±0.5 °/s typical (TDK DS-000347 rev 1.2, table 1), so some chips would never have been
+corrected. The log's `gyro_bias` would have stayed at exactly zero, which is the only sign of it.
+
+Raising the gate does not work: about one moving second in ten (123 of 1,160 on seven recorded walks) passes
+the std gate while turning at anywhere from 0.6 to 30 °/s. What does separate them is repetition. Parked
+seconds read the same each time, and hand-held ones do not.
+
+The estimator now:
+
+- takes five steady seconds in a row whose means agree within 0.1 °/s on every axis as a parked rig, for
+  offsets up to 3 °/s. The first such run sets the estimate;
+- measures the gate from that run, or from zero before there is one. It does not follow the estimate: in a
+  first version it did, and slow turning could drag both along (simulated, 2.5 °/s after a minute);
+- replaces a known offset with one outside the gate only after 15 seconds of agreement, so a short steady
+  pan cannot overwrite what a parked start established;
+- starts the count again when samples are missing;
+- prints a warning to the server log after 20 steady seconds in a row with no offset learned.
+
+**Checked** by adding known offsets (0 to 2 °/s per axis) to seven recorded walks and running the old and new
+estimator on each. "Error" is the largest axis error of the final estimate.
+
+| Added offset, °/s | Old, final error | New, final error |
+|---|---|---|
+| none | 0.00–0.02 (`roomwave2` 0.25) | 0.00–0.02 (`roomwave2` 0.20) |
+| 1.0 on y | 0.41–1.05 | 0.00–0.02 (`roomwave2` 0.20) |
+| 2, −2, 2 | 2.00–2.12, never learned | 0.00–0.02 (`roomwave2` 0.20) |
+
+In the last 20 s of `roomwave2` the z reading settles at about −0.2 °/s instead of its earlier +0.12. Whether
+the rig was still turning slowly or the offset moved is not known.
+
+**Limits:**
+
+- The rig has to stand still for about five seconds before a large offset is known. Until then it is
+  integrated uncorrected, so start captures parked.
+- A perfectly steady turn slower than 3 °/s, such as a motorised turntable, is taken for an offset if it
+  comes before the first park or lasts 15 seconds.
+- The 0.1 °/s agreement was measured with a BNO085. It has not been tried on ICM-42688-P data. White noise
+  of 0.01 rad/s added to four walks (the ICM-42688-P is specified at 0.0005 rad/s rms over 100 Hz) delayed
+  the first run from 5–57 s to 11–59 s; 0.03 rad/s prevented it. How the lidar's motor vibration reads on
+  that chip is unknown. If the warning above appears on a parked rig, this is the number to revisit.

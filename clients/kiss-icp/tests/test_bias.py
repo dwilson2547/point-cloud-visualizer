@@ -4,6 +4,7 @@ import sys
 import json
 
 import numpy as np
+import pytest
 
 import pcv_kiss_icp
 
@@ -114,6 +115,121 @@ def test_first_observation_seeds_directly():
     # moved by alpha = window/(tau+window) toward the new observation
     alpha = 1.0 / 11.0
     assert np.allclose(est.bias, [0.001 + alpha * 0.001, -0.002, 0.003])
+
+
+DEG = np.pi / 180.0
+
+
+def feed_seconds(est, means_dps, start_s=0):
+    """One second of samples per row of per-axis mean rates (°/s), with motor-like noise."""
+    rng = np.random.default_rng(start_s)
+    n = int(HZ)
+    for k, mean in enumerate(means_dps):
+        times = (start_s + k) * 1e6 + np.arange(n) * (DT * 1e6)
+        rates = np.asarray(mean) * DEG + rng.normal(0.0, 0.005, size=(n, 3))
+        for i in range(0, n, 20):
+            est.add_samples(times[i : i + 20], rates[i : i + 20])
+    return start_s + len(means_dps)
+
+
+@pytest.mark.parametrize("bias_dps", [(0.0, 0.0, 0.75), (-0.8, 0.5, -0.9), (2.0, -2.0, 2.0)])
+def test_parked_rig_learns_a_bias_above_the_motion_threshold(bias_dps):
+    # An ICM-42688-P is typically ±0.5 °/s off; the threshold is 0.57 °/s.
+    est = GyroBiasEstimator()
+    feed_seconds(est, [bias_dps] * 10)
+    assert np.allclose(est.bias / DEG, bias_dps, atol=0.05), est.bias / DEG
+
+
+def test_steady_slow_turning_is_not_a_bias():
+    # Yaw means of consecutive steady seconds while walking (2026-12-15, t=43..47):
+    # every std passes the gate, but no two seconds read the same.
+    est = GyroBiasEstimator()
+    feed_seconds(est, [(-0.13, -0.05, z) for z in (1.17, 1.07, 1.40, 0.88, 1.65, 1.17, 1.07, 1.40)])
+    assert est.observations == 0
+    assert np.all(est.bias == 0.0)
+
+
+def test_movement_restarts_the_run():
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 1.0)] * 4)
+    t = feed_seconds(est, [(0.0, 0.0, 20.0)], t)
+    t = feed_seconds(est, [(0.0, 0.0, 1.0)] * 4, t)
+    assert est.observations == 0
+    feed_seconds(est, [(0.0, 0.0, 1.0)] * 3, t)
+    assert abs(est.bias[2] / DEG - 1.0) < 0.05
+
+
+def test_parking_replaces_a_wrong_first_guess():
+    # Turning at -0.9 °/s cancels a +0.9 °/s bias, so the raw mean is ~0 and looks parked.
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 0.0)] * 2)
+    assert est.observations > 0 and abs(est.bias[2] / DEG) < 0.05
+    feed_seconds(est, [(0.0, 0.0, 0.9)] * 8, t)
+    assert abs(est.bias[2] / DEG - 0.9) < 0.05
+
+
+def test_threshold_is_measured_from_the_learned_bias():
+    # The same cancelling turn after the bias is known must not pull it toward zero.
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 0.9)] * 10)
+    learned = est.bias.copy()
+    feed_seconds(est, [(0.0, 0.0, z) for z in (0.0, 0.2, 0.05, 0.25)], t)
+    assert np.allclose(est.bias, learned)
+
+
+def test_slow_turning_cannot_drag_the_estimate_along():
+    # Each second reads 0.35 or 0.55 °/s above the estimate: always within the
+    # threshold of it, never two alike.
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 0.0)] * 10)
+    for k in range(60):
+        t = feed_seconds(est, [(0.0, 0.0, est.bias[2] / DEG + 0.35 + 0.2 * (k % 2))], t)
+    assert abs(est.bias[2]) < 0.01
+
+
+def test_first_park_corrects_a_first_guess_that_is_slightly_off():
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 0.5)])
+    assert abs(est.bias[2] / DEG - 0.5) < 0.1
+    feed_seconds(est, [(0.0, 0.0, 1.0)] * 7, t)
+    assert abs(est.bias[2] / DEG - 1.0) < 0.05
+
+
+def test_missing_samples_break_a_run():
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 1.0)] * 4)
+    t = feed_seconds(est, [(0.0, 0.0, 1.0)] * 3, t + 30)
+    assert est.observations == 0
+    feed_seconds(est, [(0.0, 0.0, 1.0)] * 4, t)
+    assert abs(est.bias[2] / DEG - 1.0) < 0.05
+
+
+def test_steady_pan_does_not_replace_a_parked_estimate():
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 0.1)] * 60)
+    feed_seconds(est, [(0.0, 0.0, 2.0)] * 8, t)
+    assert abs(est.bias[2] / DEG - 0.1) < 0.05
+
+
+def test_long_park_replaces_an_estimate_learned_while_turning():
+    est = GyroBiasEstimator()
+    t = feed_seconds(est, [(0.0, 0.0, 2.0)] * 7)
+    assert abs(est.bias[2] / DEG - 2.0) < 0.05
+    feed_seconds(est, [(0.0, 0.0, 0.1)] * 18, t)
+    assert abs(est.bias[2] / DEG - 0.1) < 0.05
+
+
+def test_configured_threshold_above_the_cap_still_works():
+    est = GyroBiasEstimator(stationary_rad_s=0.08)
+    feed_seconds(est, [(0.0, 0.0, 3.5)] * 3)
+    assert abs(est.bias[2] / DEG - 3.5) < 0.1
+
+
+def test_warns_when_steady_seconds_never_agree(capfd):
+    est = GyroBiasEstimator()
+    feed_seconds(est, [(0.0, 0.0, 1.0 + 0.3 * (k % 2)) for k in range(30)])
+    assert est.observations == 0
+    assert capfd.readouterr().err.count("gyro bias:") == 1
 
 
 def test_gap_between_batches_counts_on_the_timeline():

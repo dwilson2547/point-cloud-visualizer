@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.9.20] — 2026-12-16
+
+### Gyro bias: sensors with a larger offset are corrected too
+
+- The bias estimator only looked at parked seconds reading under 0.57 °/s, so a sensor with a larger
+  offset was never corrected, with no warning. The ICM-42688-P planned for the handheld is typically
+  ±0.5 °/s off. It now also accepts five steady seconds in a row that read the same, up to 3 °/s.
+- Once an offset is known, "parked" is judged relative to it instead of to zero, and only 15 such seconds
+  can replace it with something further away.
+- The worker now warns when the rig looks parked for 20 s and no offset could be learned.
+- On seven recorded walks with up to 2 °/s added per axis, the final estimate is within 0.02 °/s on six and
+  0.20 °/s on the seventh (`roomwave2`, 0.25 °/s before this change with nothing added).
+
+Details: follow-up in `docs/issues/2026_12_15_gyro_yaw_bias.md`.
+
 ## [0.9.19] — 2026-12-16
 
 ### Dual head: correct lidar geometry and IMU rotation

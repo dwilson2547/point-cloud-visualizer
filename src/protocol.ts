@@ -82,10 +82,12 @@ export interface RawCaptureConfig {
       // prior — 76.5° over an 11-minute walk. Estimated from stationary
       // (ZUPT) windows with this EMA time constant in ms (default 10000).
       bias_tau_ms?: number;
-      // A trailing gyro window whose per-axis mean rates are all below this
-      // (rad/s) counts as stationary and feeds the bias EMA (default 0.01 —
-      // means, not stds: the lidar's motor vibrates a parked rig hard enough
-      // that gyro x stds reach 0.06 rad/s while its mean stays at the bias).
+      // A trailing gyro window whose per-axis mean rates are all within this
+      // (rad/s) of a reference counts as stationary and feeds the bias EMA
+      // (default 0.01 — means, not stds: the lidar's motor vibrates a parked rig
+      // hard enough that gyro x stds reach 0.06 rad/s while its mean stays at the
+      // bias). The reference is zero until five steady seconds in a row read the
+      // same, which is also how a bias larger than this is found.
       bias_stationary_rad_s?: number;
     };
     // Gravity alignment: low-pass the accelerometer into a gravity reference and
