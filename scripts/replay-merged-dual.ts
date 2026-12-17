@@ -1,7 +1,7 @@
 // Merged-dual replay: the pre-pipeline fusion stage for the dual VLP-16 head
 // (docs/dual-vlp16-head.md). Replays TWO raw-capture journals (the same walk,
 // one per sensor) offline, assembles each sensor's spins independently, pairs
-// them by wall-clock, transforms B's points into A's frame with the FROZEN
+// them by the lidars' own clocks, transforms B's points into A's frame with the FROZEN
 // extrinsic (measured value in code, or a calibrated JSON), and runs ONE odometry worker
 // (KISS-ICP) over each merged cloud — exactly the user's architecture: build
 // the pre-pipeline point cloud ourselves, then feed it in for global odometry.
@@ -19,10 +19,11 @@
 // src/dual-head-extrinsics.ts's shape; without it the measured v1-head value in
 // that module is used.
 //
-// Two clocks note: the sensors' µs counters are independent, so pairing goes by
-// the journal frames' wall-clock stamps (arrival), and per-point timestamps for
-// the merged window are computed on the wall clock (each point's sensor-relative
-// time mapped through its own spin's wall interval).
+// Two clocks note: the sensors' µs counters are independent, but both run at the
+// same rate, so they differ by one constant per recording. lidarClockOffset
+// measures it, and pairing and the merged per-point timestamps go by it. The
+// journal's wall stamps are arrival times, up to 3 s late on the recorded walks;
+// they only pick the replay window and pace the gyro feed.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,7 +31,7 @@ import process from 'node:process';
 import { WebSocket } from 'ws';
 
 import { readRawJournal } from '../src/raw-journal.js';
-import { SpinAssembler, type Spin } from '../src/spin-assembler.js';
+import { SpinAssembler, TOP_OF_HOUR_US, VLP16_PACKET_BYTES, type Spin } from '../src/spin-assembler.js';
 import { OdomWorker } from '../src/odom-worker.js';
 import { encodeDeskewed } from '../src/raw-capture.js';
 import {
@@ -99,20 +100,31 @@ export interface MergedReplayResult {
 }
 
 export interface TrajectorySample {
-  t: number; // seconds from first merged spin (wall clock)
+  t: number; // seconds from first merged spin (A's lidar clock)
   xyz: [number, number, number];
   q: [number, number, number, number]; // xyzw
   points: number;
   hasB: boolean;
 }
 
-interface TimedSpin {
+export interface TimedSpin {
   spin: Spin;
-  wallStartUs: number;
-  wallEndUs: number;
+  arrivalUs: number; // wall stamp of the packet that completed it; late by the delivery delay
 }
 
-export type { TimedSpin };
+export interface SpinPair {
+  a: TimedSpin;
+  b: TimedSpin | null;
+  lagUs: number; // how long after A's spin B's began (negative: before); 0 without B
+}
+
+type RawJournal = ReturnType<typeof readRawJournal>;
+
+// The lidar packet in a journal frame, or null for IMU records and malformed envelopes.
+function lidarPacket(payload: Buffer, tagged: boolean): Buffer | null {
+  if (!tagged) return payload;
+  return payload.byteLength > 0 && payload[0] === RAW_FRAME_KIND_PACKET ? payload.subarray(1) : null;
+}
 
 // Assemble one sensor's spins from its journal over an ABSOLUTE wall-clock
 // interval. The interval comes from A's journal start (skip/max are relative to
@@ -120,11 +132,8 @@ export type { TimedSpin };
 // on walk4: B's journal begins 22.8 s after A's), so windows computed relative
 // to each journal's own start would cover different segments of the walk and
 // the pairing would starve.
-// Wall-clock interval per spin: the completing frame's arrival stamp minus the
-// spin's sensor-clock duration (the two clocks run at the same nominal rate;
-// sub-ms error is irrelevant for pairing and merged timestamp normalization).
 export function collectSpins(
-  journal: ReturnType<typeof readRawJournal>,
+  journal: RawJournal,
   label: string,
   startUs: number,
   endUs: number,
@@ -145,13 +154,8 @@ export function collectSpins(
   for (const frame of journal.frames) {
     if (frame.wallUs > endUs) break;
     if (frame.wallUs < startUs) continue;
-    let packet = frame.payload;
-    if (tagged) {
-      if (frame.payload.byteLength === 0 || frame.payload[0] !== RAW_FRAME_KIND_PACKET) {
-        continue; // IMU records / malformed envelopes are not merged-replay input
-      }
-      packet = frame.payload.subarray(1);
-    }
+    const packet = lidarPacket(frame.payload, tagged);
+    if (!packet) continue;
     let completed: Spin[];
     try {
       completed = assembler.addPacket(packet);
@@ -159,36 +163,8 @@ export function collectSpins(
       continue; // malformed packet: same tolerance as the live raw inlet
     }
     for (const spin of completed) {
-      spins.push({ spin, wallStartUs: frame.wallUs - spin.durationUs, wallEndUs: frame.wallUs });
+      spins.push({ spin, arrivalUs: frame.wallUs });
     }
-  }
-  // Arrival bursts: the journal's wall stamps are RECEIVE times, and buffering
-  // (NIC/driver/socket) flushes several packets at once — measured on walk4-B,
-  // three whole spins completed within 2 ms of wall time (true period 100 ms).
-  // The naive [arrival - duration, arrival] interval is then shifted late by
-  // whole spin periods for every spin but the last in the burst, and pairing
-  // starves (28% of B's spins unmatchable). Reconstruct true intervals from the
-  // SENSOR-clock deltas within each burst: the last spin anchors the wall time,
-  // earlier spins are pushed back by their sensor-time separation (the crystals
-  // run at the same nominal rate, so deltas are accurate).
-  const BURST_GAP_US = 20_000; // true inter-spin gaps are ~100 ms
-  for (let i = 0; i < spins.length; ) {
-    let burstEnd = i;
-    while (
-      burstEnd + 1 < spins.length &&
-      spins[burstEnd + 1].wallEndUs - spins[burstEnd].wallEndUs < BURST_GAP_US
-    ) {
-      burstEnd += 1;
-    }
-    const anchor = spins[burstEnd];
-    const anchorSensorEndUs = anchor.spin.timestampUs + anchor.spin.durationUs;
-    for (let k = i; k < burstEnd; k += 1) {
-      const s = spins[k];
-      const sensorEndUs = s.spin.timestampUs + s.spin.durationUs;
-      s.wallEndUs = anchor.wallEndUs - (anchorSensorEndUs - sensorEndUs);
-      s.wallStartUs = s.wallEndUs - s.spin.durationUs;
-    }
-    i = burstEnd + 1;
   }
   return { spins, calibration, odometry };
 }
@@ -206,7 +182,7 @@ const IMU_FEED_LEAD_US = 5_000_000;
 // Payloads are re-framed: captures made before ImuRecordFramer existed (walk 1)
 // hold good records at the wrong byte phase, and this recovers them.
 function collectImuFrames(
-  journal: ReturnType<typeof readRawJournal>,
+  journal: RawJournal,
   startUs: number,
   endUs: number,
 ): { wallUs: number; payload: Buffer }[] {
@@ -224,69 +200,159 @@ function collectImuFrames(
   return frames;
 }
 
-// Two-pointer pairing on wall-clock intervals: each A spin takes the B spin
-// with the largest temporal overlap; each B spin is used at most once. A B spin
-// with no overlap is skipped (the rig's two spins start within ~100 ms of each
-// other, so overlaps are the norm; stragglers at stream start/end are dropped).
-// Exported for the extrinsics/pairing unit tests.
-export function pairSpins(a: TimedSpin[], b: TimedSpin[]): { a: TimedSpin; b: TimedSpin | null }[] {
-  const pairs: { a: TimedSpin; b: TimedSpin | null }[] = [];
-  let j = 0;
-  for (const aSpin of a) {
-    let best: TimedSpin | null = null;
-    let bestIndex = -1;
-    let bestOverlap = 0;
-    let k = j;
-    while (k < b.length && b[k].wallStartUs < aSpin.wallEndUs) {
-      const overlap =
-        Math.min(aSpin.wallEndUs, b[k].wallEndUs) - Math.max(aSpin.wallStartUs, b[k].wallStartUs);
-      if (overlap > bestOverlap) {
-        bestOverlap = overlap;
-        best = b[k];
-        bestIndex = k;
-      }
-      k += 1;
+// The lidars' µs counters wrap at the top of the hour, so a clock difference only
+// means something modulo one hour: bring it into ±30 minutes.
+const withinHalfHour = (us: number): number => us - Math.round(us / TOP_OF_HOUR_US) * TOP_OF_HOUR_US;
+
+// A stream heard from within this long is delivering, not stalled.
+const FRESH_US = 20_000;
+// What the median needs: 20 s of any walk is good to 1.3 ms, 10 s nearly always to
+// 5 ms, and a few seconds can be off by whole spins.
+const OFFSET_WINDOW_US = 20_000_000;
+const OFFSET_MINIMUM_US = 10_000_000;
+// A lidar's counter only falls at the top of the hour, or when the lidar restarts.
+const CLOCK_JUMP_US = 5_000_000;
+
+// The newest packet time per arrival stamp (a burst shares one stamp, the last one
+// wins), and when the lidar restarted. Told by the counter, not by lateness: a forwarder
+// with a spool delivers an outage's data any amount late.
+function packetClock(journal: RawJournal): { newest: Map<number, number>; restartsUs: number[] } {
+  const newest = new Map<number, number>();
+  const restartsUs: number[] = [];
+  let last: { atUs: number; clockUs: number } | null = null;
+  for (const frame of journal.frames) {
+    const packet = lidarPacket(frame.payload, journal.header.tagged);
+    if (packet?.byteLength !== VLP16_PACKET_BYTES) continue;
+    const clockUs = packet.readUInt32LE(1200);
+    if (last && last.clockUs - clockUs > CLOCK_JUMP_US) {
+      const elapsedIfWrapped = clockUs + TOP_OF_HOUR_US - last.clockUs;
+      if (elapsedIfWrapped > frame.wallUs - last.atUs + CLOCK_JUMP_US) restartsUs.push(frame.wallUs);
     }
-    // Consume ONLY the chosen B spin — advancing past every overlapping B spin
-    // (an earlier draft of this loop) silently discarded ~28% of B's spins on
-    // walk4: each A spin overlaps ~1.4 B spins at the sensors' ~10 Hz rates.
-    if (bestIndex >= 0) {
-      j = bestIndex + 1;
-    }
-    pairs.push({ a: aSpin, b: best });
+    last = { atUs: frame.wallUs, clockUs };
+    newest.set(frame.wallUs, clockUs);
   }
-  return pairs;
+  return { newest, restartsUs };
 }
 
-// Merge one pair into a single cloud in A's frame with wall-normalized
-// timestamps. A-only pairs pass through unchanged (B's stream hiccupped; the
-// odometry continues rather than dropping the scan).
-function mergePair(
-  pair: { a: TimedSpin; b: TimedSpin | null },
+// B's lidar clock minus A's, µs, modulo one hour.
+//
+// At any moment the newest packet from each lidar was measured at almost the same
+// time, because delivery delays hit both streams alike; the difference of their
+// timestamps is the clock offset. Single samples are off by up to 1.4 s when one
+// stream stalls alone, the median is not: on walk 1 it is 0.1 ms from the offset the
+// gyro gives. Taken per packet, not per spin, so that a real difference between the
+// two rotations is not mistaken for clock offset. Measured over the replay window if
+// that is long enough, else over the whole recording.
+export function lidarClockOffset(a: RawJournal, b: RawJournal, startUs = -Infinity, endUs = Infinity): number {
+  const clocksA = packetClock(a);
+  const clocksB = packetClock(b);
+  const arrivals = [...new Set([...clocksA.newest.keys(), ...clocksB.newest.keys()])].sort((x, y) => x - y);
+
+  const all: { atUs: number; offsetUs: number }[] = [];
+  let lastA: { atUs: number; clockUs: number } | null = null;
+  let lastB: { atUs: number; clockUs: number } | null = null;
+  for (const atUs of arrivals) {
+    const clockA = clocksA.newest.get(atUs);
+    const clockB = clocksB.newest.get(atUs);
+    if (clockA !== undefined) lastA = { atUs, clockUs: clockA };
+    if (clockB !== undefined) lastB = { atUs, clockUs: clockB };
+    // A stream that is stalled, not started or finished says nothing.
+    if (!lastA || !lastB || atUs - lastA.atUs > FRESH_US || atUs - lastB.atUs > FRESH_US) continue;
+    all.push({ atUs, offsetUs: lastB.clockUs - lastA.clockUs });
+  }
+  const spanUs = (list: typeof all): number => (list.length ? list[list.length - 1].atUs - list[0].atUs : 0);
+  const inWindow = all.filter((s) => s.atUs >= startUs && s.atUs <= endUs);
+  const windowed = spanUs(inWindow) >= OFFSET_WINDOW_US;
+  const samples = windowed ? inWindow : all;
+  if (spanUs(samples) < OFFSET_MINIMUM_US) {
+    throw new Error(
+      `the two recordings overlap for ${(spanUs(samples) / 1e6).toFixed(1)} s; matching the lidar clocks takes 10 s`,
+    );
+  }
+  for (const [label, { restartsUs }] of [['A', clocksA], ['B', clocksB]] as const) {
+    const restartUs = restartsUs.find((at) => !windowed || (at >= startUs && at <= endUs));
+    if (restartUs === undefined) continue;
+    const seconds = ((restartUs - a.frames[0].wallUs) / 1e6).toFixed(1);
+    throw new Error(
+      `lidar ${label} restarted ${seconds} s into the recording, so its clock has no single offset; ` +
+        'replay one side of that at a time, 20 s or more (--skip-seconds / --max-seconds)',
+    );
+  }
+
+  // Relative to one sample, so the median does not straddle the hour wrap.
+  const reference = samples[0].offsetUs;
+  const relative = samples.map((s) => withinHalfHour(s.offsetUs - reference)).sort((x, y) => x - y);
+  const median = relative[Math.floor(relative.length / 2)];
+  return withinHalfHour(reference + median);
+}
+
+// Furthest apart two spins may start and still be a pair, in spins. The nearest
+// partner is never more than half a spin away; the margin keeps spins that sit right
+// at the half from losing theirs to jitter. Further than that, the real partner is
+// missing, and taking its neighbour would shift every later pair along with it.
+const MAX_PAIR_LAG_SPINS = 0.6;
+
+// Pair each A spin with the B spin that started closest to it on the lidars' own
+// clocks (clockOffsetUs from lidarClockOffset). Each B spin is used at most once; an
+// A spin whose partner is missing stays alone.
+export function pairSpins(a: TimedSpin[], b: TimedSpin[], clockOffsetUs: number): SpinPair[] {
+  // Each spin list counts hours from its own first packet, so settle the whole hours
+  // between them once, by arrival time.
+  const clocksApartUs = a.length && b.length ? b[0].spin.timestampUs - a[0].spin.timestampUs : 0;
+  const arrivalsApartUs = a.length && b.length ? b[0].arrivalUs - a[0].arrivalUs : 0;
+  const hours = Math.round((clocksApartUs - clockOffsetUs - arrivalsApartUs) / TOP_OF_HOUR_US);
+  const offsetUs = clockOffsetUs + hours * TOP_OF_HOUR_US;
+
+  // The spin period from start to start: durationUs only runs from first to last return,
+  // so it shrinks when part of the view is blank.
+  const periods = a.slice(1).map((s, i) => s.spin.timestampUs - a[i].spin.timestampUs).sort((x, y) => x - y);
+  const periodUs = periods.length ? periods[Math.floor(periods.length / 2)] : (a[0]?.spin.durationUs ?? 0);
+
+  let next = 0;
+  return a.map((aSpin) => {
+    const pair: SpinPair = { a: aSpin, b: null, lagUs: 0 };
+    let limitUs = MAX_PAIR_LAG_SPINS * periodUs;
+    for (let k = next; k < b.length; k += 1) {
+      const lagUs = b[k].spin.timestampUs - offsetUs - aSpin.spin.timestampUs;
+      if (lagUs > limitUs) break;
+      if (lagUs < -limitUs) continue;
+      pair.b = b[k];
+      pair.lagUs = lagUs;
+      limitUs = Math.abs(lagUs);
+      next = k + 1;
+    }
+    return pair;
+  });
+}
+
+// Merge one pair into a single cloud in A's frame, with timestamps normalized over
+// the time the two spins cover together. A-only pairs pass through unchanged (B's
+// stream hiccupped; the odometry continues rather than dropping the scan).
+export function mergePair(
+  { a, b, lagUs }: SpinPair,
   x: ExtrinsicMatrix,
   aPoints: Float64Array,
   bPoints: Float64Array | null,
-): { points: Float64Array; timestamps: Float64Array; durationUs: number; hasB: boolean } {
-  const { a, b } = pair;
-  const winStartUs = b ? Math.min(a.wallStartUs, b.wallStartUs) : a.wallStartUs;
-  const winEndUs = b ? Math.max(a.wallEndUs, b.wallEndUs) : a.wallEndUs;
-  const spanUs = Math.max(1, winEndUs - winStartUs);
+): { points: Float64Array; timestamps: Float64Array; t0Us: number; durationUs: number; hasB: boolean } {
+  // Window relative to the start of A's spin.
+  const startUs = Math.min(0, lagUs);
+  const endUs = Math.max(a.spin.durationUs, b ? lagUs + b.spin.durationUs : 0);
+  const spanUs = Math.max(1, endUs - startUs);
   const nA = aPoints.length / 3;
   const nB = bPoints ? bPoints.length / 3 : 0;
   const points = new Float64Array((nA + nB) * 3);
   const timestamps = new Float64Array(nA + nB);
   points.set(aPoints, 0);
   for (let i = 0; i < nA; i += 1) {
-    timestamps[i] = (a.wallStartUs + a.spin.timestamps[i] * a.spin.durationUs - winStartUs) / spanUs;
+    timestamps[i] = (a.spin.timestamps[i] * a.spin.durationUs - startUs) / spanUs;
   }
   if (b && bPoints) {
     transformInto(x, bPoints, points, nA * 3);
     for (let i = 0; i < nB; i += 1) {
-      timestamps[nA + i] =
-        (b.wallStartUs + b.spin.timestamps[i] * b.spin.durationUs - winStartUs) / spanUs;
+      timestamps[nA + i] = (lagUs + b.spin.timestamps[i] * b.spin.durationUs - startUs) / spanUs;
     }
   }
-  return { points, timestamps, durationUs: spanUs, hasB: Boolean(b) };
+  return { points, timestamps, t0Us: a.spin.timestampUs + startUs, durationUs: spanUs, hasB: Boolean(b) };
 }
 
 export async function replayMergedDual(options: MergedReplayOptions): Promise<MergedReplayResult> {
@@ -312,7 +378,8 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   if (a.spins.length === 0) throw new Error('sensor A: no spins in window');
   if (b.spins.length === 0) throw new Error('sensor B: no spins in window');
 
-  const pairs = pairSpins(a.spins, b.spins);
+  const clockOffsetUs = lidarClockOffset(journalA, journalB, windowStartUs, windowEndUs);
+  const pairs = pairSpins(a.spins, b.spins, clockOffsetUs);
   const odometry = a.odometry as {
     min_range?: number;
     max_range?: number;
@@ -421,7 +488,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   }
 
   const trajectory: TrajectorySample[] = [];
-  const wallBaseUs = pairs[0].a.wallStartUs;
+  const firstSpinUs = pairs[0].a.spin.timestampUs;
   let merged = 0;
   let aOnly = 0;
   let pointsA = 0;
@@ -441,7 +508,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
       if (deskewWorker) {
         while (
           imuFeedIndex < deskewImuFrames.length &&
-          deskewImuFrames[imuFeedIndex].wallUs <= pair.a.wallEndUs + IMU_FEED_LEAD_US
+          deskewImuFrames[imuFeedIndex].wallUs <= pair.a.arrivalUs + IMU_FEED_LEAD_US
         ) {
           deskewWorker.sendImu(deskewImuFrames[imuFeedIndex].payload);
           imuFeedIndex += 1;
@@ -486,7 +553,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
         aOnly += 1;
       }
       const result = await worker.registerSpin(mergedSpin.points, mergedSpin.timestamps, {
-        t0Us: pair.a.spin.timestampUs,
+        t0Us: mergedSpin.t0Us,
         durationUs: mergedSpin.durationUs,
       });
       const xyz: [number, number, number] = [result.translationM[0], result.translationM[1], result.translationM[2]];
@@ -503,7 +570,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
       }
       prev = { xyz, q };
       trajectory.push({
-        t: (pair.a.wallStartUs - wallBaseUs) / 1e6,
+        t: (pair.a.spin.timestampUs - firstSpinUs) / 1e6,
         xyz,
         q,
         points: mergedSpin.points.length / 3,

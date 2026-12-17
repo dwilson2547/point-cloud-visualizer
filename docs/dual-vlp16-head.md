@@ -124,8 +124,8 @@ Consequences worth knowing (derived, verified by computation):
 - **Per-sensor factory calibration files.** The repo's `vlp16-calibration.json` is nominal
    vertical angles; each unit has its own factory corrections downloadable from its web UI. Use
    one file per sensor, or the extrinsic estimate absorbs per-laser error it shouldn't.
-- **Two clocks.** The units' top-of-hour µs counters are independent; spin pairing between
-   sessions goes by wall-clock arrival (or approximate boundary matching), and the IMU deskew
+- **Two clocks.** The units' top-of-hour µs counters are independent. The merged replay
+   works out the difference between them from the two recordings and pairs spins by it; the IMU deskew
    offset (if used) is measured per sensor per capture — the constants do not carry over.
 
 Runtime: B's spins are transformed by the measured X_AB and one odometry runs over the merged cloud
@@ -148,11 +148,10 @@ What that does and does not cost:
 - **Merged fusion: needs pairing + per-sensor deskew, not common time.** Each sensor's points are
   deskewed in its own frame against the shared IMU (two clock offsets, each measured per capture
   with the existing cross-correlation tool), producing frozen world snapshots that stitch
-  consistently under the constant extrinsic regardless of inter-sensor skew. Spin pairing goes by
-  host arrival wall-clock (same kernel clock for both NICs, ms-level). Residual skew at handheld
-  speeds: ~5 ms ⇒ ~5 mm apparent displacement — averaged away by registration. A data-driven a↔b
-  offset refinement (cross-correlating the two sessions' scan-matcher motion) is a planned
-  sidecar addition.
+  consistently under the constant extrinsic regardless of inter-sensor skew. Spins are
+  paired on the lidars' own clocks (see "Pairing the spins"). On the four recorded walks the two
+  lidars turned in step, so paired spins start within 5.5 ms of each other: about 5 mm at 1 m/s. They
+  are not synchronised, so another session could have them up to half a spin (50 ms) apart.
 - **Only stereo-velocity fusion needs real sync:** exploiting the 141 mm baseline for
   instantaneous velocity makes skew-induced displacement (v·τ) compete with the signal. Then
   hardware sync is warranted — and it does **not** need GPS indoors: only *common* time matters.
@@ -229,28 +228,26 @@ the recovered records: A −147,711,114 µs, B −811,260,715 µs. The forwarder
 
 `scripts/replay-merged-dual.ts` implements the frozen-extrinsic fusion offline, replayable from
 the existing journals (no sensors needed): both journals' spins assembled independently, paired
-by wall clock, B's points transformed into A's frame with the frozen X_AB
+by the lidars' clocks, B's points transformed into A's frame with the frozen X_AB
 (`src/dual-head-extrinsics.ts` — the measured transform, or another via `--extrinsic-json`), ONE odometry worker over each merged cloud, and the fused batches + poses
 published through the standard durable ingest path (the session is stored/viewable like any
 other). `--trajectory-out` dumps the trajectory for calibration analysis.
 
-Two replay-only traps found and fixed on the walk4 data:
+Replay-only traps found and fixed on the walk4 data:
 
 - **Per-journal-relative windows starve the pairing**: the two forwarders boot at different wall
   times (walk4: B's journal starts 22.8 s after A's), so skip/max windows are ABSOLUTE wall time
   derived from A's first frame.
-- **Arrival bursts corrupt the wall-interval estimates**: the journal's wall stamps are receive
-  times, and buffering flushed three whole B spins within 2 ms (true period 100 ms) — the naive
-  `[arrival − duration, arrival]` interval is shifted late by whole spin periods for every spin
-  but the last in a burst, making 28% of B's spins unmatchable. The spin list is burst-grouped
-  (gaps < 20 ms) and earlier spins are pushed back by their SENSOR-clock separation from the
-  burst's anchor, reconstructing the true intervals. Pairing went 214/298 → 296/298.
+- **The journal's wall stamps are arrival times**, up to 3 s late and bunched into bursts (three whole
+  B spins within 2 ms). They pick the replay window and pace the gyro feed, nothing finer; see
+  "Pairing the spins".
 - **The publisher owns its sequence space**: taking the sequence counter from point-batch acks
   rewinds it while acks lag in-flight sends ("Expected sequence 159, received 150"); the merged
   publisher keeps a monotonic local counter, and a full drain waits for the server's acks before
   close (a 500 ms close dropped 75% of the batches in flight).
 
-Raw odometry over the part of each walk where both lidars ran (verified):
+Raw odometry over the part of each walk where both lidars ran (verified, with the arrival-time pairing
+used until 0.9.20):
 
 | walk | spins | path: y hinge / nominal / measured | net: y hinge / nominal / measured |
 |---|---|---|---|
@@ -288,10 +285,34 @@ Walk 1 from 137 s, 1,634 spins (verified):
 Deskew helps either way, and with the mount the fast turns follow the gyro best. The error column uses
 the mount to compare axes; the two-lidar agreement under "IMU mount" is the independent check.
 
-### Open: about 5% of pairs join the wrong spins
+### Pairing the spins
 
-`pairSpins` goes by arrival time, and when one stream stalls it joins spins one or more revolutions
-apart: 88 of 1,600 pairs on walk 1, 50 of 1,183 on walk 3, 116 of 1,754 on walk 4. The "sensor clock"
-rows above pair on the lidars' own clocks, using the difference of the two deskew offsets (an
-experiment, not in the script): every spin found its partner, about 2 ms apart. The gain in tracking is
-small; a wrongly paired spin still puts B's points in the wrong place while the rig moves.
+`lidarClockOffset` takes the newest packet from each lidar at every moment both are delivering, and the
+median difference of their timestamps. Delivery delays hit both streams nearly alike, so they cancel.
+On walk 1 the result is 0.1 ms from the offset measured through the gyro (663,549,601 µs), and any 20 s
+of any walk gives the same value within 1.3 ms. `pairSpins` then joins each A spin to the B spin that
+started closest to it, at most 0.6 of a spin away; further than that the partner is missing and the A
+spin goes in alone.
+
+Until 0.9.20 spins were paired by arrival time, which joined the wrong ones whenever a stream stalled
+(verified, all four walks, the part where both lidars ran):
+
+| walk | A spins | arrival: wrong partner | arrival: no partner | clocks: no partner | starts apart | agreement where the partner changed |
+|---|---|---|---|---|---|---|
+| 1 | 1,641 | 88 | 34 | 0 | ≤ 4.9 ms | 72.7% → 78.8% |
+| 2 | 3,316 | 225 | 46 | 0 | ≤ 3.2 ms | 80.1% → 80.2% |
+| 3 | 1,204 | 50 | 12 | 0 | ≤ 5.5 ms | 76.8% → 82.1% |
+| 4 | 1,779 | 116 | 19 | 0 | ≤ 4.2 ms | 79.9% → 79.9% |
+
+Agreement is the share of B's ranges that match A's in the same direction. It does not use the clocks, so
+it is an independent check. A wrong partner only shows while the rig turns. Where it turned faster than
+10°/s, agreement goes from 61% to 78% on walk 1 (31 spins) and from 74% to 86% on walk 3 (15); on walks 2
+and 4 the rig was nearly still in 324 of the 341 changed spins, and nothing changes there.
+
+Tracking gains a little: on walk 1 the median error against the gyro over 25°/s goes from 0.56° to 0.54°
+with deskew. Path and net displacement still say nothing: walk 2 without a gyro ends 0.19–1.75 m from its
+start with the old pairing and 0.25–1.83 m with the new one, depending on which of six seconds the replay
+starts at.
+
+The replay stops with an error if a lidar restarted inside the window, since its clock then has no single
+offset (replay each side separately), or if the recordings overlap for less than 10 s.

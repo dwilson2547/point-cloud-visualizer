@@ -46,9 +46,9 @@ test('merged dual replay produces a complete, room-scale-sane session', { skip: 
       // ~200 spins in 20 s at the sensors' 10 Hz; the window must produce a
       // real stream at all.
       assert.ok(totalSpins >= 150, `expected ≥150 merged spins in 20 s, got ${totalSpins}`);
-      // The pairing must fuse both belts in ≥90% of the spins — the burst-
-      // corrected wall pairing (a bare-majority here means the B side is
-      // silently starving, the failure mode this guards against).
+      // The pairing must fuse both belts in ≥90% of the spins: fewer means the B
+      // side is silently starving. Whether each got the RIGHT partner is checked in
+      // spin-pairing.test.ts; a wrong one counts here too.
       assert.ok(
         result.mergedSpins / totalSpins >= 0.9,
         `only ${result.mergedSpins}/${totalSpins} spins carry both sensors`,

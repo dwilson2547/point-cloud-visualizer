@@ -29,6 +29,7 @@ misdiagnoses below are easy to repeat.
 - **Measurement that settled it:** B produces 297 spins in the window (healthy, ~18.7k points each — the data was never missing), but three B spins *completed within 2 ms of wall time*. The journal's wall stamps are **receive** times: buffering flushes bursts, and the naive `[arrival − duration, arrival]` interval is shifted late by whole spin periods for every spin but the last in a burst — 28% of B's spins unmatchable by construction.
 - **Fix:** burst-group completions (wall gaps < 20 ms) and push earlier spins back by their **sensor-clock** separation from the burst's anchor (crystals run at the same rate, so deltas are exact). Pairing: 296/298.
 - **Lesson:** journal wall stamps are arrival times, not capture times. Anything interval-shaped built from them must either tolerate burst skew or reconstruct intervals from the sensor clock.
+- **Follow-up (2026-12-17):** the burst correction fixed the missing partners, not the wrong ones. A stall that ends in anything but one tight burst still shifted the intervals, and about 6% of all pairs joined spins one or more revolutions apart; the ≥90% fusion check cannot see that, since a wrong pair counts as a pair. Pairing now uses the lidars' own clocks and the burst correction is gone: [`../dual-vlp16-head.md`](../dual-vlp16-head.md), "Pairing the spins".
 
 ### 4. Publisher sequence space: acks are not the source of truth
 - **Symptom:** after ~79 batches the server rejected everything: `Expected sequence 159, received 150`.

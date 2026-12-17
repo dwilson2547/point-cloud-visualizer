@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.21] — 2026-12-17
+
+### Merged dual replay: spins are paired by the lidars' own clocks
+
+- The replay matched the two lidars' spins by when their data arrived, which joined the wrong ones after a
+  stall: 479 of 7,829 pairs on the four recorded walks, and another 111 spins found no partner. It now
+  works out the difference between the two lidar clocks from the recordings and matches by that. Every
+  spin on all four walks gets its partner, starting within 5.5 ms of it.
+- A spin whose partner is missing goes in alone. It used to take the next one, which could shift every pair
+  after it.
+- Per-point times in the merged cloud, and `t` in `--trajectory-out`, come from the lidar clocks too.
+- The replay stops with an error if a lidar restarted inside the window, or if the recordings overlap for
+  less than 10 s.
+
+Details: "Pairing the spins" in `docs/dual-vlp16-head.md`.
+
 ## [0.9.20] — 2026-12-16
 
 ### Gyro bias: sensors with a larger offset are corrected too

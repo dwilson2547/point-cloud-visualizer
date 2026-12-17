@@ -16,8 +16,7 @@ import {
   type DualHeadExtrinsics,
   type Quaternion,
 } from '../src/dual-head-extrinsics.js';
-import type { TimedSpin } from '../scripts/replay-merged-dual.js';
-import { collectSpins, pairSpins } from '../scripts/replay-merged-dual.js';
+import { collectSpins, lidarClockOffset, pairSpins, type SpinPair } from '../scripts/replay-merged-dual.js';
 import { readRawJournal } from '../src/raw-journal.js';
 
 type Vec = [number, number, number];
@@ -118,7 +117,7 @@ const direction = (x: number, y: number, z: number): { range: number; az: number
   };
 };
 
-function agreement(pairs: { a: TimedSpin; b: TimedSpin | null }[], extrinsic: DualHeadExtrinsics) {
+function agreement(pairs: SpinPair[], extrinsic: DualHeadExtrinsics) {
   const m = extrinsicMatrix(extrinsic);
   let compared = 0;
   let agreed = 0;
@@ -155,8 +154,9 @@ test('on a real walk the two lidars agree under the frozen extrinsic, and only t
   // be judged on; earlier, parked, part of each belt is blank.
   const start = journalA.frames[0].wallUs + 110e6;
   const a = collectSpins(journalA, 'A', start, start + 20e6, 1000);
-  const b = collectSpins(readRawJournal(WALK('b')), 'B', start, start + 20e6, 1000);
-  const pairs = pairSpins(a.spins, b.spins).filter((_, i) => i % 5 === 0);
+  const journalB = readRawJournal(WALK('b'));
+  const b = collectSpins(journalB, 'B', start, start + 20e6, 1000);
+  const pairs = pairSpins(a.spins, b.spins, lidarClockOffset(journalA, journalB)).filter((_, i) => i % 5 === 0);
 
   const measured = agreement(pairs, MEASURED_DUAL_HEAD_AB);
   const nominal = agreement(pairs, NOMINAL_DUAL_HEAD_AB);
@@ -172,27 +172,4 @@ test('on a real walk the two lidars agree under the frozen extrinsic, and only t
   assert.ok(measured.fraction > 0.7, label);
   assert.ok(measured.fraction > nominal.fraction, label);
   assert.ok(wrongAxis.fraction < 0.2, label);
-});
-
-test('pairSpins consumes each B spin once and picks the best overlap', () => {
-  const mk = (start: number, dur: number): TimedSpin =>
-    ({ spin: {} as never, wallStartUs: start, wallEndUs: start + dur });
-  // A and B at a phase offset; each B spin overlaps two A spins — the better
-  // overlap wins it and the other A spin falls back to A-only.
-  const a = [mk(0, 100_000), mk(100_000, 100_000), mk(200_000, 100_000)];
-  const b = [mk(50_000, 100_000), mk(150_000, 100_000), mk(250_000, 100_000)];
-  const pairs = pairSpins(a, b);
-  assert.equal(pairs.length, 3);
-  const used = pairs.map((p) => p.b).filter((s) => s !== null);
-  assert.equal(used.length, 3, 'every A spin found a partner');
-  // Each B spin consumed at most once.
-  const ids = new Set(used.map((s) => s!.wallStartUs));
-  assert.equal(ids.size, 3, 'no B spin consumed twice');
-  // Best-overlap check: A[0] (0-100ms) overlaps B[0] (50-150ms) by 50 ms and
-  // nothing else, so it must take B[0].
-  assert.equal(pairs[0].b!.wallStartUs, 50_000);
-  // A far-future A spin with no overlapping B spin gets null (A-only pass).
-  const pairs2 = pairSpins([mk(0, 100_000), mk(10_000_000, 100_000)], [mk(50_000, 100_000)]);
-  assert.equal(pairs2[0].b!.wallStartUs, 50_000);
-  assert.equal(pairs2[1].b, null, 'non-overlapping A spin falls back to A-only');
 });

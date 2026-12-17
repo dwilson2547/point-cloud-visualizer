@@ -6,7 +6,7 @@ import type { LaserCalibration } from './vlp32-calibration.js';
 // path reproduces the Python client's spin semantics exactly, including the
 // top-of-hour timestamp rollover and the discard-before-sync behaviour.
 
-const VLP16_PACKET_BYTES = 1206;
+export const VLP16_PACKET_BYTES = 1206;
 const BLOCK_COUNT = 12;
 const BLOCK_BYTES = 100;
 const LASERS_PER_FIRING = 16;
@@ -15,7 +15,7 @@ const DISTANCE_SCALE_METERS = 0.002;
 const FIRING_INTERVAL_US = 55.296;
 const BLOCK_INTERVAL_US = FIRING_INTERVAL_US * FIRINGS_PER_BLOCK;
 const LASER_INTERVAL_US = 2.304;
-const TOP_OF_HOUR_US = 3_600_000_000;
+export const TOP_OF_HOUR_US = 3_600_000_000;
 
 export interface Firing {
   azimuthDegrees: number;
