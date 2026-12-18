@@ -1,0 +1,58 @@
+# Wyse 3040 capture host (`ssh 3040tc`)
+
+The dual VLP-16 head's capture host since 2026-12-17, replacing the Skull Canyon NUC
+([`nuc-capture-relay.md`](nuc-capture-relay.md)). It runs the same thin forwarders: both lidars,
+the ESP32-S3-Zero IMU and the buffer SSD plug into the 3040, and everything streams to the server
+on the desktop over WiFi. The forwarder only relays raw packets (the server decodes them), so the
+Atom CPU carries no decoding.
+
+**Starting and stopping captures is identical to the NUC**: same repo path, same nvm setup, same
+device and mount paths, same flags. Use [`nuc-capture-relay.md`](nuc-capture-relay.md) §2–3 and
+its gotchas as written; on the dual head that means two forwarders, sensor B on
+`--udp-port 2369 --udp-bind-address 192.168.2.100` ([`dual-vlp16-head.md`](dual-vlp16-head.md),
+"Capture setup").
+
+## Host (verified 2026-12-17)
+
+Dell Wyse 3040: Atom x5-Z8350 (4 cores), 1.8 GiB usable RAM, 16 GB eMMC, BIOS 1.2.5. Debian 13.8,
+kernel 6.12.122+deb13-amd64, hostname `3040tc-1`. Node v24.24.0 via nvm 0.42.0. Repo cloned
+over https at `~/workspace/tools/point-cloud-visualizer` (only this repo, not the workspace),
+`npm ci` done, `vlp16-calibration.json` copied in (gitignored per-host file).
+Install facts for the box itself (BIOS, GRUB, shutdown) are in the workspace note
+`docs/notes/dell-wyse-3040-debian-13-installs-cleanly-the-bios-flash-and.md`.
+
+| Port | Device | Config |
+|---|---|---|
+| onboard GbE `enp1s0` | sensor a (VLP-16 Lite-A 11506214213574) | NM profile `lidar-a`: `192.168.1.100/24`, never-default, no IPv6 |
+| rear USB 2.0, `enxa0cec812adfa` (RTL8152, the NUC's adapter) | sensor b (VLP-16 Lite-A 11506214240286) | NM profile `lidar-b`: `192.168.2.100/24`, never-default, no IPv6 |
+| rear USB 2.0 | ESP32-S3-Zero IMU streamer | `/dev/ttyACM0`, user in `dialout` |
+| front USB 3.0 (blue) | buffer SSD (OWC USB-SATA, ext4, label `pcv-buffer`) | fstab `LABEL=pcv-buffer /mnt/pcv-buffer ext4 defaults,noatime,nofail 0 2` |
+| front USB 2.0 | Linksys WUSB6300 V2 WiFi (`rtw_8822bu`) | NM, the only default route; 5 GHz on the home LAN |
+
+Checked on 2026-12-17: `scripts/velodyne-bringup.sh check` passes for both sensors, tcpdump shows
+a → `192.168.1.100:2368` and b → `192.168.2.100:2369`, and `scripts/measure-deskew-offset.ts`
+gets a sensor packet plus an IMU record for each sensor (`--udp-port 2369` for b). No ttyACM
+resets in dmesg during those runs. ⬜ Not yet run: a forwarder session against the server, and
+the forwarder's CPU load on the Atom with two sensors.
+
+## Network: one manager, and rp_filter per interface
+
+- **NetworkManager owns every interface** (`/etc/NetworkManager/conf.d/10-rig.conf`:
+  `no-auto-default=*` so a new USB NIC never gets a DHCP profile; `wifi.powersave=2`).
+  `/etc/network/interfaces` no longer lists `enp1s0`. The installer had put it on ifupdown +
+  dhcpcd, and with a lidar on the port dhcpcd fell back to `169.254.x.x` and **rewrote
+  `/etc/resolv.conf` with no nameservers**, so DNS failed while WiFi was up. NM now writes
+  resolv.conf.
+- **ModemManager is purged.** NM pulls it in, and it probes USB serial ports, the IMU among them.
+- **rp_filter must be 0 on each interface, not only `all`/`default`.** Debian's
+  `/usr/lib/sysctl.d/50-default.conf` sets `net.ipv4.conf.*.rp_filter = 2`, so the getting-started
+  recipe leaves `enp1s0` and the USB NIC at 2. `/etc/sysctl.d/99-velodyne-lidar.conf` adds the
+  same glob set to 0, which also covers USB NICs plugged in later. Check with
+  `cat /proc/sys/net/ipv4/conf/enp1s0/rp_filter` (`sysctl` is in `/usr/sbin`, not on a normal
+  user's PATH).
+
+## Server reachability
+
+Unchanged from the NUC: the forwarder dials `ws://192.168.0.179:8080/ws/ingest` through the
+desktop's Windows portproxy. Verify from the 3040 with
+`curl http://192.168.0.179:8080/sessions`.
