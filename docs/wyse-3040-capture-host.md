@@ -41,6 +41,21 @@ gravity 285/297, the session-start gap burst flat afterwards (normal, see the NU
 forwarder a ~64% and b ~47% of one Atom core, the whole box 42% busy across 4 cores, 535 MB RAM
 used. ⬜ Not yet run: a walk.
 
+**Onboard odometry headroom (measured 2026-12-18, `clients/kiss-icp/bench_odometry.py`):** the
+first 800 spins of `vlp16-batterywalk3-2026-12-13`, staged in `/dev/shm`, KISS-ICP 1.3.0 from
+PyPI (runs without AVX; this Atom has SSE4.2 and AES-NI, no AVX/AVX2/FMA), server settings
+(0.5–100 m, 0.25 m voxel). Budget ~93 ms per spin per lidar.
+
+| per spin | 3040, 1 thread | 3040, 4 threads | desktop 5800X3D, 1 thread |
+|---|---|---|---|
+| KISS-ICP register, median / p95 / max | 33.3 / 44.5 / 81.4 ms | 24.4 / 29.1 / 51.5 ms | 4.9 / 8.3 / 17.8 ms |
+| Python packet decode (`SpinAssembler`) | 236 ms | 236 ms | 24.4 ms |
+
+KISS-ICP itself fits one lidar in about a third of an Atom core; the Python decode does not fit at
+all (2.5× the budget). Odometry on this host would need the decode in Node or native code, and the
+forwarders already use ~1.1 cores. The 3040 stays a forwarder (decision 0010 keeps odometry on the
+server).
+
 ## IMU silent except status records: a wedged BNO085
 
 Twice the IMU sent only its 1 Hz status records (`pins=708`, `emitted` rising by one a second),
