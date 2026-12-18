@@ -26,20 +26,29 @@ the ESP32-S3 BLE/IMU/sync controller, the ICM-42688-P IMU, and the MAX-M10S GPS 
 > Two descriptions in these docs do not match the design: the `FE1.1S` has a single transaction
 > translator, not MTT, and the BOM uses `H1102NLT` magnetics, not `HR641680E`.
 
-> **Next revision: also power the capture host** (user, 2026-12-17). The Wyse 3040
-> ([`docs/wyse-3040-capture-host.md`](../../docs/wyse-3040-capture-host.md)) may move into the
-> handle's base and run from the rig's supply instead of its own adapter. Leave a spare `+12V` /
-> `GND` header with its own PTC, for a cable to the 3040's 4.0 × 1.7 mm barrel jack. Before sizing it:
-> - **Read the 3040's label.** Units from about 2020 on are labelled 12 V, earlier ones +5 V, on
->   the same board (Parky Towers). Feed 12 V only to a 12 V-labelled unit. ⚠ This unit's label has
->   not been read.
-> - **Measure the 3040 branch at 12 V with its USB loads** (buffer SSD, WiFi dongle). Parky Towers
->   measured a bare unit at 4 W idle and 5 W running; the USB loads are extra and unmeasured. The
->   budget below already peaks near 27.5 W of the 36 W PD contract, so at lidar spin-up the 3040
->   branch may not fit.
-> - The `+12V` track-width defect above carries this load too.
-> - ⚠ Unverified: whether the 3040's BIOS can power on as soon as power is applied, which matters
->   if its power button ends up inside the handle.
+> **Next revision: a 65 W power budget, and power the capture host** (user, 2026-12-17). The rig
+> runs from a battery that supplies up to 140 W on one USB-C port, so design the power input and
+> rails around 65 W instead of the 12 V / 3 A (36 W) contract below. The Wyse 3040
+> ([`docs/wyse-3040-capture-host.md`](../../docs/wyse-3040-capture-host.md)) goes into the grip's
+> flat foot with its power button reachable, and runs from this board instead of its own adapter.
+> Rig layout, top to bottom: the two angled lidars, a cavity holding the ESP32 and IMU, the pistol
+> grip, the foot it stands on.
+> - **20 V input.** 65 W is the 20 V / 3.25 A PD contract. Above 3 A needs a 5 A e-marked cable;
+>   with an ordinary cable the source stops at 20 V / 3 A (60 W). The original `HUSB238` stops at
+>   20 V (the `HUSB238A` goes to 28 V); its VSET/ISET resistor tables are in the Hynetek datasheet.
+> - **A 12 V rail from a 20 V → 12 V buck**, feeding both lidars (9–18 V) and the 3040, each
+>   through its own PTC. The 3040 gets a spare `+12V` / `GND` header, cabled down the grip to its
+>   4.0 × 1.7 mm barrel jack.
+> - **Known loads:** lidars 8 W typical each (Puck LITE datasheet), about 24 W for the pair at
+>   spin-up (this README's figure below); logic 2.5–3.5 W (estimate below); a bare 3040 4 W idle,
+>   5 W running (Parky Towers). Unmeasured: the 3040's USB loads (buffer SSD, WiFi dongle) and
+>   the buck's losses. Measure the 3040 branch at 12 V with its USB loads before sizing the buck
+>   and its PTC.
+> - **Read the 3040's label first.** Units from about 2020 on are labelled 12 V, earlier ones +5 V,
+>   on the same board (Parky Towers). Feed 12 V only to a 12 V-labelled unit. ⚠ This unit's label
+>   has not been read.
+> - The `+12V` track-width defect above carries all of this; the new input net needs the Power
+>   class too.
 
 ## 1. Project Scope & Architecture
 
