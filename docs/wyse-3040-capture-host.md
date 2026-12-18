@@ -56,6 +56,29 @@ all (2.5× the budget). Odometry on this host would need the decode in Node or n
 forwarders already use ~1.1 cores. The 3040 stays a forwarder (decision 0010 keeps odometry on the
 server).
 
+## No continuous writes to the eMMC (set up and verified 2026-12-18)
+
+The eMMC is the one part of this box that wears out, so nothing writes to it continuously:
+
+| What | Setting |
+|---|---|
+| journal (the only syslog; no rsyslog) | in RAM: `/etc/systemd/journald.conf.d/10-volatile.conf`, `Storage=volatile`, `RuntimeMaxUse=48M`. The old persistent files from before 2026-12-18 remain in `/var/log/journal` (read-only history; `journalctl` still shows them) |
+| journal copy on the SSD | `journal-to-ssd.service` (`/etc/systemd/system/`), bound to the SSD's mount: `journalctl --follow` appends to `/mnt/pcv-buffer/logs/journal-3040tc-1.log`, resuming from `logs/journal.cursor` so a remount neither repeats nor skips lines |
+| swap | off; the fstab line is commented out (the 790 MiB `mmcblk0p3` partition is unused) |
+| root filesystem | `noatime` in fstab |
+| apt-daily, apt-daily-upgrade, man-db, dpkg-db-backup timers | disabled. Updates are manual: `sudo apt update && sudo apt upgrade` now and then |
+| `/mnt/pcv-buffer` while the SSD is absent | the empty directory on the eMMC is immutable (`chattr +i`): nothing, root included, can write into it, so spools fail instead of landing on the eMMC |
+| SSD plugged in after boot | mounts by itself: `dev-disk-by\x2dlabel-pcv\x2dbuffer.device.wants/` links the fstab mount, and `mnt-pcv\x2dbuffer.mount.d/10-bind-device.conf` (`BindsTo=` the device) unmounts it when unplugged |
+
+Verified 2026-12-18: eMMC writes 888 KiB per 90 s idle before, 16 KiB after (`/proc/diskstats`,
+`mmcblk0`); before the change `systemd-journald` caused half of them. Software unplug/replug
+(`echo 0/1 > /sys/bus/usb/devices/2-1/authorized`, after a clean `systemctl stop
+'mnt-pcv\x2dbuffer.mount'`): root could not write into the empty mountpoint, the SSD remounted and
+the copy restarted by itself, and log lines from before, during and after the unplug each appear
+once in the SSD log. ⬜ Not yet tested: a reboot with and without the SSD, and pulling the SSD
+while it is mounted (the mount stops, but the last lines of the copy can be lost). The fstab
+before these changes is at `/etc/fstab.2026-12-18.bak`.
+
 ## IMU silent except status records: a wedged BNO085
 
 Twice the IMU sent only its 1 Hz status records (`pins=708`, `emitted` rising by one a second),
