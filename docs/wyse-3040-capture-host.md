@@ -29,6 +29,16 @@ Install facts for the box itself (BIOS, GRUB, shutdown) are in the workspace not
 | front USB 3.0 (blue) | buffer SSD (OWC USB-SATA, ext4, label `pcv-buffer`) | fstab `LABEL=pcv-buffer /mnt/pcv-buffer ext4 defaults,noatime,nofail 0 2` |
 | USB 2.0 | Linksys WUSB6300 V2 WiFi (`rtw_8822bu`) | NM, the only default route; 5 GHz on the home LAN |
 
+**The M.2 (key E) slot takes SDIO Wi-Fi only, so the WiFi stays on the USB dongle.** Tried
+2026-12-18: an Intel 9260NGW with antennas fitted was not seen at all. `lspci` shows the one PCIe
+root port (`00:1c.0`) holding the onboard RTL8111, `lsusb` has no Intel Bluetooth device, and the
+slot's SDIO controller (`00:11.0`, `mmc1`) logs `Failed to initialize a non-removable card` on every
+boot, the same as on 2026-12-17 with the slot empty. Parky Towers' 3040 page says the slot "only
+supports SDIO" and that PCIe/USB cards will not work. SDIO modules reported to work: the factory
+AzureWave AW-CM389MA (Marvell 88W8897; the SDIO variant, not the PCIe one sold under the same name)
+and the FriendlyElec AC200 (Wi-Fi only, no Bluetooth, tested by a correspondent on Ubuntu 24.04).
+⚠ unverified on this unit: neither module has been tried here.
+
 Checked on 2026-12-17: `scripts/velodyne-bringup.sh check` passes for both sensors, tcpdump shows
 a → `192.168.1.100:2368` and b → `192.168.2.100:2369`, and `scripts/measure-deskew-offset.ts`
 gets a sensor packet plus an IMU record for each sensor (`--udp-port 2369` for b).
@@ -64,7 +74,7 @@ The eMMC is the one part of this box that wears out, so nothing writes to it con
 |---|---|
 | journal (the only syslog; no rsyslog) | in RAM: `/etc/systemd/journald.conf.d/10-volatile.conf`, `Storage=volatile`, `RuntimeMaxUse=48M`. The old persistent files from before 2026-12-18 remain in `/var/log/journal` (read-only history; `journalctl` still shows them) |
 | journal copy on the SSD | `journal-to-ssd.service` (`/etc/systemd/system/`), bound to the SSD's mount: `journalctl --follow` appends to `/mnt/pcv-buffer/logs/journal-3040tc-1.log`, resuming from `logs/journal.cursor` so a remount neither repeats nor skips lines |
-| swap | off; the fstab line is commented out (the 790 MiB `mmcblk0p3` partition is unused) |
+| swap | off: the fstab line is commented out **and** `systemd.gpt_auto=0` is on the kernel command line (`GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub`, then `update-grub`; backup `/etc/default/grub.2026-12-18.bak`). Without the second, the first reboot turned swap back on: GRUB sets `LoaderDevicePartUUID`, so `systemd-gpt-auto-generator` enables any swap-typed GPT partition on the boot disk whatever fstab says. Root and `/boot/efi` come from fstab, so nothing else depended on it |
 | root filesystem | `noatime` in fstab |
 | apt-daily, apt-daily-upgrade, man-db, dpkg-db-backup timers | disabled. Updates are manual: `sudo apt update && sudo apt upgrade` now and then |
 | `/mnt/pcv-buffer` while the SSD is absent | the empty directory on the eMMC is immutable (`chattr +i`): nothing, root included, can write into it, so spools fail instead of landing on the eMMC |
@@ -75,8 +85,12 @@ Verified 2026-12-18: eMMC writes 888 KiB per 90 s idle before, 16 KiB after (`/p
 (`echo 0/1 > /sys/bus/usb/devices/2-1/authorized`, after a clean `systemctl stop
 'mnt-pcv\x2dbuffer.mount'`): root could not write into the empty mountpoint, the SSD remounted and
 the copy restarted by itself, and log lines from before, during and after the unplug each appear
-once in the SSD log. ⬜ Not yet tested: a reboot with and without the SSD, and pulling the SSD
-while it is mounted (the mount stops, but the last lines of the copy can be lost). The fstab
+once in the SSD log. Reboot with the SSD plugged in (2026-12-18, after the `gpt_auto` fix): no swap,
+journald has only `/run/log/journal` open, the SSD mounted at boot, `journal-to-ssd` active and
+holding the new boot's lines, no failed units. Steady state after that boot: eMMC 32 KiB per 120 s
+(about 23 MB/day, against about 850 MB/day before), with only the ext4 journal threads attributed;
+the first 90 s after boot took 96 KiB. ⬜ Not yet tested: booting without the SSD, and pulling the
+SSD while it is mounted (the mount stops, but the last lines of the copy can be lost). The fstab
 before these changes is at `/etc/fstab.2026-12-18.bak`.
 
 ## IMU silent except status records: a wedged BNO085
