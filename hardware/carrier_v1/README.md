@@ -26,6 +26,21 @@ the ESP32-S3 BLE/IMU/sync controller, the ICM-42688-P IMU, and the MAX-M10S GPS 
 > Two descriptions in these docs do not match the design: the `FE1.1S` has a single transaction
 > translator, not MTT, and the BOM uses `H1102NLT` magnetics, not `HR641680E`.
 
+> **Next revision: also power the capture host** (user, 2026-12-17). The Wyse 3040
+> ([`docs/wyse-3040-capture-host.md`](../../docs/wyse-3040-capture-host.md)) may move into the
+> handle's base and run from the rig's supply instead of its own adapter. Leave a spare `+12V` /
+> `GND` header with its own PTC, for a cable to the 3040's 4.0 × 1.7 mm barrel jack. Before sizing it:
+> - **Read the 3040's label.** Units from about 2020 on are labelled 12 V, earlier ones +5 V, on
+>   the same board (Parky Towers). Feed 12 V only to a 12 V-labelled unit. ⚠ This unit's label has
+>   not been read.
+> - **Measure the 3040 branch at 12 V with its USB loads** (buffer SSD, WiFi dongle). Parky Towers
+>   measured a bare unit at 4 W idle and 5 W running; the USB loads are extra and unmeasured. The
+>   budget below already peaks near 27.5 W of the 36 W PD contract, so at lidar spin-up the 3040
+>   branch may not fit.
+> - The `+12V` track-width defect above carries this load too.
+> - ⚠ Unverified: whether the 3040's BIOS can power on as soon as power is applied, which matters
+>   if its power button ends up inside the handle.
+
 ## 1. Project Scope & Architecture
 
 ### Goals
