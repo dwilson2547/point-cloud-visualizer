@@ -44,9 +44,7 @@ the ESP32-S3 BLE/IMU/sync controller, the ICM-42688-P IMU, and the MAX-M10S GPS 
 >   5 W running (Parky Towers). Unmeasured: the 3040's USB loads (buffer SSD, WiFi dongle) and
 >   the buck's losses. Measure the 3040 branch at 12 V with its USB loads before sizing the buck
 >   and its PTC.
-> - **Read the 3040's label first.** Units from about 2020 on are labelled 12 V, earlier ones +5 V,
->   on the same board (Parky Towers). Feed 12 V only to a 12 V-labelled unit. ⚠ This unit's label
->   has not been read.
+> - The 3040 is a 12 V unit (user, 2026-12-17).
 > - The `+12V` track-width defect above carries all of this; the new input net needs the Power
 >   class too.
 

@@ -14,7 +14,7 @@ its gotchas as written; on the dual head that means two forwarders, sensor B on
 
 ## Host (verified 2026-12-17)
 
-Dell Wyse 3040: Atom x5-Z8350 (4 cores), 1.8 GiB usable RAM, 16 GB eMMC, BIOS 1.2.5. Debian 13.8,
+Dell Wyse 3040, 12 V unit: Atom x5-Z8350 (4 cores), 1.8 GiB usable RAM, 16 GB eMMC, BIOS 1.2.5. Debian 13.8,
 kernel 6.12.122+deb13-amd64, hostname `3040tc-1`. Node v24.24.0 via nvm 0.42.0. Repo cloned
 over https at `~/workspace/tools/point-cloud-visualizer` (only this repo, not the workspace),
 `npm ci` done, `vlp16-calibration.json` copied in (gitignored per-host file).
