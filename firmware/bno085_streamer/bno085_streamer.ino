@@ -30,7 +30,9 @@
 //
 // Status record (kind 3, 1 Hz): x = records emitted since boot, y = records
 // dropped (tx buffer overflows), z = 0 while probing, then sda*100 + scl of
-// the pins the BNO085 was found on (autodetection — see kBusCandidates).
+// the pins the BNO085 is on (fixed wiring, see kImuSda/kImuScl). Status flags
+// add bit 4 (0x10): the IMU was re-initialised since the previous status
+// record (stall watchdog or failed report enable).
 //
 // Hardware: Waveshare ESP32-S3-Zero + a BNO085 breakout, rigidly mounted to the
 // VLP-16. Same chip, I2C recipe and library as the proven canstream dongle
@@ -42,32 +44,34 @@
 #include "SparkFun_BNO08x_Arduino_Library.h"
 #include "NimBLEDevice.h"
 
-// The S3-Zero's edge pads are labeled with their GPIO numbers ("7" = GPIO7,
-// "8" = GPIO8), plus TX/RX and 5V/GND/3V3 as text — confirmed empirically: a
-// BNO085 wired SDA to pad 7, SCL to pad 8 is found by the scan on GPIO7/GPIO8.
-// I2C on the ESP32-S3 is GPIO-matrix-routed anyway, so the sketch defaults to
-// the conventional pair, then autodetects across all edge pairs and both
-// addresses; the found pair is reported in the status record (z = sda*100 + scl).
-struct ImuBus {
-  uint8_t sda, scl;
-};
-constexpr ImuBus kPreferredPairs[] = {
-  {8, 9}, {9, 8},      // GPIO8/9: the ESP32-S3's conventional I2C pair (pads 8 and 9)
-  {7, 8}, {8, 7},      // adjacent right-edge pads (the first verified wiring)
-  {4, 5}, {5, 4}, {12, 13}, {13, 12}, {10, 11}, {11, 10}, {2, 3}, {3, 2},
-};
-// Every edge GPIO for the full cross-product scan (never 19/20: they are USB).
-constexpr uint8_t kScanPins[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 43, 44};
+// Fixed wiring (README § Wiring): SDA = pad 7, SCL = pad 8 (the S3-Zero's pads
+// carry their GPIO numbers), breakout RST = pad 9. No pin autodetect: whenever
+// the BNO085 was slow to answer, the old scan probed every other pad pair,
+// including 8/7, which drives the IMU's own SDA and SCL in each other's roles.
+// That is the suspected trigger of the 2026-12-17 wedge: the BNO085 kept
+// ACKing its address but logged every host write as SHTP error 2 ("write too
+// short"), so report enables and soft resets never landed, and only a power
+// cut cleared it (docs/issues/2026_12_17_bno085_wedged_writes_dropped.md).
+// A hardware reset on RST before every bring-up clears that state; with RST
+// not wired the pulse goes nowhere and the rest still works.
+constexpr uint8_t  kImuSda        = 7;
+constexpr uint8_t  kImuScl        = 8;
+constexpr int8_t   kImuRstPin     = 9;
+constexpr uint32_t kImuBootMs     = 200;   // after RST release, before the first I2C
+                                           // (begin()'s soft-reset write then retries
+                                           // 5x30 ms on its own)
 constexpr uint8_t  kImuAddrs[]    = {0x4B, 0x4A}; // PS1 pulled high (most breakouts) / low
 constexpr int8_t   kImuIntPin     = -1;    // poll mode, like the dongle: no INT wire needed
 constexpr uint32_t kI2cFastHz     = 400000; // 100 kHz cannot carry 2x200 Hz report packets
-constexpr uint32_t kI2cProbeHz    = 100000; // the dongle's proven reliable speed; detection runs here
+constexpr uint32_t kI2cProbeHz    = 100000; // the dongle's proven reliable speed; bring-up runs here
 constexpr uint16_t kReportMsFast  = 5;     // 200 Hz per stream at 400 kHz I2C
 constexpr uint16_t kReportMsSlow  = 10;    // 100 Hz per stream at 100 kHz I2C (bus budget)
                                            // If the gyro freezes while accel keeps streaming,
                                            // drop another step (the dongle's starvation
                                            // signature; see README)
-constexpr uint32_t kInitRetryMs   = 250;
+constexpr uint32_t kInitRetryMs   = 500;   // between failed bring-ups (each one resets the IMU)
+constexpr uint32_t kStallMs       = 1000;  // no accel for this long while up -> re-init
+constexpr uint8_t  kFastStallsMax = 3;     // stalls at 400 kHz before dropping to the slow bus
 constexpr uint32_t kStatusMs      = 1000;
 constexpr uint32_t kFlushMaxMs    = 10;    // bound latency of a partially-filled tx buffer
 constexpr uint8_t  kKindAccel     = 1;
@@ -85,6 +89,9 @@ bool runningSlowBus = false;  // 100 kHz I2C + 100 Hz reports
 uint16_t reportMs = kReportMsFast;
 uint32_t lastInitAttemptMs = 0;
 bool resetSinceStatus = false;
+bool reinitSinceStatus = false;  // status flag 0x10
+uint8_t fastStalls = 0;          // stalls seen at 400 kHz this boot
+uint32_t lastAccelMs = 0;        // last accel event (the always-on liveness signal)
 
 // ---- BLE control bridge (see header note) ----
 // Same GATT surface as the retired BlueZ agent (edge/pcv-bt-agent): the phone
@@ -215,6 +222,7 @@ void setupBle() {
 
 uint8_t  txBuf[kTxRecords * kRecordBytes];
 size_t   txFill = 0;           // bytes buffered
+void flushTx();                // defined with emitRecord below
 uint32_t txFirstPendingMs = 0;
 
 uint16_t seq = 0;
@@ -361,74 +369,70 @@ void disableGyroSource() {
   }
 }
 
-void enableGyroSource() {
+bool enableGyroSource() {
   gyroSeen = false;
   gyroProbeStartMs = millis();
   switch (gyroSource) {
-    case GYRO_SRC_RAW:  imu.enableRawGyro(reportMs); break;
-    case GYRO_SRC_UNCAL: imu.enableUncalibratedGyro(reportMs); break;
-    default:             imu.enableGyro(reportMs); break;
+    case GYRO_SRC_RAW:   return imu.enableRawGyro(reportMs);
+    case GYRO_SRC_UNCAL: return imu.enableUncalibratedGyro(reportMs);
+    default:             return imu.enableGyro(reportMs);
   }
 }
 
-void enableReports() {
-  imu.enableAccelerometer(reportMs);  // calibrated, m/s^2
-  enableGyroSource();
+// False if either set-feature write failed: the caller treats that as a failed
+// bring-up (the old code ignored it and sat "ready" with nothing streaming).
+bool enableReports() {
+  const bool accelOk = imu.enableAccelerometer(reportMs);  // calibrated, m/s^2
+  const bool gyroOk = enableGyroSource();
+  lastAccelMs = millis();  // the stall clock starts at the enable
+  return accelOk && gyroOk;
 }
 
-bool probeAddr(uint8_t addr) {
-  Wire.beginTransmission(addr);
-  return Wire.endTransmission() == 0;  // 0 = ACK
+// Pulse the BNO085's RST and give it time to boot. With RST not wired this is a
+// harmless delay on an unconnected pad.
+void hardResetImu() {
+  if (kImuRstPin < 0) return;
+  digitalWrite(kImuRstPin, LOW);
+  delay(10);
+  digitalWrite(kImuRstPin, HIGH);
+  delay(kImuBootMs);
 }
 
-// Full SH-2 bring-up on an already ACK-probed pair. Tries 400 kHz first (needed
-// for 200 Hz reports), falls back to the dongle's proven 100 kHz with 100 Hz.
-bool bringUp(uint8_t addr) {
-  Wire.setClock(kI2cFastHz);
-  if (imu.begin(addr, Wire, kImuIntPin)) {
-    runningSlowBus = false;
-    reportMs = kReportMsFast;
-    return true;
+// begin() prints "I2C address found" straight to Serial. Text must start on a
+// record boundary (pcv-edge-ctl and the forwarder resync byte-wise past it), so
+// push out pending records first; if the host is not draining, drop them.
+void clearTxForText() {
+  const uint32_t t0 = millis();
+  while (txFill > 0 && millis() - t0 < 50) {
+    flushTx();
+    if (txFill > 0) delay(1);
   }
-  Wire.setClock(kI2cProbeHz);
-  if (imu.begin(addr, Wire, kImuIntPin)) {
-    runningSlowBus = true;
-    reportMs = kReportMsSlow;
-    return true;
+  if (txFill > 0) {
+    dropped += txFill / kRecordBytes;
+    txFill = 0;
   }
-  return false;
 }
 
-bool tryBus(uint8_t sda, uint8_t scl) {
-  Wire.end();
-  Wire.begin(sda, scl);
-  Wire.setClock(kI2cProbeHz);
-  for (const uint8_t addr : kImuAddrs) {
-    if (probeAddr(addr) && bringUp(addr)) {
-      enableReports();
-      imuReady = true;
-      foundSda = sda;
-      foundScl = scl;
-      return true;
-    }
-  }
-  return false;
-}
-
-// Preferred pairs first, then the full cross-product scan. Retried from loop() —
-// the BNO085 can need >100 ms after power-on.
+// Full bring-up: hardware reset, SH-2 open at 100 kHz, then the streaming bus
+// speed and the report enables. Retried from loop() while it fails.
 bool tryInitImu() {
   if (imuReady) return true;
-  for (const ImuBus& bus : kPreferredPairs) {
-    if (tryBus(bus.sda, bus.scl)) return true;
+  clearTxForText();
+  hardResetImu();
+  Wire.end();
+  Wire.begin(kImuSda, kImuScl);
+  Wire.setClock(kI2cProbeHz);
+  for (const uint8_t addr : kImuAddrs) {
+    if (!imu.begin(addr, Wire, kImuIntPin, -1)) continue;  // RST is ours, not the library's
+    runningSlowBus = fastStalls >= kFastStallsMax;
+    Wire.setClock(runningSlowBus ? kI2cProbeHz : kI2cFastHz);
+    reportMs = runningSlowBus ? kReportMsSlow : kReportMsFast;
+    if (!enableReports()) return false;
+    imuReady = true;
+    foundSda = kImuSda;
+    foundScl = kImuScl;
+    return true;
   }
-  for (const uint8_t sda : kScanPins) {
-    for (const uint8_t scl : kScanPins) {
-      if (sda == scl) continue;
-      if (tryBus(sda, scl)) return true;
-    }
-  }
-  Wire.end();  // nothing found; reopen on the next attempt
   return false;
 }
 
@@ -485,7 +489,11 @@ void serviceImu() {
   if (!imuReady) return;
   if (imu.wasReset()) {
     resetSinceStatus = true;
-    enableReports();
+    if (!enableReports()) {
+      imuReady = false;  // the hub reset and won't take the enables: start over
+      reinitSinceStatus = true;
+      return;
+    }
   }
   // Drain every pending event each loop pass; getSensorEvent() returns false when
   // the queue is empty. A pass takes ~1 ms at 400 kHz I2C, well under the 2.5 ms
@@ -493,6 +501,7 @@ void serviceImu() {
   while (imu.getSensorEvent()) {
     switch (imu.getSensorEventID()) {
       case SENSOR_REPORTID_ACCELEROMETER:
+        lastAccelMs = millis();
         emitRecord(kKindAccel, 0, imu.getAccelX(), imu.getAccelY(), imu.getAccelZ());
         break;
       case SENSOR_REPORTID_RAW_GYROSCOPE: {
@@ -538,6 +547,10 @@ void setup() {
                // while the rig is still discovering its bus pins
   prefs.begin("pcv", false);
   gyroSource = (GyroSource)prefs.getUChar("gyrosrc", (uint8_t)GYRO_SRC_CAL);
+  if (kImuRstPin >= 0) {
+    pinMode(kImuRstPin, OUTPUT);
+    digitalWrite(kImuRstPin, HIGH);
+  }
   tryInitImu();
 }
 
@@ -551,14 +564,24 @@ void loop() {
       lastInitAttemptMs = now;
       tryInitImu();
     }
-    // Still emit status while probing: z = 0 means "not found yet".
+    // Still emit status while probing: z = 0 means "not up yet".
     if (now - lastStatusMs >= kStatusMs) {
       lastStatusMs = now;
-      emitRecord(kKindStatus, 0, (float)emitted, (float)dropped, 0.0f);
+      emitRecord(kKindStatus, reinitSinceStatus ? 0x10 : 0x00, (float)emitted, (float)dropped, 0.0f);
+      reinitSinceStatus = false;
     }
     return;
   }
   serviceImu();
+  // Stall watchdog: up, but no accel for kStallMs (lost enables, a hub that
+  // stopped streaming, a wedged bus). Start the bring-up over; it resets the IMU.
+  if (imuReady && millis() - lastAccelMs > kStallMs) {
+    imuReady = false;
+    reinitSinceStatus = true;
+    if (!runningSlowBus && fastStalls < kFastStallsMax) fastStalls++;
+    lastInitAttemptMs = millis() - kInitRetryMs;  // retry on the next pass
+    return;
+  }
   // Gyro source probe: advance down the chain when the current source is silent
   // while accel streams fine (the hub took the request but delivers nothing).
   if (!gyroSeen && millis() - gyroProbeStartMs > kGyroProbeTimeoutMs) {
@@ -574,10 +597,12 @@ void loop() {
     lastStatusMs = now;
     const uint8_t flags = (resetSinceStatus ? 0x01 : 0x00) | (runningSlowBus ? 0x02 : 0x00)
                         | (gyroSource == GYRO_SRC_RAW ? 0x04 : 0x00)
-                        | (gyroSource == GYRO_SRC_UNCAL ? 0x08 : 0x00);
+                        | (gyroSource == GYRO_SRC_UNCAL ? 0x08 : 0x00)
+                        | (reinitSinceStatus ? 0x10 : 0x00);
     emitRecord(kKindStatus, flags,
                (float)emitted, (float)dropped,
                (float)(foundSda * 100 + foundScl));
     resetSinceStatus = false;
+    reinitSinceStatus = false;
   }
 }
