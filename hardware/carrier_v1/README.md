@@ -40,11 +40,17 @@ the ESP32-S3 BLE/IMU/sync controller, the ICM-42688-P IMU, and the MAX-M10S GPS 
 >   through its own PTC. The 3040 gets a spare `+12V` / `GND` header, cabled down the grip to its
 >   4.0 × 1.7 mm barrel jack.
 > - **Known loads:** lidars 8 W typical each (Puck LITE datasheet), about 24 W for the pair at
->   spin-up (this README's figure below); logic 2.5–3.5 W (estimate below); a bare 3040 4 W idle,
->   5 W running (Parky Towers). Unmeasured: the 3040's USB loads (buffer SSD, WiFi dongle) and
->   the buck's losses. Measure the 3040 branch at 12 V with its USB loads before sizing the buck
->   and its PTC.
-> - The 3040 is a 12 V unit (user, 2026-12-17).
+>   spin-up (this README's figure below); logic 2.5–3.5 W (estimate below). The 3040 measured
+>   6.3 W peak at the wall, 4.7–5.5 W idle (2026-12-17, Kill-a-Watt), during dual-lidar
+>   capture plus a full-speed SSD write, with the WiFi dongle, SSD, USB NIC and ESP32 on its
+>   ports. That includes its adapter's losses, so the 12 V branch draws less. Unmeasured: the
+>   buck's losses.
+> - The 3040 is a 12 V unit (user, 2026-12-17). It keeps USB powered while off, so anything on
+>   its USB ports drains the battery while it is shut down.
+> - **Route the IMU's reset.** If the board keeps a BNO085 (the firmware supports only it, see
+>   the defects above), wire its NRST to an ESP32 GPIO. A BNO085 can wedge so that only NRST or
+>   a power cut clears it, and the firmware resets it before every bring-up
+>   ([issue](../../docs/issues/2026_12_17_bno085_wedged_writes_dropped.md)).
 > - The `+12V` track-width defect above carries all of this; the new input net needs the Power
 >   class too.
 

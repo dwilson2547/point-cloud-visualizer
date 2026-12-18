@@ -41,19 +41,42 @@ gravity 285/297, the session-start gap burst flat afterwards (normal, see the NU
 forwarder a ~64% and b ~47% of one Atom core, the whole box 42% busy across 4 cores, 535 MB RAM
 used. ⬜ Not yet run: a walk.
 
-## IMU silent except status records: power-cycle the ESP32
+## IMU silent except status records: a wedged BNO085
 
-On the first smoke test the IMU sent only its 1 Hz status records: the server line read
-`imu deskew 0/N spins, gravity 0/N spins`. Decoding the port showed the BNO085 found
-(`pins=708`), no slow-bus flag, and `emitted` rising by one a second, so no accel/gyro
-report had come since the ESP32 booted. Unplugging and replugging the ESP32 brought the
-reports back. Cause unknown; seen once. The replug that fixed it was also into the running 3040,
-so hot-plugging alone does not cause it.
-Before a walk, check the server line shows deskew near N/N within the first seconds. If it
-stays at 0, read the port (`stty -F /dev/ttyACM0 raw -echo -ixon -ixoff; timeout 5 cat
-/dev/ttyACM0 > imu.bin`) and decode with the firmware README's snippet: kind-3 records only
-means this failure. A `dropped` count that stays fixed is harmless: the records that queued
-before anything opened the port.
+Twice the IMU sent only its 1 Hz status records (`pins=708`, `emitted` rising by one a second),
+and the server line read `imu deskew 0/N spins, gravity 0/N spins`. The BNO085 had wedged: it
+still answered its address but dropped every write, so the report enables never landed. Root
+cause, evidence and fix: [`issues/2026_12_17_bno085_wedged_writes_dropped.md`](issues/2026_12_17_bno085_wedged_writes_dropped.md).
+The streamer firmware from `5f37d75` on (flashed here 2026-12-17) no longer sits silent: it
+resets the IMU over RST before every bring-up and starts over if no accel arrives for 1 s.
+
+- **Until the breakout's RST is wired to pad 9**, the firmware cannot clear a wedge. Status
+  then shows `pins=0` (not up) and repeated bring-up attempts. Unplug the ESP32 for a few
+  seconds. Rebooting or shutting down the 3040 does not help: **it keeps USB powered while off**
+  (the ESP32's uptime ran on through an `rtcwake -m off` cycle), and its root hub cannot switch
+  port power (`uhubctl` finds nothing).
+- Before a walk, check that the server line shows deskew near N/N within the first seconds. To
+  look at the port directly: `stty -F /dev/ttyACM0 raw -echo -ixon -ixoff; timeout 5 cat
+  /dev/ttyACM0 > imu.bin`, then decode with the firmware README's snippet. A `dropped` count that
+  stays fixed is harmless: it counts the records that queued before anything opened the port.
+- To reflash the ESP32 from here: [`firmware/bno085_streamer/flash-from-host.sh`](../firmware/bno085_streamer/flash-from-host.sh)
+  (Debian `esptool`, installed).
+
+## Power (Kill-a-Watt at the wall, 2026-12-17)
+
+The 3040 on its own 12 V adapter, with the WiFi dongle, buffer SSD, USB NIC and ESP32/IMU on
+its ports; the lidars on their own supplies:
+
+| State | Watts |
+|---|---|
+| Idle, booted | 4.7–5.5 |
+| Peak while both forwarders captured, then while a full-speed SSD write (~245 MB/s) ran on top | 6.3 |
+
+These are wall figures, so they include the adapter's losses and the USB NIC and ESP32, which a
+carrier board would power instead. The 12 V branch to the 3040 draws less than this.
+
+**RTC wake from soft-off works** (`rtcwake -m off -s 60` brought it back unattended), but it does
+not power-cycle anything on USB.
 
 ## Network: one manager, and rp_filter per interface
 

@@ -199,14 +199,14 @@ IMU record (20 bytes, little-endian — identical on the wire and in the sidecar
 | Offset | Size | Field |
 |---|---|---|
 | 0 | u8 | kind: 1 = accelerometer (m/s²), 2 = gyroscope (rad/s), 3 = device status |
-| 1 | u8 | flags (bit 0: device self-reset since the previous status record) |
+| 1 | u8 | flags (bit 0: device self-reset since the previous status record; the full bit list, incl. bit 4 = IMU re-initialised, is in `firmware/bno085_streamer/README.md`) |
 | 2 | u16 | seq: device record counter, wraps at 65536 (gap detection is wrap-aware) |
 | 4 | u32 | ts_us: device monotonic clock, µs since boot (wraps ~71.6 min) |
 | 8 | f32×3 | x, y, z |
 
 Status records (kind 3) are emitted by the firmware at 1 Hz: x = records emitted,
-y = records dropped, z = 0 while probing, then `sda·100 + scl` of the pins the BNO085 was
-autodetected on.
+y = records dropped, z = `sda·100 + scl` of the BNO085's fixed pins (708), 0 while it is not
+up.
 
 The forwarder takes `--imu-serial <path>` (USB CDC device, e.g. `/dev/ttyACM0` — no baud
 needed) or `--imu-tcp <host:port>` (it listens; on the WSL2 NAT setup
