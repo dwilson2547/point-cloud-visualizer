@@ -31,9 +31,29 @@ Install facts for the box itself (BIOS, GRUB, shutdown) are in the workspace not
 
 Checked on 2026-12-17: `scripts/velodyne-bringup.sh check` passes for both sensors, tcpdump shows
 a → `192.168.1.100:2368` and b → `192.168.2.100:2369`, and `scripts/measure-deskew-offset.ts`
-gets a sensor packet plus an IMU record for each sensor (`--udp-port 2369` for b). No ttyACM
-resets in dmesg during those runs. ⬜ Not yet run: a forwarder session against the server, and
-the forwarder's CPU load on the Atom with two sensors.
+gets a sensor packet plus an IMU record for each sensor (`--udp-port 2369` for b).
+
+**Smoke test against the server (2026-12-17, sessions `3040-smoke2-2026-12-17-a`/`-b`, 30 s):** both
+forwarders with `--spool-dir`, a with the IMU, deskew and `--lidar-from-imu-xyzw`. Each forwarded
+22,500 packets (295 / 298 spins acked), 0 dropped, kernel UDP `InErrors`/`RcvbufErrors` stayed 0,
+nothing spooled. IMU: 13,585 records (~455/s: accel ~254/s, gyro 200/s), imu deskew 297/297 spins,
+gravity 285/297, the session-start gap burst flat afterwards (normal, see the NUC runbook). Load:
+forwarder a ~64% and b ~47% of one Atom core, the whole box 42% busy across 4 cores, 535 MB RAM
+used. ⬜ Not yet run: a walk.
+
+## IMU silent except status records: power-cycle the ESP32
+
+On the first smoke test the IMU sent only its 1 Hz status records: the server line read
+`imu deskew 0/N spins, gravity 0/N spins`. Decoding the port showed the BNO085 found
+(`pins=708`), no slow-bus flag, and `emitted` rising by one a second, so no accel/gyro
+report had come since the ESP32 booted. Unplugging and replugging the ESP32 brought the
+reports back. Cause unknown; seen once. The replug that fixed it was also into the running 3040,
+so hot-plugging alone does not cause it.
+Before a walk, check the server line shows deskew near N/N within the first seconds. If it
+stays at 0, read the port (`stty -F /dev/ttyACM0 raw -echo -ixon -ixoff; timeout 5 cat
+/dev/ttyACM0 > imu.bin`) and decode with the firmware README's snippet: kind-3 records only
+means this failure. A `dropped` count that stays fixed is harmless: the records that queued
+before anything opened the port.
 
 ## Network: one manager, and rp_filter per interface
 
