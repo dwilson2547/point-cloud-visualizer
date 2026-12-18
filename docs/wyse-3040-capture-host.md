@@ -21,13 +21,13 @@ over https at `~/workspace/tools/point-cloud-visualizer` (only this repo, not th
 Install facts for the box itself (BIOS, GRUB, shutdown) are in the workspace note
 `docs/notes/dell-wyse-3040-debian-13-installs-cleanly-the-bios-flash-and.md`.
 
-| Port | Device | Config |
+| Port (which USB 2.0 port is which is not recorded) | Device | Config |
 |---|---|---|
 | onboard GbE `enp1s0` | sensor a (VLP-16 Lite-A 11506214213574) | NM profile `lidar-a`: `192.168.1.100/24`, never-default, no IPv6 |
-| rear USB 2.0, `enxa0cec812adfa` (RTL8152, the NUC's adapter) | sensor b (VLP-16 Lite-A 11506214240286) | NM profile `lidar-b`: `192.168.2.100/24`, never-default, no IPv6 |
-| rear USB 2.0 | ESP32-S3-Zero IMU streamer | `/dev/ttyACM0`, user in `dialout` |
+| USB 2.0, `enxa0cec812adfa` (RTL8152, the NUC's adapter) | sensor b (VLP-16 Lite-A 11506214240286) | NM profile `lidar-b`: `192.168.2.100/24`, never-default, no IPv6 |
+| USB 2.0 | ESP32-S3-Zero IMU streamer | `/dev/ttyACM0`, user in `dialout` |
 | front USB 3.0 (blue) | buffer SSD (OWC USB-SATA, ext4, label `pcv-buffer`) | fstab `LABEL=pcv-buffer /mnt/pcv-buffer ext4 defaults,noatime,nofail 0 2` |
-| front USB 2.0 | Linksys WUSB6300 V2 WiFi (`rtw_8822bu`) | NM, the only default route; 5 GHz on the home LAN |
+| USB 2.0 | Linksys WUSB6300 V2 WiFi (`rtw_8822bu`) | NM, the only default route; 5 GHz on the home LAN |
 
 Checked on 2026-12-17: `scripts/velodyne-bringup.sh check` passes for both sensors, tcpdump shows
 a → `192.168.1.100:2368` and b → `192.168.2.100:2369`, and `scripts/measure-deskew-offset.ts`
