@@ -21,5 +21,5 @@
 - [ ] Measure the whole server path on the 5070: install the server, replay a raw journal, and
       record Node decode + ingest + journal writes + KISS-ICP per lidar session (KISS-ICP alone is
       12–13 ms per spin on one core).
-- [ ] Intel 9260 Wi-Fi: probe fails with `HW_REV=0xFFFFFFFF`. Try a cold power cycle, then (needs
-      root) `d3cold_allowed=0` and a PCI remove/rescan.
+- [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
+      D3cold left the link untrainable. Connecting it to a network is not done.

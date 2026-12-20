@@ -14,27 +14,35 @@ server is installed on it yet.
 | OS disk | 512 GB M.2 2280 SATA SSD (`sda`, model `NT-512 2280`): Ubuntu 24.04.5 LTS, kernel 6.8.0-155-generic, LVM root (470 GB), `/boot` and `/boot/efi` separate, 4 GB `/swap.img` |
 | eMMC | 14.7 GiB `mmcblk0`, still holding four partitions from before the install; not mounted, not used |
 | Network | onboard RTL8111 `enp1s0`, DHCP `192.168.0.126/24` (wired) |
-| Wi-Fi | Intel 9260NGW in the M.2 key E slot (moved from the 3040, where it could not work): **not working yet**, see below |
+| Wi-Fi | Intel 9260NGW in the M.2 key E slot (moved from the 3040, where it could not work): `wlp2s0`, working since 2026-12-20 with `pcie_port_pm=off` on the kernel command line (see below); not connected to any network. `iw` installed; `wpa_supplicant` is not |
 | Login | `daniel`; the clock is UTC |
 
-## Wi-Fi: the 9260 is seen but the driver cannot reach it
+## Wi-Fi: the 9260 needs `pcie_port_pm=off`
 
 Unlike the 3040's slot, this one carries PCIe and USB: the card enumerates as `02:00.0`
 `[8086:2526]` behind root port `00:14.1`, and its Bluetooth comes up on USB (`8087:0025`, firmware
-`intel/ibt-18-16-1.sfi` loaded). Wi-Fi fails at probe on the first boot after the install
-(a warm reboot from the installer):
+`intel/ibt-18-16-1.sfi`). Out of the box, Wi-Fi failed at probe on every boot, cold boots with the
+plug pulled included:
 
 ```
+pci 0000:02:00.0: not ready 1023ms after resume; giving up
 iwlwifi 0000:02:00.0: HW_REV=0xFFFFFFFF, PCI issues?
 iwlwifi: probe of 0000:02:00.0 failed with error -5
 ```
 
-Register reads return all ones, so the driver never reaches the card. Firmware is present
-(`iwlwifi-9260-th-b0-jf-b0-46.ucode.zst`), there is no RF-kill entry for Wi-Fi, and the BIOS
-declares PCIe ASPM unsupported (`FADT indicates ASPM is unsupported`), so ASPM is off. The device
-then sits in `D3cold`. Hypothesis: the card is wedged and needs a cold power cycle, or it fails to
-come back from D3cold. ⬜ Checks not yet run: full power-off with the plug pulled, then boot; with
-root, `d3cold_allowed=0` and a PCI remove/rescan of `02:00.0`.
+**Cause:** the card enumerates and trains its link at boot (1.1 s), then root port `00:14.1`
+runtime-suspends to `D3cold` before `iwlwifi` loads (~8 s). When the driver wakes it, the link never
+retrains: the port's Link Status read `0x1812` (training, Data Link Layer inactive). Setting the port
+to `power/control=on`, a remove/rescan, a link retrain and a secondary bus reset did not bring the
+card back until a reboot. The BIOS declares ASPM unsupported (`FADT indicates ASPM is
+unsupported`), so ASPM is not involved.
+
+**Fix (verified 2026-12-20):** `pcie_port_pm=off` in `GRUB_CMDLINE_LINUX_DEFAULT`
+(`/etc/default/grub`, then `update-grub`; backup `/etc/default/grub.2026-12-20.bak`). It keeps every
+PCIe port in D0. After a reboot: port `D0 active`, card `D0` bound to `iwlwifi`, firmware
+`46.7e3e4b69.0`, `Detected Intel(R) Wireless-AC 9260 160MHz`, no rfkill, and `iw dev wlp2s0 scan` saw 10
+networks (7 on 2.4 GHz, 3 on 5 GHz, strongest -43 dBm). ⬜ Not yet done: connecting to a network
+(needs `wpasupplicant` and a netplan entry) and a throughput test.
 
 ## Odometry headroom (measured 2026-12-20, `clients/kiss-icp/bench_odometry.py`)
 
