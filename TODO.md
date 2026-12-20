@@ -15,3 +15,11 @@
       when plugged in afterwards.
 - [ ] Pull the SSD while it is mounted (not only after a clean unmount) and check the mount stops
       and the copy restarts on replug.
+
+## Server back-end on Wyse 5070s (`ssh 5070n1`, `docs/wyse-5070-server-node.md`)
+
+- [ ] Measure the whole server path on the 5070: install the server, replay a raw journal, and
+      record Node decode + ingest + journal writes + KISS-ICP per lidar session (KISS-ICP alone is
+      12–13 ms per spin on one core).
+- [ ] Intel 9260 Wi-Fi: probe fails with `HW_REV=0xFFFFFFFF`. Try a cold power cycle, then (needs
+      root) `d3cold_allowed=0` and a PCI remove/rescan.
