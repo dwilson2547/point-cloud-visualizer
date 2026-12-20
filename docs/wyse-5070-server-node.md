@@ -15,7 +15,7 @@ server is installed on it yet.
 | eMMC | 14.7 GiB `mmcblk0`, still holding four partitions from before the install; not mounted, not used |
 | Network | onboard RTL8111 `enp1s0`, DHCP `192.168.0.126/24` (wired) |
 | Wi-Fi | Intel 9260NGW in the M.2 key E slot (moved from the 3040, where it could not work): **not working yet**, see below |
-| Login | `daniel` in `sudo` with a password (no passwordless sudo); the clock is UTC |
+| Login | `daniel`; the clock is UTC |
 
 ## Wi-Fi: the 9260 is seen but the driver cannot reach it
 
