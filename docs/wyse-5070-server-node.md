@@ -13,8 +13,8 @@ server is installed on it yet.
 | RAM | 7.6 GiB usable |
 | OS disk | 512 GB M.2 2280 SATA SSD (`sda`, model `NT-512 2280`): Ubuntu 24.04.5 LTS, kernel 6.8.0-155-generic, LVM root (470 GB), `/boot` and `/boot/efi` separate, 4 GB `/swap.img` |
 | eMMC | 14.7 GiB `mmcblk0`, still holding four partitions from before the install; not mounted, not used |
-| Network | onboard RTL8111 `enp1s0`, DHCP `192.168.0.126/24` (wired) |
-| Wi-Fi | Intel 9260NGW in the M.2 key E slot (moved from the 3040, where it could not work): `wlp2s0`, working since 2026-12-20 with `pcie_port_pm=off` on the kernel command line (see below); not connected to any network. `iw` installed; `wpa_supplicant` is not |
+| Network | onboard RTL8111 `enp1s0`, DHCP `192.168.0.126/24`, the main route (metric 100). Wi-Fi `wlp2s0` joined to the home Wi-Fi as a ready backup: DHCP `192.168.0.127/24`, route metric 600, `optional: true`. `ssh 5070n1` is the cable, `ssh 5070n1-wifi` the Wi-Fi (both `HostKeyAlias 5070n1`). Both addresses are plain DHCP leases, not reservations |
+| Wi-Fi | Intel 9260NGW in the M.2 key E slot (moved from the 3040, where it could not work), 5 GHz, 2×2; needs `pcie_port_pm=off` and power saving off (see below) |
 | Login | `daniel`; the clock is UTC |
 
 ## Wi-Fi: the 9260 needs `pcie_port_pm=off`
@@ -41,8 +41,24 @@ unsupported`), so ASPM is not involved.
 (`/etc/default/grub`, then `update-grub`; backup `/etc/default/grub.2026-12-20.bak`). It keeps every
 PCIe port in D0. After a reboot: port `D0 active`, card `D0` bound to `iwlwifi`, firmware
 `46.7e3e4b69.0`, `Detected Intel(R) Wireless-AC 9260 160MHz`, no rfkill, and `iw dev wlp2s0 scan` saw 10
-networks (7 on 2.4 GHz, 3 on 5 GHz, strongest -43 dBm). ⬜ Not yet done: connecting to a network
-(needs `wpasupplicant` and a netplan entry) and a throughput test.
+networks (7 on 2.4 GHz, 3 on 5 GHz, strongest -43 dBm).
+
+**Joined as a backup to the cable (2026-12-20).** `wpasupplicant` installed; the Wi-Fi settings are
+`/etc/netplan/60-wifi.yaml`, written on the box and not kept in this repo: `optional: true` so boot
+never waits for it, `route-metric: 600` against the cable's 100. It
+associates at boot by itself (5 GHz, -52 dBm, rx 216 / tx 400 Mbit/s, VHT 2×2 40 MHz).
+
+**Power saving must be off.** With it on (the default), the 5070 itself worked over Wi-Fi with the
+cable down, but other hosts could not reach it: Windows' ARP for `.127` went unanswered (`No route
+to host`), and pings that did get through took 83–556 ms. With `iw dev wlp2s0 set power_save off`
+the ARP was answered at once and pings took 1.4–4.5 ms. Made permanent by
+`/etc/udev/rules.d/81-wifi-powersave-off.rules`; it must sort after `80-net-setup-link.rules`, because
+as `70-…` it ran while the interface was still `wlan0` and failed (`iw dev wlan0 … exit code 237`).
+
+**Cable-unplug test (verified 2026-12-20, after a reboot):** `enp1s0` taken down for 30 s by a
+transient unit, with a 60 s timer as a backstop to bring it back. The default route moved to
+`wlp2s0`; the gateway answered, DNS and HTTPS worked over Wi-Fi; from the desktop, ping and `ssh
+5070n1-wifi` worked; the cable came back on its own. ⬜ Not measured: Wi-Fi throughput.
 
 ## Odometry headroom (measured 2026-12-20, `clients/kiss-icp/bench_odometry.py`)
 

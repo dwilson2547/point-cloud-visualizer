@@ -22,4 +22,7 @@
       record Node decode + ingest + journal writes + KISS-ICP per lidar session (KISS-ICP alone is
       12–13 ms per spin on one core).
 - [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
-      D3cold left the link untrainable. Connecting it to a network is not done.
+      D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power
+      saving off; cable-unplug test passed.
+- [ ] Optional: DHCP reservations for the 5070's two addresses (`.126` cable, `.127` Wi-Fi), so the
+      `5070n1` / `5070n1-wifi` SSH aliases keep working.
