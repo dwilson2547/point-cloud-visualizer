@@ -2,17 +2,19 @@
 
 The rig (Wyse 3040, both VLP-16s and the IMU) records into the Wyse 5070 (`5070n1`) over whatever Wi-Fi
 is there. The desktop is not needed. Written 2026-12-20; steps marked ⚠ had not been tried by then.
+A real 69 s capture that evening, over the home Wi-Fi with a 12 s dropout in the middle, lost no packets.
 
 **The recording is what counts, not the live map.** On a house-sized walk the live map falls behind and
-skips spins. In every replay checked, the raw recording on the 5070 still held each packet sent, and the
-map can be made again from it.
+skips spins, and after a dropout it skips many: 467 of 1,369 in that capture. The raw recordings on the
+5070 were complete each time they were checked, and the map can be made again from them.
 
 ## Before leaving
 
 - [ ] From the laptop, `ssh daniel@5070n1.local` works with the 5070's password.
 - [ ] The phone page ("pcv edge") has been opened once at home, which stores an offline copy, and then
       opens again with the phone in airplane mode and Bluetooth on. ⚠
-- [ ] A one-minute capture with the real lidars arrived on the 5070 (see "Check a recording"). ⚠
+- [x] A one-minute capture with the real lidars arrived complete on the 5070 (2026-12-20,
+      `walk-2026-12-20-212141-a` and `-b`, started and stopped from the phone).
 
 ## 1. Put the 5070 on the Wi-Fi
 
@@ -40,8 +42,11 @@ IMU) and `-b` (sensor B).
 
 - Look at A on `http://5070n1.local:8080` and B on `http://5070n1.local:8081`.
 - **Do not press Stop or Shutdown while the 5070 is out of reach.** The rig then deletes whatever it has
-  not sent yet. Go back into range and let it catch up first.
-- The 5070 has to be reachable when a capture starts. After that, an outage is buffered on the rig's SSD.
+  not sent yet. Go back into range and let it catch up first: after a 12 s dropout it took up to about 27 s
+  for data to flow again.
+- The 5070 has to be reachable when a capture starts. After that, the rig holds what it cannot send: in
+  memory while the connection survives, as in the 12 s dropout, and on its SSD once the connection is
+  reported closed. Longer dropouts are ⚠.
 
 ## Check a recording
 
