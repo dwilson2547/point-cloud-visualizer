@@ -84,7 +84,8 @@ def main() -> None:
         payload = json.loads(build_status(
             config, state, read_session_id(config.session_file)).decode())
         if override:
-            payload.update(override)
+            # "ans": this answers a command, unlike the error a failed capture leaves in every status
+            payload.update(override, ans=1)
         line = STATUS_PREFIX + fit_status(payload) + "\n"
         with serial_write_lock:
             try:

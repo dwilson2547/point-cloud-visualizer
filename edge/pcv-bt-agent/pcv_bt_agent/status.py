@@ -8,11 +8,11 @@ Built from live system state each time the characteristic is read or the
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 from . import handlers
@@ -50,6 +50,12 @@ class AgentConfig:
             key, value = (part.strip() for part in line.split(":", 1))
             if hasattr(config, key) and key != "path":
                 setattr(config, key, value)
+        # Written by hand it may lack the "http://" or end in "/". pcv-capture.sh reads the
+        # same file, so the file is corrected too.
+        with contextlib.suppress(handlers.CommandError, OSError):
+            url = handlers.server_url(config.viewer_base_url)
+            if url != config.viewer_base_url:
+                config.save_server(url)
         return config
 
     def save_server(self, url: str) -> None:
@@ -69,14 +75,6 @@ class AgentConfig:
         new.replace(self.path)
 
 
-def _unit_state(unit: str) -> str:
-    """systemd's word for it: active, activating, inactive, failed, ..."""
-    result = subprocess.run(
-        ["systemctl", "is-active", unit], capture_output=True, text=True, check=False
-    )
-    return result.stdout.strip()
-
-
 def read_session_id(path: str) -> str | None:
     try:
         return Path(path).read_text().strip() or None
@@ -91,15 +89,18 @@ def fit_status(status: dict) -> str:
     status = dict(status)
 
     def dump() -> str:
-        return json.dumps(status, separators=(",", ":"))
+        return json.dumps(status, separators=(",", ":"), ensure_ascii=False)
+
+    def too_long() -> bool:
+        return len(dump().encode()) > STATUS_MAX_BYTES
 
     for key in ("url", "sess"):
-        if len(dump()) > STATUS_MAX_BYTES:
+        if too_long():
             status.pop(key, None)
     for key in ("nets", "srvs"):
-        while len(dump()) > STATUS_MAX_BYTES and status.get(key):
+        while too_long() and status.get(key):
             status[key] = status[key][:-1]
-    while len(dump()) > STATUS_MAX_BYTES and status.get("err"):
+    while too_long() and status.get("err"):
         status["err"] = status["err"][:-1]
     return dump()
 
@@ -122,7 +123,7 @@ def build_status(config: AgentConfig, state: handlers.Handlers, session_id: str 
         wifi = state.wifi.wifi_state()
     except Exception:  # noqa: BLE001 — status is best-effort by contract
         wifi = {"wifi": None, "ip": None}
-    capture = _unit_state(config.forwarder_unit)
+    capture = handlers.unit_state(config.forwarder_unit)
     status = {
         "wifi": (wifi.get("wifi") or "")[:24],
         "ip": (wifi.get("ip") or "")[:15],

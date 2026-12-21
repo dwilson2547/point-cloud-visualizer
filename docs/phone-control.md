@@ -28,7 +28,8 @@ push `dwilson2547/pcv-edge-page:<version>`, bump the tag in `infra/cluster-confi
 if the saved server does not answer, Start looks through the rig's own network (its /24, port 8080,
 `/healthz`) and switches if it finds exactly one. With several it asks for a choice on the page. A server on
 both cable and WiFi counts once, at its faster address (`instance` in `/healthz`). Lidar B goes to port 8081
-of the same machine if a pcv server answers there, otherwise to the same port as A.
+of the same machine if a pcv server answers there, otherwise to the same port as A. The server cannot be
+changed while a capture runs.
 
 **Install or update on the capture host:** `./edge/pcv-edge-ctl/install.sh [server-url]` from the repo
 checkout. It writes `/etc/pcv/edge.conf` once (NetworkManager, the WiFi interface it finds), and installs

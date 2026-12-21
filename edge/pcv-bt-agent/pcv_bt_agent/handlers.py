@@ -11,8 +11,10 @@ rig down: the arm is announced in status ("shdn":1) and expires after 15 s.
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
+import os
 import re
 import socket
 import subprocess
@@ -37,7 +39,8 @@ class CommandError(Exception):
 def _run(argv: list[str], timeout: float = 30.0) -> str:
     try:
         result = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout, check=False
+            argv, capture_output=True, text=True, timeout=timeout, check=False,
+            env={**os.environ, "LC_ALL": "C.UTF-8"},  # else nmcli prints "Dan's" with a curly ' as "Dan?s"
         )
     except subprocess.TimeoutExpired as error:
         # Not the exception's own text: it quotes argv, which can hold a WiFi password.
@@ -182,6 +185,12 @@ class NetworkManagerBackend:
         return {"wifi": None if ssid in ("", "--") else ssid, "ip": ip or None}
 
 
+def _iw_text(escaped: str) -> str:
+    """iw writes every byte outside printable ASCII as \\xNN; a hidden network is all \\x00."""
+    raw = re.sub(rb"\\x([0-9a-f]{2})", lambda m: bytes.fromhex(m[1].decode()), escaped.encode())
+    return raw.decode(errors="replace").strip("\0")
+
+
 def _parse_iw_scan(raw: str) -> list[dict]:
     ssids: list[dict] = []
     # Each access point starts with "BSS <mac>" in column 0. The indented
@@ -193,7 +202,7 @@ def _parse_iw_scan(raw: str) -> list[dict]:
         entry: dict = {}
         for line in lines[1:]:
             if "SSID:" in line:
-                entry["ssid"] = line.split("SSID:", 1)[1].strip()
+                entry["ssid"] = _iw_text(line.split("SSID:", 1)[1].strip())
             if "signal:" in line:
                 try:
                     entry["dbm"] = int(float(line.split("signal:", 1)[1].split()[0]))
@@ -216,8 +225,8 @@ def _pcv_server(base_url: str) -> str | None:
     try:
         with urllib.request.urlopen(f"{base_url.rstrip('/')}/healthz", timeout=4.0) as reply:
             health = json.loads(reply.read(65536))
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError, http.client.HTTPException):
+        return None  # HTTPException: something that does not speak HTTP on that port
     if not isinstance(health, dict) or "ingestFormats" not in health:
         return None
     return str(health.get("instance") or base_url)
@@ -261,12 +270,20 @@ def _find_servers(interface: str) -> list[str]:
     return [url for _, url in fastest.values()]
 
 
-def _server_url(text: str) -> str:
+def server_url(text: str) -> str:
     """"192.168.0.126", "host:9000" or a whole URL, as http://host:port."""
     match = re.fullmatch(r"(?:http://)?([A-Za-z0-9.-]+)(?::(\d{1,5}))?/?", text.strip())
     if not match:
         raise CommandError("bad server address")
     return f"http://{match[1]}:{match[2] or SERVER_PORT}"
+
+
+def unit_state(unit: str) -> str:
+    """systemd's word for it: active, activating, inactive, failed, ..."""
+    result = subprocess.run(
+        ["systemctl", "is-active", unit], capture_output=True, text=True, check=False
+    )
+    return result.stdout.strip()
 
 
 class Handlers:
@@ -299,15 +316,20 @@ class Handlers:
             self.wifi.set_wifi(ssid, psk)
             state = self.wifi.wifi_state()
             return {**state, "joined": 1}, f"wifi_set: joined {ssid!r}"
+        if op in ("server_find", "server_set") and self.capturing():
+            # The running forwarders would stay with the old server.
+            raise CommandError("stop the capture first")
         if op == "server_find":
             return self._find_server()
         if op == "server_set":
-            url = _server_url(str(payload.get("host", "")))
+            url = server_url(str(payload.get("host", "")))
             if not _pcv_server(url):
                 raise CommandError(f"no pcv server at {url.removeprefix('http://')}")
             self.config.save_server(url)
             return {"url": url}, f"server_set: {url}"
         if op == "capture_start":
+            if self.capturing():
+                return {"cap": 1}, "capture_start: already running"
             # The forwarders exit if the server is away when a capture starts, and
             # the phone would show "recording", then "stopped".
             if not _pcv_server(self.config.viewer_base_url):
@@ -332,6 +354,9 @@ class Handlers:
             _run(["shutdown", "-h", "now"])
             return {}, "shutdown confirmed"
         raise CommandError(f"unknown op {op!r}")
+
+    def capturing(self) -> bool:
+        return unit_state(self.config.forwarder_unit) in ("active", "activating")
 
     def _find_server(self) -> tuple[dict, str]:
         """Look for servers on the current network, and use it if there is just one."""

@@ -1,5 +1,6 @@
 import http.server
 import json
+import socket
 import threading
 import time
 from pathlib import Path
@@ -7,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
+from pcv_bt_agent import handlers as handlers_module
 from pcv_bt_agent import PCV_CHAR_COMMAND, PCV_CHAR_STATUS, PCV_CONTROL_SERVICE
 from pcv_bt_agent.handlers import Handlers, NetplanBackend, NetworkManagerBackend, _parse_iw_scan, _run, CommandError
 from pcv_bt_agent.status import STATUS_MAX_BYTES, AgentConfig, _disk_percent, build_status, fit_status, read_session_id
@@ -21,6 +23,12 @@ class Config(AgentConfig):
 
 def make_handlers() -> Handlers:
     return Handlers(Config())
+
+
+@pytest.fixture(autouse=True)
+def no_capture_running():
+    with patch("pcv_bt_agent.handlers.unit_state", return_value="inactive"):
+        yield
 
 
 # --- uuids: one base, sequential chars ---
@@ -77,6 +85,20 @@ def test_capture_start_and_stop_control_the_unit() -> None:
     assert calls == [["systemctl", "start", "pcv-forwarder.service"],
                      ["systemctl", "stop", "pcv-forwarder.service"]]
     check.assert_called_once_with("http://192.168.0.10:8080")
+
+
+@pytest.mark.parametrize("state", ["active", "activating"])
+def test_a_running_capture_keeps_its_server(state) -> None:
+    handlers = make_handlers()
+    with patch("pcv_bt_agent.handlers.unit_state", return_value=state), \
+         patch("pcv_bt_agent.handlers._run") as run, patch("pcv_bt_agent.handlers._pcv_server") as check:
+        assert handlers.dispatch("capture_start", {})[0] == {"cap": 1}
+        for op in ("server_find", "server_set"):
+            with pytest.raises(CommandError, match="stop the capture"):
+                handlers.dispatch(op, {"host": "192.168.0.20"})
+    run.assert_not_called()
+    check.assert_not_called()
+    assert handlers.config.viewer_base_url == "http://192.168.0.10:8080"
 
 
 # --- the server: found on the rig's network, or typed in ---
@@ -167,6 +189,25 @@ def test_a_server_on_cable_and_wifi_is_one_server_at_its_faster_address(serve) -
         result, _ = handlers.dispatch("server_find", {})
     assert [server.split(":")[0] for server in result["srvs"]] == ["127.0.9.21"]
     assert handlers.config.viewer_base_url == result["url"] == f"http://{result['srvs'][0]}"
+
+
+def test_find_passes_over_a_device_that_does_not_speak_http(serve) -> None:
+    serve("127.0.9.20")
+    with socket.create_server(("127.0.9.21", handlers_module.SERVER_PORT)) as other:
+        def answer() -> None:
+            while True:
+                try:
+                    client, _ = other.accept()
+                except OSError:
+                    return
+                with client:
+                    client.sendall(b"SSH-2.0-dropbear\r\n")
+
+        threading.Thread(target=answer, daemon=True).start()
+        with on_network("127.0.9.10/24"):
+            result, _ = make_handlers().dispatch("server_find", {})
+        other.shutdown(socket.SHUT_RDWR)
+    assert [server.split(":")[0] for server in result["srvs"]] == ["127.0.9.20"]
 
 
 def test_find_without_a_network_says_so() -> None:
@@ -310,11 +351,17 @@ def test_parse_iw_scan_unique_strongest_first() -> None:
     assert nets[0]["dbm"] == -40
 
 
+def test_scan_shows_names_outside_ascii_as_they_are() -> None:
+    raw = ("BSS aa:00(on wlx0)\n\tsignal: -40.00 dBm\n\tSSID: Dan\\xe2\\x80\\x99s iPhone\n"
+           "BSS bb:00(on wlx0)\n\tsignal: -50.00 dBm\n\tSSID: \\x00\\x00\\x00\n")  # hidden
+    assert [n["ssid"] for n in _parse_iw_scan(raw)] == ["Dan\u2019s iPhone"]
+
+
 # --- status: MTU budget and fields ---
 
 def test_status_fits_one_notification_and_carries_fields() -> None:
     handlers = make_handlers()
-    with patch("pcv_bt_agent.status._unit_state", return_value="active"), \
+    with patch("pcv_bt_agent.handlers.unit_state", return_value="active"), \
          patch.object(handlers.wifi, "wifi_state", return_value={"wifi": "Hotspot", "ip": "10.0.0.2"}):
         blob = build_status(Config(), handlers, "sess-2026-12-15-a")
     status = json.loads(blob)
@@ -341,7 +388,7 @@ def test_disk_is_zero_only_without_a_buffer_disk(tmp_path: Path) -> None:
 
 def test_failed_capture_is_reported() -> None:
     handlers = make_handlers()
-    with patch("pcv_bt_agent.status._unit_state", return_value="failed"), \
+    with patch("pcv_bt_agent.handlers.unit_state", return_value="failed"), \
          patch.object(handlers.wifi, "wifi_state", return_value={"wifi": "Hotspot", "ip": "10.0.0.2"}):
         status = json.loads(build_status(Config(), handlers, None))
     assert status["cap"] == 0 and "capture failed" in status["err"]
@@ -356,6 +403,16 @@ def test_fit_status_keeps_long_scans_and_errors_under_the_firmware_limit() -> No
     error = fit_status({**base, "err": "e" * 80})
     assert len(error) <= STATUS_MAX_BYTES and json.loads(error)["err"].startswith("eeee")
     assert json.loads(fit_status({"cap": 0, "url": "http://x"})) == {"cap": 0, "url": "http://x"}
+
+
+def test_fit_status_keeps_the_found_servers_beside_a_long_foreign_network_name() -> None:
+    status = {"wifi": "\u0416" * 16, "ip": "192.168.100.100", "cap": 0, "sess": "", "disk": 99, "shdn": 0,
+              "up": 1234567, "url": "http://192.168.100.179:8080", "ans": 1,
+              "srvs": [f"192.168.100.{host}:8080" for host in (201, 202, 203, 204)]}
+    line = fit_status(status)
+    assert len(line.encode()) <= STATUS_MAX_BYTES
+    # Fewer than two would read as "none found" or "using this one" on the page.
+    assert len(json.loads(line)["srvs"]) >= 2
 
 
 def test_session_id_file_may_be_absent(tmp_path: Path) -> None:
@@ -375,3 +432,16 @@ def test_config_loads_plain_key_value_lines(tmp_path: Path) -> None:
     assert config.network_backend == "nmcli"
     assert config.forwarder_unit == "fwd.service"
     assert not hasattr(config, "bogus")
+
+
+@pytest.mark.parametrize("written, used", [
+    ("192.168.0.126:8080", "http://192.168.0.126:8080"),
+    ("http://192.168.0.126:8080/", "http://192.168.0.126:8080"),
+    ("192.168.0.126", "http://192.168.0.126:8080"),
+    ("https://nas/pcv", "https://nas/pcv"),  # not understood: left alone
+])
+def test_config_corrects_a_hand_written_server_address(tmp_path: Path, written: str, used: str) -> None:
+    conf = tmp_path / "edge.conf"
+    conf.write_text(f"viewer_base_url: {written}\nwifi_interface: wlx0\n")
+    assert AgentConfig.load(conf).viewer_base_url == used
+    assert sorted(conf.read_text().splitlines()) == [f"viewer_base_url: {used}", "wifi_interface: wlx0"]

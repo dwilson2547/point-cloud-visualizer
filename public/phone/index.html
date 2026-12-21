@@ -112,6 +112,7 @@
     <button class="ghost" id="btnCapStop">Stop</button>
   </div>
   <div class="err" id="capErr"></div>
+  <div class="err" id="capState"></div>
 </section>
 
 <section id="shutdownSection" class="hidden">
@@ -177,7 +178,8 @@ function showChips(id, values, none, onPick) {
 }
 
 // Status JSON (compact keys, edge/pcv-bt-agent/pcv_bt_agent/status.py):
-// wifi, ip, cap, sess, disk, shdn, up, url; transient: err, nets, srvs, joined.
+// wifi, ip, cap, sess, disk, shdn, up, url, err (a failed capture);
+// in the answer to a command: ans, and err, nets, srvs or joined.
 function renderStatus(value) {
   let status;
   try {
@@ -185,10 +187,13 @@ function renderStatus(value) {
   } catch {
     return; // truncated long value (scan lists can outrun the MTU) — keep last good render
   }
-  if (status.err !== undefined) {
-    showErr('stErr', status.err ? `rig: ${status.err}` : '');
+  if (status.ans && status.err) {
+    showErr('stErr', `rig: ${status.err}`);
     // Whatever was in progress ("scanning…") ended with this error.
     for (const id of ['nets', 'servers']) if ($(id).textContent.endsWith('…')) $(id).textContent = '';
+  } else if (!status.ans) {
+    // A failed capture is in every status until the next one starts.
+    showErr('capState', status.err ? `rig: ${status.err}` : '');
   }
   if (status.nets) showChips('nets', status.nets, 'no networks found', (ssid) => { $('ssid').value = ssid; });
   if (status.joined) $('nets').textContent = `joined ${status.wifi}`;
@@ -209,7 +214,7 @@ function renderStatus(value) {
     const link = $('stUrl');
     link.href = status.url;
     link.classList.remove('hidden');
-    $('stServer').textContent = new URL(status.url).host;
+    $('stServer').textContent = status.url.replace(/^https?:\/\//, '').split('/')[0];
   }
   const armed = status.shdn === 1;
   $('btnShdnGo').classList.toggle('hidden', !armed);
