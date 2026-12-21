@@ -30,7 +30,7 @@
       per lidar is needed, recordings stay complete.
 - [x] Live map lag on the 5070, first part (2026-12-20): the odometry worker takes the next spin while the
       last one is fused. The one-minute house walk that ended 18 s behind now stays about half a second behind.
-- [ ] Live map lag after 2 to 3 minutes: the viewer's map tile refresh (`refreshLiveBases`) grows with the map.
+- [ ] Live map lag after about 3 minutes with a viewer open (none without, since `61f6ee7`): the viewer's map tile refresh (`refreshLiveBases`) grows with the map.
       Replay `walk-2026-12-20-221715` a+b for its full 262 s with a viewer on each; numbers in the 5070 doc.
 - [ ] Storage: a cleaner for finished captures (user's idea, 2026-12-20: keep the finished scene, wipe or archive the
       rest; not decided). Measured on `walk-2026-12-20-221715`, both lidars, 262 s, GB per hour: batch logs (`.log`)

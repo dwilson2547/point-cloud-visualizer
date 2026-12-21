@@ -112,12 +112,15 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
 | `batterywalk3` (IMU) + `dual-room-walk2` b, 40 s, viewer on each | the two services | 69 / 67 % | 1.2 → 5.9, 0.45 → 0.38 s | 0 |
 | **with two spins in flight:** `batterywalk3` (IMU), 60 s, viewer | one process, unit's settings | 84 % | 0.60 → 0.42 s, worst 2.2 s | 0 |
 | **with two spins in flight:** `dual-room-walk2` a+b, 180 s, viewer on each | a process each, unit's settings | 68 / 66 % | 0.22 → 0.82, 0.21 → 0.48 s, worst 2.9 s | 0 |
+| **and the shorter gyro integration:** `walk-2026-12-20-221715` a (IMU) + b, 262 s, no viewer | a process each, unit's settings | 63 / 63 % | 0.17 → 0.23, 0.07 → 0.09 s, worst 1.8 s | 0 |
+| **and the shorter gyro integration:** the same, viewer on each | a process each, unit's settings | 75 / 77 % | 0.20 → 16, 0.08 → 4.0 s | 84 / 0 |
 
-- **With one lidar per process the live map keeps up for the first 2 to 3 minutes of a walk**, since the server
+- **With one lidar per process and no viewer open, the live map keeps up with a 262 s walk** (`61f6ee7`). With a
+  viewer on each it does so for about 3 minutes. The first step was that the server
   hands the odometry worker the next spin while it fuses the last one (`MAX_IN_FLIGHT_SPINS` in
   `src/raw-capture.ts`, 2026-12-20). Before that the two times added up (roughly 45 + 55 ms against a budget
   of ~95 ms) and the lag grew from the start.
-- **It does not keep up for longer walks yet.** Real capture `walk-2026-12-20-221715` (262 s, `d8fa470`, no
+- **What was left on longer walks.** Real capture `walk-2026-12-20-221715` (262 s, `d8fa470`, no
   viewer connected when checked): A slipped from about 130 s and dropped 98 spins, B none. Two costs grow with the walk:
   - Gyro deskew converted and integrated its whole one-minute buffer twice per spin. On the desktop that was
     15 of the worker's 21 ms per spin once the buffer was full; integrating only the spin's own records takes
