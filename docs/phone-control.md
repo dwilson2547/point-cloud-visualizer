@@ -14,7 +14,7 @@ the capture host carries out what it asks.
 | Connect rig to a network it knows, with or without retyping the password | works, 5 to 18 s |
 | Connect rig to a new network | ⚠ unverified on a second network (only one in range at home). A wrong password and a missing network were tried: the rig went back to the old one |
 | Find server | works, about 10 s |
-| Shutdown | ⚠ unverified on the 3040: only the refusal without arming was tried |
+| Shutdown | works, 2026-12-20: the user pressed it after a capture and the 3040 turned off. The lidars keep running until the power is unplugged |
 
 **Opening the page:** <https://pcv-edge.danwils.com>, a plain bookmark in Chrome. Web Bluetooth needs HTTPS.
 The page keeps a copy on the phone (`public/phone/sw.js`), so it also opens without internet once it has been
