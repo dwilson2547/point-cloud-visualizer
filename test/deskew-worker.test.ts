@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { DeskewWorker } from '../src/deskew-worker.js';
+import { deskewToCommonStart } from '../scripts/replay-merged-dual.js';
 
 // Deskew-only worker bridge (merged-dual pipeline): exercises the real
 // pcv_kiss_icp.odom_worker 'deskew' request end-to-end — the protocol round
@@ -117,6 +118,42 @@ test('deskew worker: constant-rate rotation, offset override, coverage fallback'
       fallback.points[0] === 2 && fallback.points[3] === 2,
       'fallback echoes the original points',
     );
+  } finally {
+    worker.close();
+  }
+});
+
+// The two lidars do not turn in step: their spins can start up to half a turn apart.
+// While the rig turns, the same wall has to land in the same place from both.
+test('two spins starting 50 ms apart agree once both are corrected to the first start', { skip: SKIP }, async () => {
+  const worker = new DeskewWorker({ cwd: path.join(ROOT, 'clients/kiss-icp'), python: PY, yawAxis: 'z', sign: 1 });
+  try {
+    await worker.ready();
+    const rate = 1.0; // rad/s
+    worker.sendImu(Buffer.concat(Array.from({ length: 400 }, (_, i) => gyroRecord(1_000_000 + i * 2500, i, rate))));
+    const startUs = 1_100_000;
+    const durationUs = 100_000;
+    // A point fixed in the room at (2, 0, 0) in the rig's frame at startUs, as each
+    // lidar sees it at three moments of its own spin.
+    const spinStarting = (atUs: number) => {
+      const timestamps = Float64Array.from([0, 0.5, 1]);
+      const points = new Float64Array(9);
+      timestamps.forEach((t, i) => {
+        const turned = (rate * (atUs + t * durationUs - startUs)) / 1e6;
+        points[i * 3] = 2 * Math.cos(turned);
+        points[i * 3 + 1] = -2 * Math.sin(turned);
+      });
+      return { points, timestamps, timestampUs: atUs, durationUs };
+    };
+    for (const delayUs of [0, 50_000]) {
+      const result = await deskewToCommonStart(worker, spinStarting(startUs + delayUs), delayUs, { offsetUs: 0 });
+      assert.equal(result.applied, true);
+      assert.equal(result.points.length, 9, 'the marker point does not come back');
+      for (let i = 0; i < 3; i += 1) {
+        const off = Math.hypot(result.points[i * 3] - 2, result.points[i * 3 + 1], result.points[i * 3 + 2]);
+        assert.ok(off < 2e-3, `spin starting ${delayUs} us later: point ${i} is ${(off * 1000).toFixed(1)} mm off`);
+      }
+    }
   } finally {
     worker.close();
   }

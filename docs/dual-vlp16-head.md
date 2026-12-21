@@ -129,7 +129,9 @@ Consequences worth knowing (derived, verified by computation):
    offset (if used) is measured per sensor per capture — the constants do not carry over.
 
 Runtime: B's spins are transformed by the measured X_AB and one odometry runs over the merged cloud
-(`scripts/replay-merged-dual.ts`, offline). Live merging on the server is not built.
+(`scripts/replay-merged-dual.ts`, offline). **Live merging on the server is not built:** during a capture
+each lidar goes through its own odometry and gives its own map, on ports 8080 and 8081. B's has no IMU
+behind it and can come apart (walk-2026-12-20-221715); the recording is good all the same.
 
 ## Single vs dual — configs stay separate
 
@@ -151,7 +153,9 @@ What that does and does not cost:
   consistently under the constant extrinsic regardless of inter-sensor skew. Spins are
   paired on the lidars' own clocks (see "Pairing the spins"). On the four recorded walks the two
   lidars turned in step, so paired spins start within 5.5 ms of each other: about 5 mm at 1 m/s. They
-  are not synchronised, so another session could have them up to half a spin (50 ms) apart.
+  are not synchronised: on walk-2026-12-20-221715 the pairs start 50-54 ms apart, half a spin. The
+  rotation in between is corrected (both clouds go to the start of the earlier spin). The distance walked
+  in between, 5 cm at 1 m/s, is not.
 - **Only stereo-velocity fusion needs real sync:** exploiting the 141 mm baseline for
   instantaneous velocity makes skew-induced displacement (v·τ) compete with the signal. Then
   hardware sync is warranted — and it does **not** need GPS indoors: only *common* time matters.
@@ -265,11 +269,32 @@ lidars agree under the measured transform and not under a y hinge.
 
 ### Per-sensor deskew
 
-`replay-merged-dual.ts --imu-journal <A's .raw> --deskew-offset-a-us <µs> --deskew-offset-b-us <µs>`:
-each cloud is deskewed in its own frame from the one gyro stream, with its own clock offset and IMU
-mount, then B is moved into A's frame and the merged cloud is registered with KISS-ICP's internal
-deskew off. The gyro feed runs 5 s ahead of the spins: the record covering a spin's end arrives up to
-1.2 s late, and without the lead only 834 of walk 1's 3,002 spins were deskewed at all.
+On by default when A's recording has the IMU; `--imu off` turns it off. Each cloud is deskewed in its own
+frame from the one gyro stream, with its own clock offset and IMU mount, to the moment the earlier spin of
+the pair began. Then B is moved into A's frame and the merged cloud is registered with KISS-ICP's internal
+deskew off, starting from the gyro's rotation since the last spin. The map comes out in the IMU's level axes.
+A's offset is the one in its recording, and B's is A's minus the difference between the lidars' clocks;
+`--deskew-offset-a-us` and `--deskew-offset-b-us` override them. The gyro feed runs 5 s ahead of the spins:
+the record covering a spin's end arrives up to 1.2 s late, and without the lead only 834 of walk 1's 3,002
+spins were deskewed at all.
+
+Until 2026-12-20 the gyro was used for the deskew only, and each cloud was corrected to the start of its own
+spin. walk-2026-12-20-221715 (262 s through a house, back to the room it started in), all 2,618 spins with
+both lidars (verified):
+
+| | heading, gyro alone -739° | start to end | 5 cm cells per 1,000 points |
+|---|---|---|---|
+| A alone, live | -675° | 1.34 m | 40.0 |
+| joined, deskew only (before) | -660° | 2.92 m | 43.3 |
+| + both to the common start | -675° | 2.38 m | 40.4 |
+| + gyro between spins, each spin levelled | -723° | 0.23 m | 53.3 |
+| **+ gyro between spins, not levelled (now)** | -723° | 0.22 m | **31.1** |
+
+Fewer cells is a sharper map. Without the gyro between spins the first room is drawn twice at an angle.
+Levelling every spin gives the right shape with blurred walls, so the merged run does not do it. A's live map
+still does; whether it would be better without is not tested.
+
+The table below is from before that change, with the gyro used for the deskew only.
 
 Walk 1 from 137 s, 1,634 spins (verified):
 

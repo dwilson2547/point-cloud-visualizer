@@ -79,8 +79,22 @@ npx tsx scripts/replay-raw-capture.ts --session-id walk-<date>-<time>-a \
   --data-dir ~/pcv-live/8080 --server-url ws://localhost:8080/ws/ingest --speed 0.5
 ```
 
-It appears as `walk-<date>-<time>-a-replay`. For B use `~/pcv-live/8081` and port 8081. One merged map from
-both lidars is made offline with `scripts/replay-merged-dual.ts` (`docs/dual-vlp16-head.md`).
+It appears as `walk-<date>-<time>-a-replay`. For B use `~/pcv-live/8081` and port 8081.
+
+## One joined map from both lidars
+
+The two pages show two separate maps while recording; nothing joins them live. B's has no IMU and can come
+apart. That does not matter for the recording. The joined map is made afterwards from both recordings, and is
+better than either:
+
+```bash
+npx tsx scripts/replay-merged-dual.ts --session-a walk-<date>-<time>-a --session-b walk-<date>-<time>-b \
+  --data-dir ~/pcv-live/8080 --data-dir-b ~/pcv-live/8081 --server-url ws://localhost:8080/ws/ingest
+```
+
+It appears on port 8080 as `walk-<date>-<time>-a-merged`. Joining 60 s of walk took the 5070 78 s without
+saving the map (measured 2026-12-20), so allow roughly twice the length of the walk ⚠ unverified. Do not run
+it while recording.
 
 ## Copy the recordings home
 

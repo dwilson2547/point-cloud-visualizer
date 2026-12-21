@@ -38,6 +38,10 @@
       alignment reads them, so not before. Raw, tested on 49 MB of B: `xz -6` leaves 43%; with azimuth, distance and
       reflectivity stored separately and distances as differences per laser, 28% (gzip 32%). Try the raw of a whole
       session and one replay from the archive before anything is deleted.
+- [ ] Join both lidars live, one odometry over the joined cloud. Today that is only done afterwards
+      (`scripts/replay-merged-dual.ts`), and the live view is two separate maps. The two servers would have to
+      become one, and the joined odometry is too slow on the 5070 as it is: 78 s for 60 s of walk (2026-12-20).
+      It gets about 45,000 points per spin; thinning them first is the obvious thing to try.
 - [ ] Live map gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
 - [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
       D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power

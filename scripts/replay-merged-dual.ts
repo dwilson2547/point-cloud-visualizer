@@ -12,8 +12,11 @@
 // Usage:
 //   npx tsx scripts/replay-merged-dual.ts --session-a <walk-a> --session-b <walk-b> \
 //     [--data-dir data] [--replay-session-id <id>] [--server-url ws://localhost:8080/ws/ingest] \
-//     [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] \
-//     [--trajectory-out <file.json>]
+//     [--data-dir-b <data dir of B, when it is not A's>] [--extrinsic-json <file>] \
+//     [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file.json>] [--imu off]
+//
+// When A's recording has the IMU, it is used without further options: A's clock
+// offset to it is in the recording, and B's follows from the lidars' own clocks.
 //
 // The extrinsic is NEVER estimated here. `--extrinsic-json` points at a file in
 // src/dual-head-extrinsics.ts's shape; without it the measured v1-head value in
@@ -40,6 +43,7 @@ import {
   bFromImu,
   extrinsicMatrix,
   loadExtrinsics,
+  quaternionToMatrix,
   transformInto,
   type DualHeadExtrinsics,
   type ExtrinsicMatrix,
@@ -72,9 +76,14 @@ export interface MergedReplayOptions {
   // pairing + per-sensor deskew, not common time"). The IMU records come from
   // a tagged journal (default: A's — its forwarder declares the imu stream);
   // each sensor's cloud is deskewed in its own frame against that one gyro
-  // stream with its own measured sensor->IMU clock offset, THEN B is
-  // transformed into A's frame, THEN the merged cloud is registered (with
-  // KISS-ICP's internal deskew disabled — the clouds are already corrected).
+  // stream with its own sensor->IMU clock offset, both to the moment the first
+  // of the two spins began, THEN B is transformed into A's frame, THEN the
+  // merged cloud is registered (with KISS-ICP's internal deskew disabled — the
+  // clouds are already corrected), starting from the gyro's rotation since the
+  // last spin.
+  // Offsets default to the one recorded in A's journal, and to A's less the
+  // difference between the lidars' clocks for B. useImu: false turns all of it off.
+  useImu?: boolean;
   imuJournalPath?: string;
   deskewOffsetAUs?: number;
   deskewOffsetBUs?: number;
@@ -325,6 +334,33 @@ export function pairSpins(a: TimedSpin[], b: TimedSpin[], clockOffsetUs: number)
   });
 }
 
+// Correct one spin's cloud for the rotation since the pair's common start, which is
+// `delayUs` before the spin's own. Correcting each cloud only to its own start leaves
+// B turned against A by whatever the rig rotated in between, up to half a spin
+// (walk-2026-12-20-221715: 51 ms). The worker corrects to the earliest point it gets,
+// so a marker point at the common start goes in first and is dropped again.
+export async function deskewToCommonStart(
+  worker: Pick<DeskewWorker, 'deskew'>,
+  spin: Pick<Spin, 'points' | 'timestamps' | 'timestampUs' | 'durationUs'>,
+  delayUs: number,
+  options: { offsetUs: number; lidarFromImuXyzw?: Quaternion },
+): Promise<{ points: Float64Array; applied: boolean }> {
+  const points = new Float64Array(spin.points.length + 3);
+  points.set(spin.points, 3);
+  const timestamps = new Float64Array(spin.timestamps.length + 1);
+  for (let i = 0; i < spin.timestamps.length; i += 1) {
+    timestamps[i + 1] = spin.timestamps[i] + delayUs / spin.durationUs;
+  }
+  const result = await worker.deskew(points, timestamps, {
+    t0Us: spin.timestampUs - delayUs,
+    durationUs: spin.durationUs,
+    ...options,
+  });
+  return result.applied
+    ? { points: Float64Array.from(result.points.subarray(3)), applied: true }
+    : { points: spin.points, applied: false };
+}
+
 // Merge one pair into a single cloud in A's frame, with timestamps normalized over
 // the time the two spins cover together. A-only pairs pass through unchanged (B's
 // stream hiccupped; the odometry continues rather than dropping the scan).
@@ -391,28 +427,31 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   // tagged frames). Enabled by passing offsets; A's journal's recorded
   // imu_deskew config supplies the yaw axis/sign/bias defaults.
   const imuJournalPath = options.imuJournalPath ?? options.journalAPath;
+  const offsetA = options.deskewOffsetAUs ?? odometry.imu_deskew?.offset_us;
+  if (options.deskewOffsetBUs !== undefined && offsetA === undefined) {
+    throw new Error("--deskew-offset-a-us is required with deskew (B's offset alone cannot enable it)");
+  }
+  const offsetB = options.deskewOffsetBUs ?? (offsetA === undefined ? undefined : offsetA - clockOffsetUs);
   const deskewImuFrames =
-    options.deskewOffsetAUs !== undefined || options.deskewOffsetBUs !== undefined
+    options.useImu !== false && offsetA !== undefined
       ? collectImuFrames(
           readRawJournal(imuJournalPath),
           windowStartUs - IMU_FEED_LEAD_US,
           windowEndUs + IMU_FEED_LEAD_US,
         )
       : [];
-  const deskewEnabled = deskewImuFrames.length > 0 && options.deskewOffsetAUs !== undefined;
-  if ((options.deskewOffsetAUs !== undefined || options.deskewOffsetBUs !== undefined) && !deskewEnabled) {
-    throw new Error(
-      `--deskew-offset-a-us is required with deskew (B's offset alone cannot enable it); ` +
-        `got ${deskewImuFrames.length} IMU frames from ${imuJournalPath}`,
-    );
+  const deskewEnabled = deskewImuFrames.length > 0;
+  if (options.useImu !== false && options.deskewOffsetAUs !== undefined && !deskewEnabled) {
+    throw new Error(`no IMU frames in ${imuJournalPath}`);
   }
-  const offsetA = options.deskewOffsetAUs ?? odometry.imu_deskew?.offset_us;
-  const offsetB = options.deskewOffsetBUs;
   // The IMU is level on the head and both lidars are tilted, so each cloud needs
   // the gyro in its own axes.
   const recordedImu = (journalA.header.create_raw_capture as { imu?: { lidar_from_imu_xyzw?: Quaternion } }).imu;
   const mountA = options.aFromImuXyzw ?? recordedImu?.lidar_from_imu_xyzw ?? NOMINAL_A_FROM_IMU_XYZW;
   const mountB = bFromImu(extrinsic, mountA);
+  // A's axes -> the IMU's, so that the map comes out level instead of leaning with A.
+  const [qx, qy, qz, qw] = mountA;
+  const level: ExtrinsicMatrix = { r: quaternionToMatrix([-qx, -qy, -qz, qw]), t: [0, 0, 0] };
   const deskewWorker = deskewEnabled
     ? new DeskewWorker({
         cwd: path.resolve('clients/kiss-icp'),
@@ -434,7 +473,20 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
       voxelSize: options.voxelSize ?? odometry.voxel_size,
       // The merged clouds are already gyro-deskewed per sensor; leaving
       // KISS-ICP's internal deskew on would double-correct the timestamps.
-      ...(deskewEnabled ? { noKissDeskew: true } : {}),
+      ...(deskewEnabled
+        ? {
+            noKissDeskew: true,
+            // Gives the worker the gyro for the rotation between spins. Without it the
+            // registration loses heading in turns and draws a revisited room twice. No
+            // imuGravity: levelling every spin separately blurs the walls.
+            imuDeskew: {
+              yawAxis: (odometry.imu_deskew?.yaw_axis as 'x' | 'y' | 'z' | undefined) ?? 'z',
+              sign: odometry.imu_deskew?.sign ?? 1,
+              offsetUs: offsetA,
+              biasTauMs: odometry.imu_deskew?.bias_tau_ms,
+            },
+          }
+        : {}),
     },
   );
   await worker.ready();
@@ -511,39 +563,39 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
           deskewImuFrames[imuFeedIndex].wallUs <= pair.a.arrivalUs + IMU_FEED_LEAD_US
         ) {
           deskewWorker.sendImu(deskewImuFrames[imuFeedIndex].payload);
+          worker.sendImu(deskewImuFrames[imuFeedIndex].payload);
           imuFeedIndex += 1;
         }
       }
-      // Per-sensor deskew (each in its own frame, own clock offset), then the
-      // frozen X_AB maps B's deskewed cloud into A's frame — deskew keeps the
-      // points in B's spin-START frame, so the static extrinsic composes.
+      // Per-sensor deskew (each in its own frame, own clock offset) to the moment the
+      // first of the two spins began, then the frozen X_AB maps B's cloud into A's frame.
       let aPoints: Float64Array = pair.a.spin.points;
       let bPoints: Float64Array | null = pair.b ? pair.b.spin.points : null;
       if (deskewWorker && offsetA !== undefined) {
-        const result = await deskewWorker.deskew(aPoints, pair.a.spin.timestamps, {
-          t0Us: pair.a.spin.timestampUs,
-          durationUs: pair.a.spin.durationUs,
+        const result = await deskewToCommonStart(deskewWorker, pair.a.spin, Math.max(0, -pair.lagUs), {
           offsetUs: offsetA,
           lidarFromImuXyzw: mountA,
         });
-        if (result.applied) {
-          aPoints = Float64Array.from(result.points);
-          deskewAppliedA += 1;
-        }
+        aPoints = result.points;
+        if (result.applied) deskewAppliedA += 1;
       }
       if (deskewWorker && pair.b && offsetB !== undefined) {
-        const result = await deskewWorker.deskew(bPoints!, pair.b.spin.timestamps, {
-          t0Us: pair.b.spin.timestampUs,
-          durationUs: pair.b.spin.durationUs,
+        const result = await deskewToCommonStart(deskewWorker, pair.b.spin, Math.max(0, pair.lagUs), {
           offsetUs: offsetB,
           lidarFromImuXyzw: mountB,
         });
-        if (result.applied) {
-          bPoints = Float64Array.from(result.points);
-          deskewAppliedB += 1;
-        }
+        bPoints = result.points;
+        if (result.applied) deskewAppliedB += 1;
       }
       const mergedSpin = mergePair(pair, x, aPoints, bPoints);
+      if (deskewEnabled) {
+        const levelled = new Float64Array(mergedSpin.points.length);
+        transformInto(level, mergedSpin.points, levelled, 0);
+        mergedSpin.points = levelled;
+        // The whole cloud now belongs to the common start; the worker would otherwise
+        // correct it for the rotation within the spin a second time.
+        mergedSpin.timestamps.fill(0);
+      }
       const nA = pair.a.spin.points.length / 3;
       pointsA += nA;
       if (mergedSpin.hasB) {
@@ -694,18 +746,19 @@ function parseArgs(argv: string[]): MergedReplayOptions {
   const sessionB = values.get('--session-b');
   if (!sessionA || !sessionB) {
     throw new Error(
-      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir data] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>]',
+      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir data] [--data-dir-b <dir>] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>] [--imu off]',
     );
   }
   const dataDir = values.get('--data-dir') ?? 'data';
   return {
     journalAPath: path.join(dataDir, 'log', `${sessionA}.raw`),
-    journalBPath: path.join(dataDir, 'log', `${sessionB}.raw`),
+    journalBPath: path.join(values.get('--data-dir-b') ?? dataDir, 'log', `${sessionB}.raw`),
     serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
     replaySessionId: values.get('--replay-session-id') ?? `${sessionA}-merged`,
     skipSeconds: values.get('--skip-seconds') ? Number(values.get('--skip-seconds')) : undefined,
     maxSeconds: values.get('--max-seconds') ? Number(values.get('--max-seconds')) : undefined,
     trajectoryOut: values.get('--trajectory-out'),
+    ...(values.get('--imu') === 'off' ? { useImu: false } : {}),
     imuJournalPath: values.get('--imu-journal'),
     ...(values.get('--deskew-offset-a-us') ? { deskewOffsetAUs: Number(values.get('--deskew-offset-a-us')) } : {}),
     ...(values.get('--deskew-offset-b-us') ? { deskewOffsetBUs: Number(values.get('--deskew-offset-b-us')) } : {}),

@@ -22,6 +22,16 @@
 
 Details: `docs/phone-control.md`.
 
+### Joined map from both lidars
+
+- `scripts/replay-merged-dual.ts` uses the IMU by itself when A's recording has it, and the map comes out level.
+- The gyro now also gives the rotation between spins. A 262 s walk through a house returns to the room it
+  started in; before, that room was drawn twice at an angle.
+- Both clouds of a pair are corrected to the same moment. B was up to half a spin behind A.
+- `--data-dir-b` for recordings kept in two folders, `--imu off` for the old behaviour without the gyro.
+
+Details: `docs/dual-vlp16-head.md`.
+
 ### Server on the Wyse 5070
 
 - `deploy/pcv-server@.service` runs one server process per lidar at boot, on ports 8080 and 8081.
