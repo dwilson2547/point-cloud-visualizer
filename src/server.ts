@@ -872,10 +872,9 @@ function acceptPointBatch(ws: WebSocket, header: PointBatchHeaderMessage, payloa
 
 // ------------------------------------------------------------------ raw capture
 // Builds the per-connection raw capture: spin assembly + the odometry worker (neither when
-// RAW_ODOMETRY is off), wired to
-// the same session operations the publisher protocol uses. The default worker command
-// points at the repo's kiss-icp venv; ODOM_WORKER_PYTHON or a per-session
-// worker_command override it (tests use the latter with a stub).
+// RAW_ODOMETRY is off), wired to the same session operations the publisher protocol uses.
+// The default worker command points at the repo's kiss-icp venv; ODOM_WORKER_PYTHON or a
+// per-session worker_command override it (tests use the latter with a stub).
 function createRawCapture(
   ws: WebSocket,
   config: CreateSessionMessage['raw_capture'],

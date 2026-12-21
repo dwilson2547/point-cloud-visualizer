@@ -91,6 +91,10 @@ export class LidarClocks {
   }
 }
 
+// Spins waiting, from which every second one, or two of three, are left out.
+const BEHIND_SPINS = 10;
+const FAR_BEHIND_SPINS = 30;
+
 // Which pairs to register when they come faster than that goes: every one, every second or
 // every third. One step at a time, because the odometry expects the rig to move as far as it
 // did last time, and rejects a match that is more than 25 cm off.
@@ -110,8 +114,6 @@ export class CatchUp {
     return true;
   }
 }
-const BEHIND_SPINS = 10;
-const FAR_BEHIND_SPINS = 30;
 
 // B silent for this long is taken as gone, and A goes on alone until B is heard again.
 const B_SILENT_MS = 1_500;
