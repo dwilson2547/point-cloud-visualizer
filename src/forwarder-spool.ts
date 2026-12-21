@@ -174,6 +174,9 @@ export class FrameSpool {
           flush = new Promise<void>((resolve, reject) => {
             ws.send(payload, { binary: true }, (error) => (error ? reject(error) : resolve()));
           });
+          // When the link breaks every send fails, but only the last one is waited for. The
+          // others would end the process as unhandled rejections.
+          flush.catch(() => {});
           offset += LENGTH_BYTES + length;
           sentRecords += 1;
           this.replayed += 1;

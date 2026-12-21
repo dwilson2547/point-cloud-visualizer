@@ -951,7 +951,17 @@ function createRawCapture(
         runStorageOperation('persist pose sequence', () => chunkStore.syncSession(updated));
       },
       acceptBatch: (header, payload) => acceptPointBatch(ws, header, payload),
-      recording: () => sessionStore.touch(session.sessionId),
+      recording: () => {
+        sessionStore.touch(session.sessionId);
+        // The forwarder deletes what it kept during an outage when the acks go quiet.
+        send(ws, {
+          type: 'point_batch_ack',
+          session_id: session.sessionId,
+          sequence: session.lastSequence,
+          accepted_points: 0,
+          rejected_points: 0,
+        });
+      },
       fail: (message) => {
         console.error(`raw capture ${session.sessionId}: ${message}`);
         send(ws, makeError('odometry_error', message, true, session.sessionId));

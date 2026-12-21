@@ -47,6 +47,14 @@
 - [ ] Live joined map (`src/live-join.ts`, built and tested on the desktop 2026-12-21): put it on the 5070, steps in
       `docs/dual-vlp16-head.md`. First replay `walk-2026-12-20-221715` there and read how many spins it leaves out,
       then a real capture with the viewer open.
+- [ ] Put the forwarder fix of 2026-12-21 on the Wyse 3040
+      (`docs/issues/2026_12_21_forwarder_exits_when_link_breaks_during_replay.md`).
+- [ ] Packets that were sent twice after a broken replay look like a lidar restart to `join-walk` and the live join.
+      Drop the ones the recording already has.
+- [ ] ⚠ From reading the code, not tried: when a connection ends, frames the forwarder had already handed to it are
+      lost, because only frames that come in after that go to the SSD. And a replayed segment counts as arrived after
+      300 ms without an ack, also when the link has only stalled. A ping that the server answers after the frames would
+      tell for certain.
 - [ ] Live map gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
 - [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
       D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power

@@ -315,6 +315,7 @@ function main(): void {
           flush = new Promise<void>((resolve, reject) => {
             ws.send(frame, { binary: true }, (error) => (error ? reject(error) : resolve()));
           });
+          flush.catch(() => {}); // as in replayOldest: only the last one is waited for
           sincePace += frame.byteLength;
           if (sincePace >= 256 * 1024) {
             await flush;

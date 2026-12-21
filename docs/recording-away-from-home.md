@@ -46,6 +46,10 @@ IMU) and `-b` (sensor B).
 - **Do not press Stop or Shutdown while the 5070 is out of reach.** The rig then deletes whatever it has
   not sent yet. Go back into range and let it catch up first: after a 12 s dropout it took up to about 27 s
   for data to flow again.
+- **After a dropout, stay in range until it has caught up.** If the connection breaks again while the rig is
+  still sending what it kept, that lidar stops recording for the rest of the walk. Look at both pages: if one
+  no longer grows, stop and start a new walk. Fixed in the repo on 2026-12-21, not on the rig yet
+  ([issue](issues/2026_12_21_forwarder_exits_when_link_breaks_during_replay.md)).
 - The 5070 has to be reachable when a capture starts. After that, the rig holds what it cannot send: in
   memory while the connection survives, as in the 12 s dropout, and on its SSD once the connection is
   reported closed. Longer dropouts are ⚠.

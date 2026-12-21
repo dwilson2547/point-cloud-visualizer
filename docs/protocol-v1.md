@@ -150,7 +150,8 @@ resulting pose-tagged batches through the normal durable path. `pose_update` and
 
 - Binary frames on the raw connection are exactly one 1206-byte VLP-16 data packet each,
   unmodified — per-point timestamps never cross the wire because deskew is server-side.
-- Each completed revolution produces one `point_batch_ack` (one ack per spin).
+- Each completed revolution produces one `point_batch_ack` (one ack per spin). A server with
+  `RAW_ODOMETRY=off` makes no batches; it sends one with `accepted_points: 0` every 50 ms while data comes in.
 - `close_session` on a raw connection closes authoritatively: the server drains its in-flight
   spins, then marks the session closed; the client's `sequence` is advisory.
 - The reference forwarder is `npm run forward:vlp16` (`src/vlp16-forwarder.ts`): bind UDP, send

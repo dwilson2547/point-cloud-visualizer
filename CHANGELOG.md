@@ -12,6 +12,16 @@
 
 Details: `docs/dual-vlp16-head.md`.
 
+### The forwarder survives a second outage
+
+- It no longer exits when the link breaks while it resends what it kept during the outage before
+  (`docs/issues/2026_12_21_forwarder_exits_when_link_breaks_during_replay.md`). Not on the Wyse 3040 yet.
+
+### Joining after a walk
+
+- Works when the two lidars' clocks are more than half an hour apart, as after one of them restarted.
+- `--deskew-offset-a-us` keeps the gyro axis and sign from a recording that has them without an offset.
+
 ## [0.9.22] — 2026-12-20
 
 ### Phone control runs on the Wyse 3040

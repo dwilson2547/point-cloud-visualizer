@@ -35,7 +35,8 @@ const DEFAULT_MINIMUM_POINTS = 1_000;
 // never lost a frame. 100 spins (~30 MB worst case) rides out any hold burst.
 const MAX_QUEUED_SPINS = process.env.MAX_QUEUED_SPINS ? Number(process.env.MAX_QUEUED_SPINS) : 100;
 const IMU_HEALTH_INTERVAL_MS = 10_000;
-const RECORDING_TELL_MS = 5_000;
+// Well below the 150 ms without an ack after which the forwarder takes its data as arrived.
+const RECORDING_TELL_MS = 50;
 const SEQ_MODULUS = 0x1_0000;
 const SEQ_GAP_CEILING = 0x8000; // a "gap" larger than this is a wrap artifact, not a drop
 // Gyro records covering a spin's tail arrive AFTER the packets that completed the
@@ -59,8 +60,8 @@ export interface RawCaptureHooks {
   // The accepted-batch path shared with publisher batches (log + fuse + fan-out +
   // point_batch_ack on this connection).
   acceptBatch(header: PointBatchHeaderMessage, payload: Buffer): void;
-  // Called now and then while a capture that is only recorded receives data: it has no
-  // batches to show that it is alive.
+  // Called while a capture that is only recorded receives data, every RECORDING_TELL_MS at
+  // most: it has no batches to ack or to show that it is alive.
   recording(): void;
   // Fatal problem on this connection (worker death, payload construction failure).
   fail(message: string): void;
