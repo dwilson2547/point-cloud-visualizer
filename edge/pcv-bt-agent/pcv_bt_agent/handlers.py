@@ -211,16 +211,23 @@ def _parse_iw_scan(raw: str) -> list[dict]:
     return ordered
 
 
-def _is_pcv_server(base_url: str) -> bool:
+def _pcv_server(base_url: str) -> str | None:
+    """Which pcv server answers there: its instance id (its URL if it has none), or None."""
     try:
         with urllib.request.urlopen(f"{base_url.rstrip('/')}/healthz", timeout=4.0) as reply:
-            return "ingestFormats" in json.loads(reply.read(65536))
-    except (OSError, ValueError, TypeError):
-        return False
+            health = json.loads(reply.read(65536))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(health, dict) or "ingestFormats" not in health:
+        return None
+    return str(health.get("instance") or base_url)
 
 
 def _find_servers(interface: str) -> list[str]:
-    """The pcv servers on the rig's own network. At most a /24 of it is tried."""
+    """The pcv servers on the rig's own network. At most a /24 of it is tried.
+
+    A server on both cable and WiFi has two addresses; the one that answers faster counts.
+    """
     # "3: wlan0    inet 192.168.0.110/24 brd ..."
     fields = _run(["ip", "-4", "-o", "addr", "show", "dev", interface]).split()
     if len(fields) < 4:
@@ -230,17 +237,28 @@ def _find_servers(interface: str) -> list[str]:
     if network.prefixlen < 24:
         network = ipaddress.ip_network(f"{own.ip}/24", strict=False)
 
-    def probe(host: str) -> str | None:
+    def is_open(host: str) -> bool:
         try:
             socket.create_connection((host, SERVER_PORT), timeout=1.5).close()
         except OSError:
-            return None
-        url = f"http://{host}:{SERVER_PORT}"
-        return url if _is_pcv_server(url) else None
+            return False
+        return True
 
     hosts = [str(host) for host in network.hosts() if host != own.ip]
     with ThreadPoolExecutor(max_workers=64) as pool:
-        return [url for url in pool.map(probe, hosts) if url]
+        answering = [host for host, answers in zip(hosts, pool.map(is_open, hosts)) if answers]
+
+    # One at a time and the best of three, so the times can be compared.
+    fastest: dict[str, tuple[float, str]] = {}
+    for host in answering:
+        url = f"http://{host}:{SERVER_PORT}"
+        for _ in range(3):
+            started = time.monotonic()
+            server = _pcv_server(url)
+            if server is None:
+                break
+            fastest[server] = min(fastest.get(server, (float("inf"), "")), (time.monotonic() - started, url))
+    return [url for _, url in fastest.values()]
 
 
 def _server_url(text: str) -> str:
@@ -285,14 +303,14 @@ class Handlers:
             return self._find_server()
         if op == "server_set":
             url = _server_url(str(payload.get("host", "")))
-            if not _is_pcv_server(url):
+            if not _pcv_server(url):
                 raise CommandError(f"no pcv server at {url.removeprefix('http://')}")
             self.config.save_server(url)
             return {"url": url}, f"server_set: {url}"
         if op == "capture_start":
             # The forwarders exit if the server is away when a capture starts, and
             # the phone would show "recording", then "stopped".
-            if not _is_pcv_server(self.config.viewer_base_url):
+            if not _pcv_server(self.config.viewer_base_url):
                 found, _ = self._find_server()
                 if len(found["srvs"]) != 1:
                     raise CommandError("capture not started: " + (

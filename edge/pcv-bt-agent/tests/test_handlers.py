@@ -70,7 +70,7 @@ def test_expired_arm_does_not_shutdown() -> None:
 def test_capture_start_and_stop_control_the_unit() -> None:
     handlers = make_handlers()
     with patch("pcv_bt_agent.handlers._run") as run, \
-         patch("pcv_bt_agent.handlers._is_pcv_server", return_value=True) as check:
+         patch("pcv_bt_agent.handlers._pcv_server", return_value="id") as check:
         handlers.dispatch("capture_start", {})
         handlers.dispatch("capture_stop", {})
     calls = [c.args[0] for c in run.call_args_list]
@@ -84,8 +84,10 @@ def test_capture_start_and_stop_control_the_unit() -> None:
 class FakeServer(http.server.BaseHTTPRequestHandler):
     """/healthz as the pcv server answers it (src/server.ts), or as something else."""
     body = b'{"ok":true,"ingestFormats":["xyz32"]}'
+    delay = 0.0
 
     def do_GET(self) -> None:
+        time.sleep(self.delay)
         self.send_response(200 if self.path == "/healthz" else 404)
         self.end_headers()
         self.wfile.write(self.body)
@@ -99,9 +101,9 @@ def serve(monkeypatch):
     """Start fake servers on loopback addresses, all on one free port."""
     running = []
 
-    def start(host: str, body: bytes = FakeServer.body) -> None:
+    def start(host: str, body: bytes = FakeServer.body, delay: float = 0.0) -> None:
         port = running[0].server_port if running else 0
-        server = http.server.ThreadingHTTPServer((host, port), type("H", (FakeServer,), {"body": body}))
+        server = http.server.ThreadingHTTPServer((host, port), type("H", (FakeServer,), {"body": body, "delay": delay}))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         running.append(server)
         monkeypatch.setattr("pcv_bt_agent.handlers.SERVER_PORT", server.server_port)
@@ -154,6 +156,17 @@ def test_find_lists_several_servers_and_leaves_the_choice_open(serve) -> None:
         result, _ = handlers.dispatch("server_find", {})
     assert [server.split(":")[0] for server in result["srvs"]] == ["127.0.9.20", "127.0.9.21"]
     assert handlers.config.viewer_base_url == "http://192.168.0.10:8080"
+
+
+def test_a_server_on_cable_and_wifi_is_one_server_at_its_faster_address(serve) -> None:
+    one = b'{"ok":true,"instance":"a","ingestFormats":[]}'
+    serve("127.0.9.20", one, delay=0.1)
+    serve("127.0.9.21", one)
+    handlers = make_handlers()
+    with on_network("127.0.9.10/24"):
+        result, _ = handlers.dispatch("server_find", {})
+    assert [server.split(":")[0] for server in result["srvs"]] == ["127.0.9.21"]
+    assert handlers.config.viewer_base_url == result["url"] == f"http://{result['srvs'][0]}"
 
 
 def test_find_without_a_network_says_so() -> None:

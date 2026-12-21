@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -182,6 +183,9 @@ const STATIC_CONTENT_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
 };
 
+// Tells a capture rig that two addresses (cable and WiFi) are one server.
+const instanceId = randomUUID();
+
 const server = http.createServer(async (req, res) => {
   if (!req.url) {
     res.writeHead(400).end('Missing URL');
@@ -195,6 +199,7 @@ const server = http.createServer(async (req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
+        instance: instanceId,
         protocolVersion: PROTOCOL_VERSION,
         pointFormat: POINT_FORMAT,
         pointStrideBytes: POINT_STRIDE_BYTES,
