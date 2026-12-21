@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { framingBox } from './framing.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
 
 // Wire layouts (src/point-formats.ts). The overlay receives whatever the publisher
@@ -310,6 +311,9 @@ function render() {
 }
 
 const bounds = new THREE.Box3().makeEmpty();
+// chunk_key -> { count, min, max } for every chunk seen this session. Kept when the server
+// drops a chunk that left the view, so recenter still knows where the whole map is.
+const chunkExtents = new Map();
 
 // ------------------------------------------------------- live overlay (ring buffer)
 const overlayPositions = new Float32Array(CAPACITY * 3);
@@ -541,7 +545,7 @@ function attachBuffers(entry) {
   geometry.setAttribute('color', colAttr);
 }
 
-function updateBounds(entry) {
+function updateBounds(chunkKey, entry) {
   const geometry = entry.points.geometry;
   geometry.setDrawRange(0, entry.count);
   // Bounds from the used range only: the spare capacity is zeros at the origin and
@@ -549,6 +553,7 @@ function updateBounds(entry) {
   geometry.boundingBox = entry.box.clone();
   geometry.boundingSphere = entry.box.getBoundingSphere(new THREE.Sphere());
   bounds.union(entry.box);
+  chunkExtents.set(chunkKey, { count: entry.count, min: entry.box.min.toArray(), max: entry.box.max.toArray() });
 }
 
 function ingestBaseChunk(header, buffer) {
@@ -566,9 +571,10 @@ function ingestBaseChunk(header, buffer) {
   decodePoints(buffer, count, entry.positions, entry.colors, 0, header);
   extendBox(entry.box, entry.positions, 0, count);
   attachBuffers(entry);
-  updateBounds(entry);
+  updateBounds(header.chunk_key, entry);
   baseChunks.set(header.chunk_key, entry);
   scene.add(entry.points);
+  autoFrameChunkAt = performance.now();
   basePointCount += count;
   stats.keyframeBytes += buffer.byteLength;
 }
@@ -598,7 +604,7 @@ function appendBaseChunk(header, buffer) {
   geometry.getAttribute('position').needsUpdate = true;
   geometry.getAttribute('color').needsUpdate = true;
   entry.count = needed;
-  updateBounds(entry);
+  updateBounds(header.chunk_key, entry);
   basePointCount += added;
   stats.deltaBytes += buffer.byteLength;
 }
@@ -615,13 +621,39 @@ function disposeBaseChunk(chunkKey) {
 // ------------------------------------------------------------------- recenter
 function recenter() {
   if (bounds.isEmpty()) return;
-  const center = bounds.getCenter(new THREE.Vector3());
-  const size = bounds.getSize(new THREE.Vector3()).length() || 1;
+  const framed = framingBox(chunkExtents.values());
+  const box = framed
+    ? new THREE.Box3(new THREE.Vector3(...framed.min), new THREE.Vector3(...framed.max))
+    : bounds; // overlay points only: no base chunks yet
+  const center = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3()).length() || 1;
   controls.target.copy(center);
   camera.position.copy(center).add(new THREE.Vector3(size * 0.4, -size * 0.4, size * 0.3));
   markDirty();
   controls.update();
 }
+
+// Opening a session: the first frame lands after only a few chunks, which may be stray
+// points nowhere near the map, and the server sends only what that first camera sees.
+// So aim again each time the arriving chunks pause, until the user moves the camera or
+// the time is up (a live map never stops growing).
+const AUTO_FRAME_MS = 10_000;
+const AUTO_FRAME_PAUSE_MS = 400;
+let autoFrameUntil = 0;
+let autoFrameChunkAt = 0; // last chunk that arrived since the camera was last aimed
+function startAutoFrame() {
+  autoFrameUntil = performance.now() + AUTO_FRAME_MS;
+}
+function stopAutoFrame() {
+  autoFrameUntil = 0;
+}
+function autoFrame(nowMs) {
+  if (nowMs > autoFrameUntil || autoFrameChunkAt === 0) return;
+  if (nowMs - autoFrameChunkAt < AUTO_FRAME_PAUSE_MS) return;
+  autoFrameChunkAt = 0;
+  recenter();
+}
+controls.addEventListener('start', stopAutoFrame); // drag, wheel or touch
 
 // ------------------------------------------------------------------ websocket
 let ws = null;
@@ -695,6 +727,7 @@ function resetCloud() {
   framePointCount = 0;
   for (const chunkKey of [...baseChunks.keys()]) disposeBaseChunk(chunkKey);
   bounds.makeEmpty();
+  chunkExtents.clear();
   stats.batches = 0;
   stats.windowPoints = 0;
   stats.lastSeq = '—';
@@ -808,6 +841,7 @@ window.addEventListener('keydown', (ev) => {
   if (isTypingTarget(ev.target)) return;
   if (['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'KeyC', 'Space', 'ShiftLeft', 'ShiftRight'].includes(ev.code)) {
     if (ev.code === 'Space') ev.preventDefault();
+    stopAutoFrame();
     keysDown.add(ev.code);
   }
 });
@@ -867,7 +901,9 @@ function animate() {
   if (firstData && total > 0) {
     firstData = false;
     recenter();
+    startAutoFrame();
   }
+  if (!timelineActive) autoFrame(nowMs);
   controls.update();
   if (!renderDirty && !overlayDirty) {
     return; // nothing changed since the last frame: no render, no DOM writes

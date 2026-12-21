@@ -24,6 +24,12 @@
       reported closed, not on the SSD. Send new frames to the spool once the socket backs up, keep the spool
       on Stop, and deliver it later. Then test a dropout of several minutes.
 
+## Viewer
+
+- [ ] The **connect** button (under **advanced**) has a second copy of the pipeline panel's code inside its click
+      handler (`public/viewer.js`, since 0.9.17), so each click adds the panel's listeners and timers again. Found
+      by reading, 2026-12-20; effect in use not tested.
+
 ## Server back-end on Wyse 5070s (`ssh 5070n1`, `docs/wyse-5070-server-node.md`)
 
 - [x] Whole server path measured, and two server processes installed at boot (2026-12-20): one process

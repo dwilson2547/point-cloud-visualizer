@@ -32,6 +32,13 @@ Details: `docs/phone-control.md`.
 
 Details: `docs/dual-vlp16-head.md`.
 
+### Viewer aims at the map
+
+- Opening a session could show an empty view: the camera aimed at whichever piece of map arrived first, and
+  that could be a stray point far outside the building. It now aims again as the rest arrives, until the
+  camera is moved.
+- **recenter** ignores the few stray points around a map, and works after flying away from it.
+
 ### Server on the Wyse 5070
 
 - `deploy/pcv-server@.service` runs one server process per lidar at boot, on ports 8080 and 8081.

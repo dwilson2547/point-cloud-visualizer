@@ -284,13 +284,15 @@ both lidars (verified):
 
 | | heading, gyro alone -739° | start to end | 5 cm cells per 1,000 points |
 |---|---|---|---|
-| A alone, live | -675° | 1.34 m | 40.0 |
+| A alone, live on the 5070, 98 spins dropped | -675° | 1.34 m | 40.0 |
+| A alone, rebuilt from its raw recording, no drops | -682° | 1.86 m | 33.0 |
 | joined, deskew only (before) | -660° | 2.92 m | 43.3 |
 | + both to the common start | -675° | 2.38 m | 40.4 |
 | + gyro between spins, each spin levelled | -723° | 0.23 m | 53.3 |
 | **+ gyro between spins, not levelled (now)** | -723° | 0.22 m | **31.1** |
 
-Fewer cells is a sharper map. Without the gyro between spins the first room is drawn twice at an angle.
+Fewer cells is a sharper map. The joined map is only slightly sharper than a complete A alone; what it gains is
+the shape: it closes on the room it started in, where A alone still draws that room at more than one angle. Without the gyro between spins the first room is drawn twice at an angle.
 Levelling every spin gives the right shape with blurred walls, so the merged run does not do it. A's live map
 still does; whether it would be better without is not tested.
 
