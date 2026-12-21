@@ -1,4 +1,6 @@
+import http.server
 import json
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -6,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from pcv_bt_agent import PCV_CHAR_COMMAND, PCV_CHAR_STATUS, PCV_CONTROL_SERVICE
-from pcv_bt_agent.handlers import Handlers, NetplanBackend, NetworkManagerBackend, _parse_iw_scan, CommandError
+from pcv_bt_agent.handlers import Handlers, NetplanBackend, NetworkManagerBackend, _parse_iw_scan, _run, CommandError
 from pcv_bt_agent.status import STATUS_MAX_BYTES, AgentConfig, _disk_percent, build_status, fit_status, read_session_id
 
 
@@ -68,22 +70,108 @@ def test_expired_arm_does_not_shutdown() -> None:
 def test_capture_start_and_stop_control_the_unit() -> None:
     handlers = make_handlers()
     with patch("pcv_bt_agent.handlers._run") as run, \
-         patch("pcv_bt_agent.handlers.urllib.request.urlopen") as urlopen:
+         patch("pcv_bt_agent.handlers._is_pcv_server", return_value=True) as check:
         handlers.dispatch("capture_start", {})
         handlers.dispatch("capture_stop", {})
     calls = [c.args[0] for c in run.call_args_list]
     assert calls == [["systemctl", "start", "pcv-forwarder.service"],
                      ["systemctl", "stop", "pcv-forwarder.service"]]
-    assert urlopen.call_args.args[0] == "http://192.168.0.10:8080/sessions"
+    check.assert_called_once_with("http://192.168.0.10:8080")
 
 
-def test_capture_start_says_so_when_the_server_is_away() -> None:
+# --- the server: found on the rig's network, or typed in ---
+
+class FakeServer(http.server.BaseHTTPRequestHandler):
+    """/healthz as the pcv server answers it (src/server.ts), or as something else."""
+    body = b'{"ok":true,"ingestFormats":["xyz32"]}'
+
+    def do_GET(self) -> None:
+        self.send_response(200 if self.path == "/healthz" else 404)
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@pytest.fixture
+def serve(monkeypatch):
+    """Start fake servers on loopback addresses, all on one free port."""
+    running = []
+
+    def start(host: str, body: bytes = FakeServer.body) -> None:
+        port = running[0].server_port if running else 0
+        server = http.server.ThreadingHTTPServer((host, port), type("H", (FakeServer,), {"body": body}))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        running.append(server)
+        monkeypatch.setattr("pcv_bt_agent.handlers.SERVER_PORT", server.server_port)
+
+    yield start
+    for server in running:
+        server.shutdown()
+        server.server_close()
+
+
+def on_network(address: str):
+    """`ip -4 -o addr show` for a rig with this address; other commands do nothing."""
+    return patch("pcv_bt_agent.handlers._run", side_effect=lambda argv, **kw:
+                 f"3: wlx0    inet {address} brd 127.0.9.255 scope global wlx0" if argv[0] == "ip" else "")
+
+
+def test_start_moves_to_the_only_server_on_a_new_network(serve, tmp_path) -> None:
+    serve("127.0.9.20")
+    serve("127.0.9.30", b"<html>a printer</html>")
+    conf = tmp_path / "edge.conf"
+    conf.write_text("viewer_base_url: http://127.0.8.1:9\nnetwork_backend: nmcli\nwifi_interface: wlx0\n")
+    config = AgentConfig.load(conf)
+    with on_network("127.0.9.10/24") as run:
+        Handlers(config).dispatch("capture_start", {})
+    assert run.call_args.args[0] == ["systemctl", "start", "pcv-forwarder.service"]
+    reloaded = AgentConfig.load(conf)
+    assert reloaded.viewer_base_url.startswith("http://127.0.9.20:")
+    assert (reloaded.network_backend, reloaded.wifi_interface) == ("nmcli", "wlx0")
+    assert conf.read_text().count("viewer_base_url") == 1
+
+
+@pytest.mark.parametrize("hosts, message", [([], "server unreachable"), (["127.0.9.20", "127.0.9.21"], "pick one")])
+def test_start_refuses_without_exactly_one_server(serve, hosts, message) -> None:
+    for host in hosts:
+        serve(host)
     handlers = make_handlers()
-    with patch("pcv_bt_agent.handlers._run") as run, \
-         patch("pcv_bt_agent.handlers.urllib.request.urlopen", side_effect=OSError("refused")):
-        with pytest.raises(CommandError, match="server unreachable"):
+    handlers.config.viewer_base_url = "http://127.0.8.1:9"
+    with on_network("127.0.9.10/24") as run:
+        with pytest.raises(CommandError, match=message):
             handlers.dispatch("capture_start", {})
-    run.assert_not_called()
+    assert all(call.args[0][0] == "ip" for call in run.call_args_list)
+    assert handlers.config.viewer_base_url == "http://127.0.8.1:9"
+
+
+def test_find_lists_several_servers_and_leaves_the_choice_open(serve) -> None:
+    serve("127.0.9.20")
+    serve("127.0.9.21")
+    handlers = make_handlers()
+    with on_network("127.0.9.10/16"):  # a big network: only the rig's own /24 is tried
+        result, _ = handlers.dispatch("server_find", {})
+    assert [server.split(":")[0] for server in result["srvs"]] == ["127.0.9.20", "127.0.9.21"]
+    assert handlers.config.viewer_base_url == "http://192.168.0.10:8080"
+
+
+def test_find_without_a_network_says_so() -> None:
+    with patch("pcv_bt_agent.handlers._run", return_value=""):
+        with pytest.raises(CommandError, match="not on a network"):
+            make_handlers().dispatch("server_find", {})
+
+
+def test_server_set_takes_a_bare_address_and_refuses_what_is_not_a_server(serve) -> None:
+    serve("127.0.9.20")
+    handlers = make_handlers()
+    handlers.dispatch("server_set", {"host": " 127.0.9.20 "})
+    chosen = handlers.config.viewer_base_url
+    assert chosen.startswith("http://127.0.9.20:")
+    for host, message in [("127.0.9.99", "no pcv server"), ("", "bad server"), ("a b\nc: d", "bad server")]:
+        with pytest.raises(CommandError, match=message):
+            handlers.dispatch("server_set", {"host": host})
+    assert handlers.config.viewer_base_url == chosen
 
 
 # --- NetworkManager backend (output captured on the Wyse 3040) ---
@@ -95,10 +183,78 @@ def test_nmcli_state_reads_bare_values() -> None:
         assert NetworkManagerBackend("wlx0").wifi_state() == {"wifi": None, "ip": None}
 
 
-def test_nmcli_connect_stays_on_the_configured_interface() -> None:
-    with patch("pcv_bt_agent.handlers._run") as run:
+class FakeNmcli:
+    """nmcli as the 3040 answers it, with saved profiles {uuid: ssid}."""
+    NEW = "11111111-2222-3333-4444-555555555555"
+
+    def __init__(self, saved: dict[str, str], active: str, joins: bool = True, visible: str = "") -> None:
+        self.saved, self.active, self.joins, self.visible = dict(saved), active, joins, visible
+        self.added: list[str] = []
+
+    def __call__(self, argv: list[str], timeout: float = 30.0) -> str:
+        words = " ".join(argv)
+        if "GENERAL.CON-UUID" in words:
+            return self.active + "\n"
+        if "UUID,TYPE" in words:
+            return "".join(f"{u}:802-11-wireless\n" for u in self.saved) + "aaaa:802-3-ethernet\n"
+        if "802-11-wireless.ssid" in words:
+            return self.saved[argv[-1]] + "\n"
+        if "SSID,SECURITY" in words:
+            return self.visible
+        if "con add" in words:
+            self.added = argv
+            self.saved[self.NEW] = argv[argv.index("ssid") + 1]
+            return f"Connection 'x' ({self.NEW}) successfully added.\n"
+        if "con up" in words:
+            uuid = argv[argv.index("uuid") + 1]
+            if uuid == self.NEW and not self.joins:
+                raise CommandError("Error: Connection activation failed: Secrets were required")
+            self.active = uuid
+            return ""
+        if "con delete" in words:
+            del self.saved[argv[-1]]
+            return ""
+        raise AssertionError(words)
+
+
+def test_wifi_set_replaces_the_saved_profile_of_a_known_network() -> None:
+    nmcli = FakeNmcli({"old": "Home Net", "other": "Cafe"}, active="old", visible="Home Net:WPA2\n")
+    with patch("pcv_bt_agent.handlers._run", side_effect=nmcli):
         NetworkManagerBackend("wlx0").set_wifi("Home Net", "hunter2000")
-    assert run.call_args.args[0][-2:] == ["ifname", "wlx0"]
+    assert nmcli.saved == {"other": "Cafe", nmcli.NEW: "Home Net"} and nmcli.active == nmcli.NEW
+    assert nmcli.added[-4:] == ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", "hunter2000"]
+    assert nmcli.added[nmcli.added.index("ifname") + 1] == "wlx0"
+
+
+def test_wifi_set_with_a_wrong_password_goes_back_to_the_old_network() -> None:
+    nmcli = FakeNmcli({"old": "Home Net"}, active="old", joins=False)
+    with patch("pcv_bt_agent.handlers._run", side_effect=nmcli):
+        with pytest.raises(CommandError, match="Secrets"):
+            NetworkManagerBackend("wlx0").set_wifi("Home Net", "wrongwrong")
+    assert nmcli.saved == {"old": "Home Net"} and nmcli.active == "old"
+
+
+def test_wifi_set_without_a_password_uses_the_saved_one_or_an_open_network() -> None:
+    nmcli = FakeNmcli({"old": "Home Net", "other": "Cafe"}, active="old")
+    with patch("pcv_bt_agent.handlers._run", side_effect=nmcli):
+        NetworkManagerBackend("wlx0").set_wifi("Cafe", "")
+        assert nmcli.active == "other" and nmcli.added == []
+        NetworkManagerBackend("wlx0").set_wifi("Free: WiFi", "")
+    assert nmcli.active == nmcli.NEW and "wifi-sec.psk" not in nmcli.added
+
+
+def test_wifi_set_uses_sae_only_where_wpa2_is_not_offered() -> None:
+    for visible, expected in [("Net:WPA3\n", "sae"), ("Net:WPA2 WPA3\n", "wpa-psk"), ("", "wpa-psk")]:
+        nmcli = FakeNmcli({}, active="", visible=visible)
+        with patch("pcv_bt_agent.handlers._run", side_effect=nmcli):
+            NetworkManagerBackend("wlx0").set_wifi("Net", "hunter2000")
+        assert nmcli.added[nmcli.added.index("wifi-sec.key-mgmt") + 1] == expected
+
+
+def test_a_command_that_hangs_does_not_put_the_password_in_the_error() -> None:
+    with pytest.raises(CommandError) as caught:
+        _run(["sh", "-c", "sleep 5", "hunter2000"], timeout=0.1)
+    assert "longer than" in str(caught.value) and "hunter" not in str(caught.value)
 
 
 # --- wifi validation (the only payload the phone sends that reaches files) ---

@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>pcv edge</title>
+<meta name="theme-color" content="#101418">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -39,8 +42,8 @@
     font: inherit; width: 100%; padding: 10px 12px; margin-bottom: 8px;
     background: #101418; color: #e8eaed; border: 1px solid #2a323c; border-radius: 10px;
   }
-  #nets { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
-  #nets button { background: #2a323c; color: #e8eaed; font-weight: 400; padding: 6px 12px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
+  .chips button { background: #2a323c; color: #e8eaed; font-weight: 400; padding: 6px 12px; }
   .note { font-size: 13px; color: #9aa0a6; margin-top: 8px; }
   .err { color: #f28b82; font-size: 14px; min-height: 18px; margin-top: 6px; }
   .hidden { display: none; }
@@ -63,6 +66,7 @@
   <div class="kv">
     <span class="k">WiFi</span><span id="stWifi">&ndash;</span>
     <span class="k">IP</span><span id="stIp">&ndash;</span>
+    <span class="k">Server</span><span id="stServer">&ndash;</span>
     <span class="k">Capture</span><span id="stCap"></span>
     <span class="k">Session</span><span id="stSess">&ndash;</span>
     <span class="k">Buffer disk</span><span id="stDisk">&ndash;</span>
@@ -79,13 +83,26 @@
   <div class="row" style="margin-bottom:10px">
     <button class="ghost" id="btnScan">Scan networks</button>
   </div>
-  <div id="nets"></div>
+  <div id="nets" class="chips"></div>
   <input type="text" id="ssid" placeholder="Network name (SSID)" autocomplete="off">
-  <input type="password" id="psk" placeholder="Password" autocomplete="off">
+  <input type="password" id="psk" placeholder="Password (empty: saved or open network)" autocomplete="off">
   <div class="row">
     <button id="btnWifiSet">Connect rig to this network</button>
   </div>
   <div class="err" id="wifiErr"></div>
+</section>
+
+<section id="serverSection" class="hidden">
+  <h2>Server</h2>
+  <div class="row" style="margin-bottom:10px">
+    <button class="ghost" id="btnServerFind">Find server on this network</button>
+  </div>
+  <div id="servers" class="chips"></div>
+  <input type="text" id="serverHost" placeholder="or its address, e.g. 192.168.0.126" autocomplete="off" autocapitalize="off">
+  <div class="row">
+    <button id="btnServerSet">Use this server</button>
+  </div>
+  <div class="err" id="serverErr"></div>
 </section>
 
 <section id="captureSection" class="hidden">
@@ -126,7 +143,7 @@ function stage(name) {
 let device = null;
 let cmdChar = null;
 let statChar = null;
-let nets = [];
+const SECTIONS = ['statusSection', 'wifiSection', 'serverSection', 'captureSection', 'shutdownSection'];
 
 function text(dataView) {
   return new TextDecoder().decode(dataView.buffer ?? dataView);
@@ -143,7 +160,19 @@ function fmtUptime(s) {
 }
 
 // Status JSON (compact keys, edge/pcv-bt-agent/pcv_bt_agent/status.py):
-// wifi, ip, cap, sess, disk, shdn, up, url; transient: err, nets.
+// wifi, ip, cap, sess, disk, shdn, up, url; transient: err, nets, srvs.
+function showChips(id, values, none, onPick) {
+  const box = $(id);
+  box.replaceChildren();
+  for (const value of values) {
+    const chip = document.createElement('button');
+    chip.textContent = value;
+    chip.onclick = () => onPick(value);
+    box.appendChild(chip);
+  }
+  if (!values.length) box.textContent = none;
+}
+
 function renderStatus(value) {
   let status;
   try {
@@ -153,19 +182,12 @@ function renderStatus(value) {
   }
   if (status.err !== undefined) {
     showErr('stErr', status.err ? `rig: ${status.err}` : '');
-    if (status.err) showErr(status.err.startsWith('wifi') ? 'wifiErr' : 'stErr', `rig: ${status.err}`);
   }
-  if (status.nets) {
-    nets = status.nets;
-    const box = $('nets');
-    box.replaceChildren();
-    for (const ssid of nets) {
-      const chip = document.createElement('button');
-      chip.textContent = ssid;
-      chip.onclick = () => { $('ssid').value = ssid; };
-      box.appendChild(chip);
-    }
-    if (!nets.length) box.textContent = 'no networks found';
+  if (status.nets) showChips('nets', status.nets, 'no networks found', (ssid) => { $('ssid').value = ssid; });
+  if (status.srvs) {
+    // With one server the rig has already switched to it; with several, one tap picks.
+    if (status.srvs.length === 1) $('servers').textContent = `using ${status.srvs[0]}`;
+    else showChips('servers', status.srvs, 'no pcv server found on this network', useServer);
   }
   $('stWifi').textContent = status.wifi || 'not connected';
   $('stIp').textContent = status.ip || '–';
@@ -179,6 +201,7 @@ function renderStatus(value) {
     const link = $('stUrl');
     link.href = status.url;
     link.classList.remove('hidden');
+    $('stServer').textContent = new URL(status.url).host;
   }
   const armed = status.shdn === 1;
   $('btnShdnGo').classList.toggle('hidden', !armed);
@@ -195,7 +218,7 @@ async function sendOp(op, extra = {}) {
 function onDisconnect() {
   $('connDot').classList.remove('on');
   $('connNote').textContent = 'disconnected';
-  for (const id of ['statusSection', 'wifiSection', 'captureSection', 'shutdownSection']) {
+  for (const id of SECTIONS) {
     $(id).classList.add('hidden');
   }
   device = null; cmdChar = null; statChar = null;
@@ -247,7 +270,7 @@ async function connect() {
     renderStatus(await firstNotification(statChar));
     $('connDot').classList.add('on');
     $('connNote').textContent = device.name || 'connected';
-    for (const id of ['statusSection', 'wifiSection', 'captureSection', 'shutdownSection']) {
+    for (const id of SECTIONS) {
       $(id).classList.remove('hidden');
     }
     sendOp('ping').catch((e) => {
@@ -284,15 +307,36 @@ $('btnWifiSet').onclick = () => {
   showErr('wifiErr', '');
   const ssid = $('ssid').value.trim();
   const psk = $('psk').value;
-  if (!ssid || !psk) { showErr('wifiErr', 'ssid and password required'); return; }
+  if (!ssid) { showErr('wifiErr', 'network name required'); return; }
   busy('btnWifiSet', sendOp('wifi_set', { ssid, psk }))
     .then(() => { $('psk').value = ''; })
     .catch((e) => showErr('wifiErr', e.message));
+};
+function useServer(host) {
+  showErr('serverErr', '');
+  $('serverHost').value = host;
+  busy('btnServerSet', sendOp('server_set', { host })).catch((e) => showErr('serverErr', e.message));
+}
+$('btnServerFind').onclick = () => {
+  showErr('serverErr', '');
+  $('servers').textContent = 'looking (a few seconds)…'; // replaced when the result arrives
+  busy('btnServerFind', sendOp('server_find')).catch((e) => showErr('serverErr', e.message));
+};
+$('btnServerSet').onclick = () => {
+  const host = $('serverHost').value.trim();
+  if (host) useServer(host);
+  else showErr('serverErr', 'server address required');
 };
 $('btnCapStart').onclick = () => { showErr('capErr', ''); busy('btnCapStart', sendOp('capture_start')).catch((e) => showErr('capErr', e.message)); };
 $('btnCapStop').onclick = () => { showErr('capErr', ''); busy('btnCapStop', sendOp('capture_stop')).catch((e) => showErr('capErr', e.message)); };
 $('btnShdnArm').onclick = () => busy('btnShdnArm', sendOp('shutdown_arm')).catch((e) => showErr('stErr', e.message));
 $('btnShdnGo').onclick = () => busy('btnShdnGo', sendOp('shutdown_confirm')).catch((e) => showErr('stErr', e.message));
+
+// Keep a copy on the phone, so the page opens in the field without internet.
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch((e) => console.error(`pcv-phone: no offline copy: ${e.message}`));
+  navigator.storage?.persist?.();
+}
 </script>
 </body>
 </html>

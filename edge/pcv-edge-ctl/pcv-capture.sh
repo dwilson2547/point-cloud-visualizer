@@ -4,7 +4,9 @@
 # comes from pcv-edge-ctl, which owns the serial port and dials $IMU_PORT.
 set -euo pipefail
 
-SERVER_URL=${PCV_SERVER_URL:-ws://192.168.0.179:8080/ws/ingest}
+# The server the phone page found or was given: http://host:port
+server=$(sed -n 's/^viewer_base_url: *//p' /etc/pcv/edge.conf)
+SERVER_URL=${PCV_SERVER_URL:-ws://${server#http://}/ws/ingest}
 SPOOL_DIR=${PCV_SPOOL_DIR:-/mnt/pcv-buffer/pcv-spool}
 SESSION_FILE=${PCV_SESSION_FILE:-/run/pcv-capture/session}
 IMU_PORT=8765

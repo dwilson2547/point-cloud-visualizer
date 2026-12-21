@@ -34,10 +34,11 @@ class AgentConfig:
     # Fixed 6-digit passkey for authenticated pairing (printed on the rig
     # label). Empty = generate once and persist to /var/lib/pcv/pairing-passkey.
     pairing_passkey: str = ""
+    path: Path | None = None        # where load() read it; not a key of the file
 
     @staticmethod
     def load(path: Path) -> "AgentConfig":
-        config = AgentConfig()
+        config = AgentConfig(path=path)
         if not path.exists():
             return config
         # Plain "key: value" lines — no yaml dependency for four keys; a YAML
@@ -47,9 +48,25 @@ class AgentConfig:
             if not line or line.startswith("#") or ":" not in line:
                 continue
             key, value = (part.strip() for part in line.split(":", 1))
-            if hasattr(config, key):
+            if hasattr(config, key) and key != "path":
                 setattr(config, key, value)
         return config
+
+    def save_server(self, url: str) -> None:
+        """Use this pcv server from now on. pcv-capture.sh reads the same file."""
+        self.viewer_base_url = url
+        if self.path is None:
+            return
+        lines = [line for line in self.path.read_text().splitlines()
+                 if not line.startswith("viewer_base_url:")]
+        # A new file, then a rename: the rig gets unplugged without warning.
+        new = self.path.with_suffix(".new")
+        with open(new, "w") as handle:
+            handle.write("\n".join([f"viewer_base_url: {url}", *lines]) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        new.chmod(0o644)
+        new.replace(self.path)
 
 
 def _unit_state(unit: str) -> str:
@@ -79,8 +96,9 @@ def fit_status(status: dict) -> str:
     for key in ("url", "sess"):
         if len(dump()) > STATUS_MAX_BYTES:
             status.pop(key, None)
-    while len(dump()) > STATUS_MAX_BYTES and status.get("nets"):
-        status["nets"] = status["nets"][:-1]
+    for key in ("nets", "srvs"):
+        while len(dump()) > STATUS_MAX_BYTES and status.get(key):
+            status[key] = status[key][:-1]
     while len(dump()) > STATUS_MAX_BYTES and status.get("err"):
         status["err"] = status["err"][:-1]
     return dump()

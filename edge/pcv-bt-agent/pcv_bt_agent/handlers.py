@@ -11,17 +11,23 @@ rig down: the arm is announced in status ("shdn":1) and expires after 15 s.
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import re
+import socket
 import subprocess
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # Ops the agent understands; anything else is an unknown-op error surfaced to
 # the app (typos in the phone UI show up as a message instead of silence).
-OPS = ("ping", "wifi_scan", "wifi_set", "capture_start", "capture_stop", "shutdown_arm", "shutdown_confirm")
+OPS = ("ping", "wifi_scan", "wifi_set", "server_find", "server_set", "capture_start", "capture_stop",
+       "shutdown_arm", "shutdown_confirm")
 
 SHUTDOWN_ARM_TIMEOUT_S = 15.0
+SERVER_PORT = 8080
 
 
 class CommandError(Exception):
@@ -29,9 +35,13 @@ class CommandError(Exception):
 
 
 def _run(argv: list[str], timeout: float = 30.0) -> str:
-    result = subprocess.run(
-        argv, capture_output=True, text=True, timeout=timeout, check=False
-    )
+    try:
+        result = subprocess.run(
+            argv, capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except subprocess.TimeoutExpired as error:
+        # Not the exception's own text: it quotes argv, which can hold a WiFi password.
+        raise CommandError(f"{argv[0]} took longer than {timeout:.0f} s") from error
     if result.returncode != 0:
         detail = (result.stderr or result.stdout).strip().splitlines()
         raise CommandError(detail[-1][:120] if detail else f"{argv[0]} failed ({result.returncode})")
@@ -98,10 +108,59 @@ class NetworkManagerBackend:
         return _parse_iw_scan(_run(["iw", "dev", self.interface, "scan"]))
 
     def set_wifi(self, ssid: str, psk: str) -> None:
-        _run(
-            ["nmcli", "dev", "wifi", "connect", ssid, "password", psk, "ifname", self.interface],
-            timeout=60.0,
-        )
+        """Join `ssid`; an empty psk means the saved password, or an open network.
+
+        Not `nmcli dev wifi connect`: for a network that already has a profile it
+        fails with "key-mgmt: property is missing" (nmcli 1.52). The network gets a
+        new profile, and an older one for it goes only once the new one has joined,
+        so a mistyped password cannot cost the rig a network that worked.
+        """
+        if not ssid or len(ssid.encode()) > 32:
+            raise CommandError("bad ssid")
+        if psk and len(psk.encode()) not in range(8, 64):
+            raise CommandError("psk must be 8-63 chars")
+        saved = self._saved_profiles(ssid)
+        if saved and not psk:
+            self._activate(saved[0])
+            return
+        previous = _run(["nmcli", "-g", "GENERAL.CON-UUID", "dev", "show", self.interface]).strip()
+        security = ["wifi-sec.key-mgmt", self._key_mgmt(ssid), "wifi-sec.psk", psk] if psk else []
+        added = _run(["nmcli", "con", "add", "type", "wifi", "con-name", ssid,
+                      "ifname", self.interface, "ssid", ssid, *security])
+        match = re.search(r"\(([0-9a-f-]{36})\)", added)
+        if not match:
+            raise CommandError("could not save the network")
+        try:
+            self._activate(match[1])
+        except CommandError:
+            _run(["nmcli", "con", "delete", "uuid", match[1]])
+            if previous:
+                try:
+                    self._activate(previous)
+                except CommandError:
+                    pass  # NetworkManager keeps trying the saved networks by itself
+            raise
+        for uuid in saved:
+            _run(["nmcli", "con", "delete", "uuid", uuid])
+
+    def _activate(self, uuid: str) -> None:
+        _run(["nmcli", "-w", "45", "con", "up", "uuid", uuid, "ifname", self.interface], timeout=60.0)
+
+    def _saved_profiles(self, ssid: str) -> list[str]:
+        uuids = [line.split(":", 1)[0]
+                 for line in _run(["nmcli", "-g", "UUID,TYPE", "con", "show"]).splitlines()
+                 if line.endswith(":802-11-wireless")]
+        return [uuid for uuid in uuids
+                if _run(["nmcli", "-e", "no", "-g", "802-11-wireless.ssid", "con", "show", uuid])
+                .rstrip("\n") == ssid]
+
+    def _key_mgmt(self, ssid: str) -> str:
+        """`sae` for a network that offers only WPA3, else `wpa-psk`."""
+        seen = _run(["nmcli", "-e", "no", "-g", "SSID,SECURITY", "dev", "wifi", "list",
+                     "ifname", self.interface])
+        offers = [line[len(ssid) + 1:].split() for line in seen.splitlines()
+                  if line.startswith(f"{ssid}:")]
+        return "sae" if offers and all(o == ["WPA3"] for o in offers) else "wpa-psk"
 
     def wifi_state(self) -> dict:
         try:
@@ -148,15 +207,44 @@ def _parse_iw_scan(raw: str) -> list[dict]:
     return ordered
 
 
-def _require_server(base_url: str) -> None:
-    """The forwarders exit if the server is away when a capture starts, so say so
-    here: the phone would otherwise show "recording" and then "stopped"."""
-    if not base_url:
-        return
+def _is_pcv_server(base_url: str) -> bool:
     try:
-        urllib.request.urlopen(f"{base_url.rstrip('/')}/sessions", timeout=4.0).close()
-    except (OSError, ValueError) as error:
-        raise CommandError("capture not started: pcv server unreachable") from error
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/healthz", timeout=4.0) as reply:
+            return "ingestFormats" in json.loads(reply.read(65536))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _find_servers(interface: str) -> list[str]:
+    """The pcv servers on the rig's own network. At most a /24 of it is tried."""
+    # "3: wlan0    inet 192.168.0.110/24 brd ..."
+    fields = _run(["ip", "-4", "-o", "addr", "show", "dev", interface]).split()
+    if len(fields) < 4:
+        raise CommandError("the rig is not on a network")
+    own = ipaddress.ip_interface(fields[3])
+    network = own.network
+    if network.prefixlen < 24:
+        network = ipaddress.ip_network(f"{own.ip}/24", strict=False)
+
+    def probe(host: str) -> str | None:
+        try:
+            socket.create_connection((host, SERVER_PORT), timeout=1.5).close()
+        except OSError:
+            return None
+        url = f"http://{host}:{SERVER_PORT}"
+        return url if _is_pcv_server(url) else None
+
+    hosts = [str(host) for host in network.hosts() if host != own.ip]
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        return [url for url in pool.map(probe, hosts) if url]
+
+
+def _server_url(text: str) -> str:
+    """"192.168.0.126", "host:9000" or a whole URL, as http://host:port."""
+    match = re.fullmatch(r"(?:http://)?([A-Za-z0-9.-]+)(?::(\d{1,5}))?/?", text.strip())
+    if not match:
+        raise CommandError("bad server address")
+    return f"http://{match[1]}:{match[2] or SERVER_PORT}"
 
 
 class Handlers:
@@ -189,8 +277,23 @@ class Handlers:
             self.wifi.set_wifi(ssid, psk)
             state = self.wifi.wifi_state()
             return state, f"wifi_set: joined {ssid!r}"
+        if op == "server_find":
+            return self._find_server()
+        if op == "server_set":
+            url = _server_url(str(payload.get("host", "")))
+            if not _is_pcv_server(url):
+                raise CommandError(f"no pcv server at {url.removeprefix('http://')}")
+            self.config.save_server(url)
+            return {"url": url}, f"server_set: {url}"
         if op == "capture_start":
-            _require_server(self.config.viewer_base_url)
+            # The forwarders exit if the server is away when a capture starts, and
+            # the phone would show "recording", then "stopped".
+            if not _is_pcv_server(self.config.viewer_base_url):
+                found, _ = self._find_server()
+                if len(found["srvs"]) != 1:
+                    raise CommandError("capture not started: " + (
+                        "several pcv servers here, pick one" if found["srvs"]
+                        else "pcv server unreachable"))
             _run(["systemctl", "start", self.config.forwarder_unit])
             return {"cap": 1}, "capture_start"
         if op == "capture_stop":
@@ -207,6 +310,15 @@ class Handlers:
             _run(["shutdown", "-h", "now"])
             return {}, "shutdown confirmed"
         raise CommandError(f"unknown op {op!r}")
+
+    def _find_server(self) -> tuple[dict, str]:
+        """Look for servers on the current network, and use it if there is just one."""
+        servers = _find_servers(self.config.wifi_interface)
+        result: dict = {"srvs": [url.removeprefix("http://") for url in servers]}
+        if len(servers) == 1:
+            self.config.save_server(servers[0])
+            result["url"] = servers[0]
+        return result, f"server_find: {result['srvs']}"
 
     def shutdown_state(self) -> int:
         if self.shutdown_armed_at is None:
