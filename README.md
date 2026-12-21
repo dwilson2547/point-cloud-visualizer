@@ -50,6 +50,7 @@ shaped the current design are recorded in [`docs/decisions/`](docs/decisions/).
 
 ## Project docs
 
+- [`docs/recording-away-from-home.md`](docs/recording-away-from-home.md) — taking the rig and the 5070 to another network
 - [`docs/architecture.md`](docs/architecture.md) — initial backend and viewer architecture
 - [`docs/protocol-v1.md`](docs/protocol-v1.md) — draft WebSocket ingest protocol for v1
 - [`docs/batch-log.md`](docs/batch-log.md) — append-only batch log: durability, checkpoint, replay

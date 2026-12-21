@@ -2,7 +2,8 @@
 
 First of the Wyse 5070s planned to run the server back-end as a small cluster (the user's plan,
 2026-12-18); the 3040 stays a capture forwarder (`docs/wyse-3040-capture-host.md`). Since 2026-12-20 it
-runs two server processes at boot, and is the capture server for use away from home.
+runs two server processes at boot, and is the capture server for use away from home
+([`recording-away-from-home.md`](recording-away-from-home.md)).
 
 ## Host (verified 2026-12-20)
 

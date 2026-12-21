@@ -1,0 +1,89 @@
+# Recording away from home
+
+The rig (Wyse 3040, both VLP-16s and the IMU) records into the Wyse 5070 (`5070n1`) over whatever Wi-Fi
+is there. The desktop is not needed. Written 2026-12-20; steps marked ⚠ had not been tried by then.
+
+**The recording is what counts, not the live map.** On a house-sized walk the live map falls behind and
+skips spins. In every replay checked, the raw recording on the 5070 still held each packet sent, and the
+map can be made again from it.
+
+## Before leaving
+
+- [ ] From the laptop, `ssh daniel@5070n1.local` works with the 5070's password.
+- [ ] The phone page ("pcv edge") has been opened once at home, which stores an offline copy, and then
+      opens again with the phone in airplane mode and Bluetooth on. ⚠
+- [ ] A one-minute capture with the real lidars arrived on the 5070 (see "Check a recording"). ⚠
+
+## 1. Put the 5070 on the Wi-Fi
+
+1. Plug it into the router with a cable and power it on. The servers answer about 40 s later.
+2. From the laptop on the same network: `ssh daniel@5070n1.local`. If the name is not found, use the
+   address the router lists for `5070n1`.
+3. Names of the networks in range: `sudo iw dev wlp2s0 scan | grep SSID`
+4. `sudo nano /etc/netplan/60-wifi.yaml`. Under `access-points:`, copy the two lines of the network already
+   there, paste them below it with the same indentation, and change the name and the password in the copy.
+   Keep the quotes around both.
+5. `sudo netplan try`, then Enter to keep it. Without Enter it goes back to the old settings by itself.
+6. `ip -br addr show wlp2s0` shows an address. The cable can come out.
+
+Step 4 was checked with `netplan generate` on a copy of the file; joining a second network is ⚠.
+
+## 2. Put the rig on the same Wi-Fi
+
+On the phone page: connect to `pcv-edge`, scan, pick the network, enter its password ⚠. Then let the page
+find the server. It looks through the rig's own network for a pcv server on port 8080.
+
+## 3. Record
+
+Start and Stop on the phone page. A walk becomes two sessions, `walk-<date>-<time>-a` (sensor A with the
+IMU) and `-b` (sensor B).
+
+- Look at A on `http://5070n1.local:8080` and B on `http://5070n1.local:8081`.
+- **Do not press Stop or Shutdown while the 5070 is out of reach.** The rig then deletes whatever it has
+  not sent yet. Go back into range and let it catch up first.
+- The 5070 has to be reachable when a capture starts. After that, an outage is buffered on the rig's SSD.
+
+## Check a recording
+
+```bash
+ssh daniel@5070n1.local 'ls -lh ~/pcv-live/*/log'
+```
+
+Each walk has `<session>-a.raw` in `8080/log` and `<session>-b.raw` in `8081/log`, about 55 MB per minute
+each. If B is in `8080/log` too, the rig did not find the second server: the recording is still good, but
+the live map falls behind sooner.
+
+If the servers do not answer: `systemctl status pcv-server@8080 pcv-server@8081`, and
+`journalctl -u pcv-server@8080 -n 50`.
+
+## Space
+
+356 GB was free on 2026-12-20. Raw data, batch log and map together take roughly 5 MB/s per lidar
+(estimate from a 20 s replay), so about 10 hours with both. `~/pcv-data/data.zip` is a spare copy of the older
+recordings (31 GB); the unpacked ones are in `~/pcv-data/data`.
+
+## Make the map again from a recording
+
+On the 5070, in `~/workspace/tools/point-cloud-visualizer`, at half speed so the server keeps up ⚠:
+
+```bash
+export PATH=~/.nvm/versions/node/v24.24.0/bin:$PATH
+npx tsx scripts/replay-raw-capture.ts --session-id walk-<date>-<time>-a \
+  --data-dir ~/pcv-live/8080 --server-url ws://localhost:8080/ws/ingest --speed 0.5
+```
+
+It appears as `walk-<date>-<time>-a-replay`. For B use `~/pcv-live/8081` and port 8081. One merged map from
+both lidars is made offline with `scripts/replay-merged-dual.ts` (`docs/dual-vlp16-head.md`).
+
+## Copy the recordings home
+
+```bash
+rsync -av --partial daniel@5070n1.local:pcv-live/ <folder>/
+```
+
+## More detail
+
+- [`wyse-5070-server-node.md`](wyse-5070-server-node.md): how the 5070 is set up, updating it, and the
+  measurements behind "the live map falls behind".
+- [`phone-control.md`](phone-control.md): the phone page, and what Start and Stop do.
+- [`wyse-3040-capture-host.md`](wyse-3040-capture-host.md): the rig's computer.
