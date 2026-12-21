@@ -164,8 +164,6 @@ function fmtUptime(s) {
   return h > 0 ? `${h}h ${m % 60}m` : `${m}m ${Math.floor(s % 60)}s`;
 }
 
-// Status JSON (compact keys, edge/pcv-bt-agent/pcv_bt_agent/status.py):
-// wifi, ip, cap, sess, disk, shdn, up, url; transient: err, nets, srvs, joined.
 function showChips(id, values, none, onPick) {
   const box = $(id);
   box.replaceChildren();
@@ -178,6 +176,8 @@ function showChips(id, values, none, onPick) {
   if (!values.length) box.textContent = none;
 }
 
+// Status JSON (compact keys, edge/pcv-bt-agent/pcv_bt_agent/status.py):
+// wifi, ip, cap, sess, disk, shdn, up, url; transient: err, nets, srvs, joined.
 function renderStatus(value) {
   let status;
   try {
