@@ -152,6 +152,8 @@ The chunk store is configurable by environment variables:
   `IGGY_PAGE_SIZE` — the pub/sub consumer; unset `IGGY_HTTP_URL` disables it
 - `ODOM_WORKER_PYTHON` — interpreter for the raw-capture odometry worker
   (default: `clients/kiss-icp/.venv/bin/python`, run with cwd `clients/kiss-icp`)
+- `RAW_ODOMETRY` — `off` only records raw captures, without odometry or a map of their own; for `src/live-join.ts`,
+  which makes one map from two of them (default: `on`)
 - `LIVE_REFRESH_MS` — coalescing interval for refreshing changed LOD chunks (default: `250`);
   refreshes send only the voxels added since the viewer's version (`chunk_delta`), with periodic
   keyframes

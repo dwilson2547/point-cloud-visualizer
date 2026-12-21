@@ -343,7 +343,7 @@ export class LiveJoin {
   }
 }
 
-// Saving the map costs the server more than anything else here costs, by the point. Odd,
+// The live view does not need every point, and each one costs the server time. Odd,
 // because a firing is 16 lasers: an even step would keep the same few lasers each time.
 const DEFAULT_KEEP_ONE_IN = 5;
 

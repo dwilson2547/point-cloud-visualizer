@@ -44,13 +44,9 @@
       alignment reads them, so not before. Raw, tested on 49 MB of B: `xz -6` leaves 43%; with azimuth, distance and
       reflectivity stored separately and distances as differences per laser, 28% (gzip 32%). Try the raw of a whole
       session and one replay from the archive before anything is deleted.
-- [ ] Join both lidars live, one odometry over the joined cloud, with the fixed alignment `join-walk` already uses.
-      Today that is only done afterwards, and the live view is two separate maps. Measured on the 5070 over 349 spin
-      pairs of `walk-2026-12-20-221715` (2026-12-20), median per pair, with a new pair every 100 ms: decoding both
-      27 ms, gyro deskew 24 ms per lidar, registering the joined 46,000 points 36 ms (p95 65 ms). `join-walk` runs these
-      one after another and decodes twice, 166 ms in all without saving. So the odometry fits; the steps have to
-      run side by side. ⚠ estimate: saving the joined map live is about 100 ms per pair (twice one lidar's), so the live
-      map needs thinning and its own process, with the full map still made by `join-walk`.
+- [ ] Live joined map (`src/live-join.ts`, built and tested on the desktop 2026-12-21): put it on the 5070, steps in
+      `docs/dual-vlp16-head.md`. First replay `walk-2026-12-20-221715` there and read how many spins it leaves out,
+      then a real capture with the viewer open.
 - [ ] Live map gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
 - [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
       D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power

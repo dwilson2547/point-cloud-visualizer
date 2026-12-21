@@ -83,8 +83,8 @@ It appears as `walk-<date>-<time>-a-replay`. For B use `~/pcv-live/8081` and por
 
 ## One joined map from both lidars
 
-The two pages show two separate maps while recording; nothing joins them live. B's has no IMU and can come
-apart. That does not matter for the recording. The joined map is made afterwards from both recordings, and is
+The two pages show two separate maps while recording; the 5070 does not join them live yet
+([built, not installed](dual-vlp16-head.md#the-live-joined-map)). B's has no IMU and can come apart. That does not matter for the recording. The joined map is made afterwards from both recordings, and is
 better than either:
 
 ```bash

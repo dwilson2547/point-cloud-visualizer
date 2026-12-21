@@ -179,7 +179,8 @@ export class OdomWorker {
   private onData(chunk: Buffer): void {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     for (;;) {
-      if (this.expectBytes > 0) {
+      if (this.currentHeader) {
+        // Also with no points at all: a spin may have none within the range limits.
         if (this.buffer.length < this.expectBytes) {
           return;
         }
@@ -188,8 +189,8 @@ export class OdomWorker {
         this.expectBytes = 0;
         const header = this.currentHeader;
         this.currentHeader = null;
-        const request = header ? this.pending.shift() : undefined;
-        if (header && request) {
+        const request = this.pending.shift();
+        if (request) {
           request.resolve({
             translationM: [header.translation_m[0], header.translation_m[1], header.translation_m[2]],
             rotationXyzw: [

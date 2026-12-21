@@ -90,6 +90,9 @@ path and a larger map, the worker used 43–48 % of a core on the same walk (bel
 
 Reboot test: both ports answered 40 s after the restart command, no failed units.
 
+**One live map instead of two:** built, not installed here (2026-12-21). Steps in
+[`dual-vlp16-head.md`](dual-vlp16-head.md#the-live-joined-map).
+
 **Update:** `git pull && npm run build` in the clone (Node is only on nvm's path), then `sudo systemctl
 restart pcv-server@8080 pcv-server@8081`. Copy the unit again if it changed.
 

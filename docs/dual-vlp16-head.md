@@ -129,9 +129,53 @@ Consequences worth knowing (derived, verified by computation):
    offset (if used) is measured per sensor per capture — the constants do not carry over.
 
 Runtime: B's spins are transformed by the measured X_AB and one odometry runs over the merged cloud
-(`scripts/replay-merged-dual.ts`, offline). **Live merging on the server is not built:** during a capture
-each lidar goes through its own odometry and gives its own map, on ports 8080 and 8081. B's has no IMU
-behind it and can come apart (walk-2026-12-20-221715); the recording is good all the same.
+(`scripts/replay-merged-dual.ts` after a walk, `src/live-join.ts` during one). **The 5070 does not have the
+live one yet** (2026-12-21): there each lidar still goes through its own odometry and gives its own map, on
+ports 8080 and 8081. B's has no IMU behind it and can come apart (walk-2026-12-20-221715); the recording is
+good all the same.
+
+## The live joined map
+
+`src/live-join.ts` makes one map of both lidars while they record. Built and tested on the desktop on
+2026-12-21 with replayed recordings. ⚠ unverified: a live capture, and anything on the 5070.
+
+- The two servers run with `RAW_ODOMETRY=off`, so they only record. The joiner follows both `.raw` files as
+  they grow and never writes to them. Whatever happens to it, the recordings are complete, and `join-walk`
+  makes the full map from them.
+- It pairs the spins, corrects both clouds with the gyro, joins them with the fixed alignment and runs one
+  odometry. That code (`src/dual-head-join.ts`) is the same as for the join after a walk.
+- The map is the session `<walk>-joined-live` on port 8080, with every fifth point. The viewer goes there by
+  itself when the opened recording has no map of its own, which is what the phone's link opens.
+- For the first 3 s only A is in it, until B's clock is matched. The same after B restarts, or when B
+  is silent for 1.5 s.
+- When it falls a second behind it leaves out every second pair, at three seconds two of three. Its log says
+  how many: `journalctl -u pcv-live-join`.
+- It needs the IMU in A's recording. Without it, or once A restarts, there is no live map for that walk.
+
+Replayed `walk-2026-12-20-221715` (262 s, 2,618 spins), compared with the full join afterwards:
+
+| | spins left out | heading | start to end | cells per 1,000 points |
+|---|---|---|---|---|
+| join after the walk | 0 | −722.8° | 0.22 m | 31.1 |
+| live, desktop, real speed | 6 | −724.3° | 0.23 m | 30.5 |
+| live, desktop on 4 cores at 3.7x speed | 731 | −725.0° | 0.24 m | 39.9 (fewer spins, so not comparable) |
+
+At real speed the map was 0.1 s behind. The last row stands in for the 5070, whose CPU took 3.5 to 3.9 times
+as long for the same steps. That run shared the desktop with other work; two runs over the first 75 s on a
+quiet one left out 8 and 10%. ⚠ estimate until it has run on the 5070.
+
+**Switching it on** (⚠ not done yet), in the clone on the 5070 after `git pull && npm run build`:
+
+```bash
+sudo cp deploy/pcv-live-join.service /etc/systemd/system/
+sudo install -D -m 644 deploy/pcv-server-record-only.conf /etc/systemd/system/pcv-server@.service.d/record-only.conf
+sudo systemctl daemon-reload
+sudo systemctl restart pcv-server@8080 pcv-server@8081
+sudo systemctl enable --now pcv-live-join
+```
+
+Back to two maps: remove `record-only.conf`, `sudo systemctl disable --now pcv-live-join`, then the
+`daemon-reload` and `restart` lines again.
 
 ## Single vs dual — configs stay separate
 

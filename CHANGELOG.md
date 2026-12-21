@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.23] — 2026-12-21
+
+### One live map from both lidars
+
+- `src/live-join.ts` joins both lidars while they record and runs one odometry over the joined cloud. The map
+  is the session `<walk>-joined-live`. Tested with replayed recordings; not installed on the 5070 yet.
+- `RAW_ODOMETRY=off` makes a server only record raw captures. The default is unchanged.
+- The viewer goes to the joined map when the opened recording has none of its own.
+- A spin with no point inside the range limits no longer stops the live map for the rest of the capture.
+
+Details: `docs/dual-vlp16-head.md`.
+
 ## [0.9.22] — 2026-12-20
 
 ### Phone control runs on the Wyse 3040
