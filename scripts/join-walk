@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Runs scripts/join-walk.ts from anywhere, also through a link and over a plain `ssh host join-walk`,
+# where nvm's node is not on the PATH.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
+if ! command -v node >/dev/null; then
+  newest=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)
+  [ -n "$newest" ] || { echo "join-walk: node not found" >&2; exit 1; }
+  export PATH="$newest:$PATH"
+fi
+exec node --import tsx scripts/join-walk.ts "$@"

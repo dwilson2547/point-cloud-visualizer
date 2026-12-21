@@ -1,0 +1,186 @@
+// The short way to make one joined map from both lidars, on the machine that recorded
+// the walk (the travel server: one server process and data folder per lidar).
+//
+//   join-walk                 the newest walk
+//   join-walk 2217            the walk whose name contains "2217"
+//   join-walk --list          every walk, and which are joined
+//   join-walk --again [walk]  join it once more, under a new name
+//
+// The work is done by scripts/replay-merged-dual.ts; this picks the recordings, refuses
+// while something is recording, and shows progress. Installed as a command by linking
+// scripts/join-walk into /usr/local/bin.
+//
+// PCV_LIVE (default ~/pcv-live) holds one data folder per port: 8080 = A, 8081 = B.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+
+import { replayMergedDual } from './replay-merged-dual.js';
+
+const PORT_A = 8080;
+const PORT_B = 8081;
+// A session that got data this recently and is not closed is still being written.
+const ACTIVE_MS = 60_000;
+
+export interface SessionInfo {
+  sessionId: string;
+  closed: boolean;
+  lastSeenAt: string;
+  pointBatches: number;
+}
+
+export interface Walk {
+  name: string;
+  joined: string[]; // finished joined maps
+  spins: number; // roughly how many the joined map will have
+}
+
+export interface Request {
+  list: boolean;
+  again: boolean;
+  match?: string;
+}
+
+export type Plan = { walk: Walk; outputId: string } | { refuse: string };
+
+export function parseRequest(argv: string[]): Request {
+  const request: Request = { list: false, again: false };
+  for (const arg of argv) {
+    if (arg === '--list' || arg === '-l') request.list = true;
+    else if (arg === '--again') request.again = true;
+    else if (arg.startsWith('-')) throw new Error('usage: join-walk [--list] [--again] [part of the walk name]');
+    else if (request.match !== undefined) throw new Error('give one walk at a time');
+    else request.match = arg;
+  }
+  return request;
+}
+
+// Walks with a raw recording from both lidars, oldest first. Names start with the date
+// and time, so they sort by age.
+export function findWalks(rawA: string[], rawB: string[], sessions: SessionInfo[]): Walk[] {
+  const inB = new Set(rawB);
+  const spins = new Map(sessions.map((s) => [s.sessionId, s.pointBatches]));
+  return rawA
+    .filter((id) => id.endsWith('-a'))
+    .map((id) => id.slice(0, -2))
+    .filter((name) => inB.has(`${name}-b`))
+    .sort()
+    .map((name) => ({
+      name,
+      joined: sessions.filter((s) => s.closed && isJoinOf(s.sessionId, name)).map((s) => s.sessionId),
+      spins: Math.max(spins.get(`${name}-a`) ?? 0, spins.get(`${name}-b`) ?? 0),
+    }));
+}
+
+function isJoinOf(sessionId: string, walk: string): boolean {
+  return new RegExp('^-joined(-\\d+)?$').test(sessionId.startsWith(walk) ? sessionId.slice(walk.length) : '');
+}
+
+export function plan(request: Request, walks: Walk[], sessions: SessionInfo[], nowMs: number): Plan {
+  const active = sessions.filter((s) => !s.closed && nowMs - Date.parse(s.lastSeenAt) < ACTIVE_MS);
+  if (active.length > 0) {
+    const names = active.map((s) => s.sessionId).join(', ');
+    return active.some((s) => /-joined(-\d+)?$/.test(s.sessionId))
+      ? { refuse: `A join is already running: ${names}` }
+      : { refuse: `Still recording: ${names}. Stop the capture first, then run this again.` };
+  }
+  const { match } = request;
+  const candidates = match === undefined ? walks : walks.filter((w) => w.name.includes(match));
+  const walk = candidates.at(-1);
+  if (!walk) {
+    return {
+      refuse: match === undefined ? 'No walk with recordings from both lidars.' : `No walk with "${match}" in its name. See: join-walk --list`,
+    };
+  }
+  if (match !== undefined && candidates.length > 1) {
+    return { refuse: `"${match}" fits more than one walk:\n${candidates.map((w) => `  ${w.name}`).join('\n')}` };
+  }
+  if (walk.joined.length > 0 && !request.again) {
+    return { refuse: `${walk.name} is already joined: ${walk.joined.join(', ')}\nTo do it once more: join-walk --again ${walk.name}` };
+  }
+  // A join that was stopped half way leaves its name behind, so take the next free one.
+  const taken = new Set(sessions.map((s) => s.sessionId));
+  let outputId = `${walk.name}-joined`;
+  for (let n = 2; taken.has(outputId); n += 1) outputId = `${walk.name}-joined-${n}`;
+  return { walk, outputId };
+}
+
+function rawIds(dataDir: string): string[] {
+  const logDir = path.join(dataDir, 'log');
+  if (!fs.existsSync(logDir)) return [];
+  return fs.readdirSync(logDir).filter((f) => f.endsWith('.raw')).map((f) => f.slice(0, -'.raw'.length));
+}
+
+async function fetchSessions(port: number): Promise<SessionInfo[]> {
+  let response: Response;
+  try {
+    response = await fetch(`http://localhost:${port}/sessions`);
+  } catch {
+    throw new Error(`The server on port ${port} does not answer. Try: sudo systemctl restart pcv-server@${port}`);
+  }
+  if (!response.ok) throw new Error(`The server on port ${port} answered ${response.status}.`);
+  return (await response.json()) as SessionInfo[];
+}
+
+function minutes(seconds: number): string {
+  return `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, '0')}`;
+}
+
+async function main(): Promise<void> {
+  const request = parseRequest(process.argv.slice(2));
+  const live = process.env.PCV_LIVE ?? path.join(os.homedir(), 'pcv-live');
+  const dirA = path.join(live, String(PORT_A));
+  const dirB = path.join(live, String(PORT_B));
+  const sessions = [...(await fetchSessions(PORT_A)), ...(await fetchSessions(PORT_B))];
+  const walks = findWalks(rawIds(dirA), rawIds(dirB), sessions);
+  if (request.list) {
+    for (const w of walks) console.log(`${w.name}  ${w.joined.length > 0 ? `joined: ${w.joined.join(', ')}` : 'not joined'}`);
+    if (walks.length === 0) console.log('No walk with recordings from both lidars.');
+    return;
+  }
+  const next = plan(request, walks, sessions, Date.now());
+  if ('refuse' in next) throw new Error(next.refuse);
+  const { walk, outputId } = next;
+
+  // A lost ssh connection must not end the join.
+  process.on('SIGHUP', () => {});
+  process.stdout.on('error', () => {});
+  process.stderr.on('error', () => {});
+
+  const total = walk.spins > 0 ? ` of about ${walk.spins}` : '';
+  console.log(`Joining ${walk.name}. Reading both recordings first.`);
+  const started = Date.now();
+  const progress = setInterval(() => {
+    void fetchSessions(PORT_A)
+      .then((all) => {
+        const done = all.find((s) => s.sessionId === outputId)?.pointBatches ?? 0;
+        if (done > 0) console.log(`  ${done}${total} spins, ${minutes((Date.now() - started) / 1000)}`);
+      })
+      .catch(() => {});
+  }, 15_000);
+  try {
+    const result = await replayMergedDual({
+      journalAPath: path.join(dirA, 'log', `${walk.name}-a.raw`),
+      journalBPath: path.join(dirB, 'log', `${walk.name}-b.raw`),
+      serverUrl: `ws://localhost:${PORT_A}/ws/ingest`,
+      replaySessionId: outputId,
+    });
+    console.log(
+      `Done in ${minutes((Date.now() - started) / 1000)}: ${result.mergedSpins} spins from both lidars, ` +
+        `${result.aOnlySpins} from A alone, path ${result.pathLengthM.toFixed(1)} m, ` +
+        `end ${result.netDisplacementM.toFixed(2)} m from the start.`,
+    );
+    console.log(`http://${os.hostname()}.local:${PORT_A}/?session_id=${outputId}`);
+  } finally {
+    clearInterval(progress);
+  }
+}
+
+if (process.argv[1] && path.basename(process.argv[1]) === 'join-walk.ts') {
+  main().catch((error: Error) => {
+    console.error(error.message);
+    process.exit(1);
+  });
+}

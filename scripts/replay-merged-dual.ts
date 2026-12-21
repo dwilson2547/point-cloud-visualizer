@@ -151,15 +151,31 @@ export function collectSpins(
   if (journal.truncatedBytes > 0) {
     console.warn(`${label}: ${journal.truncatedBytes} discarded tail/corrupt bytes`);
   }
-  const rawCapture = journal.header.create_raw_capture as Record<string, unknown>;
-  const calibration = (rawCapture.calibration as { lasers: LaserCalibration[] }).lasers;
-  const odometry = (rawCapture.odometry as Record<string, unknown>) ?? {};
-  const assembler = new SpinAssembler(calibration, minimumPoints);
-  const tagged = journal.header.tagged;
-  const spins: TimedSpin[] = [];
   if (journal.frames.length === 0) {
     throw new Error('journal contains no frames');
   }
+  const spins = [...assembleSpins(journal, startUs, endUs, minimumPoints)];
+  return { spins, ...captureSettings(journal) };
+}
+
+function captureSettings(journal: RawJournal): { calibration: LaserCalibration[]; odometry: Record<string, unknown> } {
+  const rawCapture = journal.header.create_raw_capture as Record<string, unknown>;
+  return {
+    calibration: (rawCapture.calibration as { lasers: LaserCalibration[] }).lasers,
+    odometry: (rawCapture.odometry as Record<string, unknown>) ?? {},
+  };
+}
+
+// The spins one at a time, in order. The same journal and window give the same spins
+// every time.
+function* assembleSpins(
+  journal: RawJournal,
+  startUs: number,
+  endUs: number,
+  minimumPoints: number,
+): Generator<TimedSpin> {
+  const assembler = new SpinAssembler(captureSettings(journal).calibration, minimumPoints);
+  const tagged = journal.header.tagged;
   for (const frame of journal.frames) {
     if (frame.wallUs > endUs) break;
     if (frame.wallUs < startUs) continue;
@@ -172,10 +188,33 @@ export function collectSpins(
       continue; // malformed packet: same tolerance as the live raw inlet
     }
     for (const spin of completed) {
-      spins.push({ spin, arrivalUs: frame.wallUs });
+      yield { spin, arrivalUs: frame.wallUs };
     }
   }
-  return { spins, calibration, odometry };
+}
+
+// When each spin happened, without its points. Pairing needs the whole walk at once, and
+// the points of a whole walk are about 15 MB per second of it.
+function spinTimings(spins: Iterable<TimedSpin>): TimedSpin[] {
+  const timings: TimedSpin[] = [];
+  const none = { points: new Float64Array(0), intensities: new Uint8Array(0), timestamps: new Float64Array(0) };
+  for (const { spin, arrivalUs } of spins) {
+    timings.push({
+      spin: { ...none, timestampUs: spin.timestampUs, durationUs: spin.durationUs },
+      arrivalUs,
+    });
+  }
+  return timings;
+}
+
+// Reads on to the spin a timing belongs to. Timings must be asked for in order.
+function spinReader(spins: Iterator<TimedSpin>): (timing: TimedSpin) => TimedSpin {
+  return (timing) => {
+    for (let next = spins.next(); !next.done; next = spins.next()) {
+      if (next.value.spin.timestampUs === timing.spin.timestampUs) return next.value;
+    }
+    throw new Error(`no spin at ${timing.spin.timestampUs} µs when reading the recording again`);
+  };
 }
 
 // How far the gyro feed runs ahead of the spins. The record that covers a spin's end
@@ -183,6 +222,9 @@ export function collectSpins(
 // 1.2 s at worst), and a spin without full coverage is not deskewed at all. Small
 // against the worker's ~60 s gyro buffer.
 const IMU_FEED_LEAD_US = 5_000_000;
+
+// Spins sent to the server and not yet stored by it, at most (about 0.5 MB each).
+const MAX_UNACKED_SPINS = 50;
 
 // Collect the IMU payload frames (tagged kind 0x02) from a journal over the
 // absolute wall window, keeping each blob's wall stamp so the deskew feed can
@@ -409,14 +451,18 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   const windowStartUs = baseUs + skip * 1e6;
   const windowEndUs = options.maxSeconds !== undefined ? windowStartUs + options.maxSeconds * 1e6 : Infinity;
 
-  const a = collectSpins(journalA, 'A', windowStartUs, windowEndUs, minimumPoints);
-  const b = collectSpins(journalB, 'B', windowStartUs, windowEndUs, minimumPoints);
-  if (a.spins.length === 0) throw new Error('sensor A: no spins in window');
-  if (b.spins.length === 0) throw new Error('sensor B: no spins in window');
+  for (const [label, journal] of [['A', journalA], ['B', journalB]] as const) {
+    if (journal.truncatedBytes > 0) console.warn(`${label}: ${journal.truncatedBytes} discarded tail/corrupt bytes`);
+  }
+  const spinsOf = (journal: RawJournal) => assembleSpins(journal, windowStartUs, windowEndUs, minimumPoints);
+  const timingsA = spinTimings(spinsOf(journalA));
+  const timingsB = spinTimings(spinsOf(journalB));
+  if (timingsA.length === 0) throw new Error('sensor A: no spins in window');
+  if (timingsB.length === 0) throw new Error('sensor B: no spins in window');
 
   const clockOffsetUs = lidarClockOffset(journalA, journalB, windowStartUs, windowEndUs);
-  const pairs = pairSpins(a.spins, b.spins, clockOffsetUs);
-  const odometry = a.odometry as {
+  const pairs = pairSpins(timingsA, timingsB, clockOffsetUs);
+  const odometry = captureSettings(journalA).odometry as {
     min_range?: number;
     max_range?: number;
     voxel_size?: number;
@@ -435,7 +481,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   const deskewImuFrames =
     options.useImu !== false && offsetA !== undefined
       ? collectImuFrames(
-          readRawJournal(imuJournalPath),
+          imuJournalPath === options.journalAPath ? journalA : readRawJournal(imuJournalPath),
           windowStartUs - IMU_FEED_LEAD_US,
           windowEndUs + IMU_FEED_LEAD_US,
         )
@@ -554,7 +600,10 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   let lastError: Error | null = null;
 
   try {
-    for (const pair of pairs) {
+    const readA = spinReader(spinsOf(journalA));
+    const readB = spinReader(spinsOf(journalB));
+    for (const timing of pairs) {
+      const pair: SpinPair = { a: readA(timing.a), b: timing.b && readB(timing.b), lagUs: timing.lagUs };
       // Pace the gyro feed with the spins, a little ahead of them (the buffer
       // trims oldest, so a full-upfront feed loses early coverage).
       if (deskewWorker) {
@@ -629,7 +678,14 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
         hasB: mergedSpin.hasB,
       });
 
-      if (ws && ws.readyState === WebSocket.OPEN) {
+      // Do not run ahead of the server: unsent clouds would pile up in memory.
+      while (ws && ws.readyState === WebSocket.OPEN && sent - acked > MAX_UNACKED_SPINS) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      if (ws && ws.readyState !== WebSocket.OPEN) {
+        throw new Error(`the server closed the connection after ${acked} of ${pairs.length} spins; the map is incomplete`);
+      }
+      if (ws) {
         const { payload, bounds } = encodeDeskewed(result.deskewed);
         const count = payload.byteLength / 18;
         if (count === 0) continue;
@@ -724,7 +780,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
     mergedSpins: merged,
     aOnlySpins: aOnly,
     bSpinsUsed: bUsed,
-    bSpinsTotal: b.spins.length,
+    bSpinsTotal: timingsB.length,
     pointsA,
     pointsB,
     pathLengthM,

@@ -1,0 +1,56 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { findWalks, parseRequest, plan, type SessionInfo } from '../scripts/join-walk.js';
+
+const NOW = Date.parse('2026-12-21T12:00:00Z');
+const session = (sessionId: string, closed = true, ageS = 3600, pointBatches = 100): SessionInfo => ({
+  sessionId,
+  closed,
+  lastSeenAt: new Date(NOW - ageS * 1000).toISOString(),
+  pointBatches,
+});
+const rawA = ['walk-2026-12-21-1000-a', 'walk-2026-12-20-0900-a', 'walk-2026-12-22-1100-a'];
+const rawB = ['walk-2026-12-20-0900-b', 'walk-2026-12-21-1000-b']; // the 22nd has no B
+const run = (argv: string[], sessions: SessionInfo[]) =>
+  plan(parseRequest(argv), findWalks(rawA, rawB, sessions), sessions, NOW);
+const refusal = (argv: string[], sessions: SessionInfo[]) => {
+  const result = run(argv, sessions);
+  assert.ok('refuse' in result, JSON.stringify(result));
+  return result.refuse;
+};
+const output = (argv: string[], sessions: SessionInfo[]) => {
+  const result = run(argv, sessions);
+  assert.ok(!('refuse' in result), JSON.stringify(result));
+  return result.outputId;
+};
+
+test('takes the newest walk that both lidars recorded', () => {
+  assert.equal(output([], []), 'walk-2026-12-21-1000-joined');
+  assert.equal(output(['0900'], []), 'walk-2026-12-20-0900-joined');
+});
+
+test('expects as many spins as the lidar that kept more of them', () => {
+  const sessions = [session('walk-2026-12-21-1000-a', true, 60, 2520), session('walk-2026-12-21-1000-b', true, 60, 2619)];
+  assert.equal(findWalks(rawA, rawB, sessions).at(-1)?.spins, 2619);
+});
+
+test('refuses while a capture or another join is writing, but not for one that broke off long ago', () => {
+  assert.match(refusal([], [session('walk-2026-12-22-1100-a', false, 2)]), /Still recording: walk-2026-12-22-1100-a/);
+  assert.match(refusal([], [session('walk-2026-12-20-0900-joined', false, 2)]), /already running/);
+  assert.equal(output([], [session('walk-2026-12-22-1100-a', false, 600)]), 'walk-2026-12-21-1000-joined');
+});
+
+test('does not join a walk twice unless asked, and never into an existing map', () => {
+  const done = [session('walk-2026-12-21-1000-joined')];
+  assert.match(refusal([], done), /already joined/);
+  assert.equal(output(['--again'], done), 'walk-2026-12-21-1000-joined-2');
+  // stopped half way: not finished, but the name is used up
+  assert.equal(output([], [session('walk-2026-12-21-1000-joined', false, 600)]), 'walk-2026-12-21-1000-joined-2');
+});
+
+test('says so when the name fits no walk or several', () => {
+  assert.match(refusal(['0800'], []), /No walk with "0800"/);
+  assert.match(refusal(['walk-2026'], []), /more than one walk/);
+  assert.throws(() => parseRequest(['--nope']), /usage/);
+});
