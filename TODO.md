@@ -28,8 +28,10 @@
 
 - [x] Whole server path measured, and two server processes installed at boot (2026-12-20): one process
       per lidar is needed, recordings stay complete.
-- [x] Live map lag on the 5070 (2026-12-20): the odometry worker takes the next spin while the last one is
-      fused. The house walk that ended 18 s behind now stays about half a second behind.
+- [x] Live map lag on the 5070, first part (2026-12-20): the odometry worker takes the next spin while the
+      last one is fused. The one-minute house walk that ended 18 s behind now stays about half a second behind.
+- [ ] Live map lag after 2 to 3 minutes: the viewer's map tile refresh (`refreshLiveBases`) grows with the map.
+      Replay `walk-2026-12-20-221715` a+b for its full 262 s with a viewer on each; numbers in the 5070 doc.
 - [ ] Live map gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
 - [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
       D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power

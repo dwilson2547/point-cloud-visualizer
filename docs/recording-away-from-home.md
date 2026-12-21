@@ -4,9 +4,9 @@ The rig (Wyse 3040, both VLP-16s and the IMU) records into the Wyse 5070 (`5070n
 is there. The desktop is not needed. Written 2026-12-20; steps marked ⚠ had not been tried by then.
 A real 69 s capture that evening, over the home Wi-Fi with a 12 s dropout in the middle, lost no packets.
 
-**The recording is what counts, not the live map.** The live map follows a walk about a second behind
-(replays of up to 3 minutes), but a Wi-Fi dropout longer than about 10 s leaves gaps in it: 467 of 1,369
-spins in that capture. The raw recordings on the 5070 were complete each time they were checked, and the
+**The recording is what counts, not the live map.** The live map follows for the first 2 to 3 minutes of
+a walk, then it can fall behind and skip spins, sooner with a viewer open. A Wi-Fi dropout longer than about
+10 s leaves gaps in it as well: 467 of 1,369 spins in that capture. The raw recordings on the 5070 were complete each time they were checked, and the
 map can be made again from them.
 
 ## Before leaving

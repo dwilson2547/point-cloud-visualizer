@@ -21,6 +21,8 @@ lidars are tilted and the IMU is not (docs/dual-vlp16-head.md).
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+
 import numpy as np
 
 from .bias import GyroBiasEstimator
@@ -107,14 +109,13 @@ class GyroDeskewer:
     ):
         if yaw_axis not in "xyz":
             raise ValueError(f"yaw_axis must be x, y or z, got {yaw_axis!r}")
-        self._axis = "xyz".index(yaw_axis)
         self._sign = float(sign)
         self._offset_us = float(offset_us)
         self._bias = bias
         self._mount = lidar_from_imu  # 3x3, None = IMU axes are the lidar axes
         self._times: list[float] = []  # raw u32 µs, arrival order
-        self._rates: list[float] = []  # yaw-axis gyro, rad/s (deskew)
-        self._all_rates: list[tuple[float, float, float]] = []  # full 3-axis (estimator prior)
+        self._clock: list[float] = []  # the same times unwrapped: µs since the first record ever
+        self._all_rates: list[tuple[float, float, float]] = []  # 3-axis gyro, rad/s, sign included
 
     @property
     def buffered(self) -> int:
@@ -124,15 +125,29 @@ class GyroDeskewer:
     def bias(self) -> GyroBiasEstimator | None:
         return self._bias
 
-    # The buffered rates with the current bias estimate subtracted: the strapdown
-    # reference the integrals below consume. The bias converges over seconds to
-    # minutes while the buffer spans ~a minute, so per-sample staleness is well
+    # Buffer slice [lo, hi) from the last record at or before `start` to the first at or
+    # after `end` (both on the _clock timeline and inside the buffer). Only these records are
+    # integrated: the buffer spans a minute, and converting all of it for every spin cost a
+    # Wyse 5070 a third of the time between two spins.
+    def _window(self, start: float, end: float) -> tuple[int, int]:
+        return bisect_right(self._clock, start) - 1, bisect_left(self._clock, end) + 1
+
+    # Trapezoid integral of all three gyro axes over records [lo, hi), starting at zero, with
+    # the times it is known at. The current bias estimate is subtracted: it converges over
+    # seconds to minutes while the buffer spans about a minute, so per-sample staleness is well
     # under the 0.011° a spin window of the measured 0.112 °/s bias accumulates.
-    def _corrected_rates(self) -> np.ndarray:
-        rates3 = np.asarray(self._all_rates, dtype=np.float64)  # (N, 3), sign included
+    def _integrate(self, lo: int, hi: int) -> tuple[np.ndarray, np.ndarray]:
+        clock = np.asarray(self._clock[lo:hi], dtype=np.float64)
+        rates = np.asarray(self._all_rates[lo:hi], dtype=np.float64)
         if self._bias is not None:
-            rates3 = rates3 - self._bias.bias
-        return rates3
+            rates = rates - self._bias.bias
+        integral = np.zeros((hi - lo, 3), dtype=np.float64)
+        np.cumsum(
+            0.5 * (rates[:-1] + rates[1:]) * (np.diff(clock) / 1e6)[:, None],
+            axis=0,
+            out=integral[1:],
+        )
+        return clock, integral
 
     def add_records(self, blob: bytes) -> None:
         if len(blob) % IMU_RECORD_BYTES != 0:
@@ -141,8 +156,12 @@ class GyroDeskewer:
         gyro = records[records["kind"] == GYRO_KIND]
         if gyro.size == 0:
             return
-        self._times.extend(float(t) for t in gyro["ts_us"])
-        self._rates.extend(float(r) for r in gyro["xyz"[self._axis]])
+        for t in gyro["ts_us"]:
+            ts = float(t)
+            self._clock.append(
+                self._clock[-1] + (ts - self._times[-1]) % _TS_MODULUS if self._times else 0.0
+            )
+            self._times.append(ts)
         # The full 3-axis rates, buffered in the IMU's own axes (the bias estimate
         # lives there too); all axes share the calibrated sign. The mount rotation
         # into a lidar's axes is applied to the integrals, so one buffer can serve
@@ -162,7 +181,7 @@ class GyroDeskewer:
         excess = len(self._times) - _MAX_BUFFERED_RECORDS
         if excess > 0:
             del self._times[:excess]
-            del self._rates[:excess]
+            del self._clock[:excess]
             del self._all_rates[:excess]
 
     # Returns the rotation-corrected points (spin-start frame), or None when the
@@ -179,23 +198,17 @@ class GyroDeskewer:
         if duration_us <= 0 or len(self._times) < 2 or points.shape[0] == 0:
             return None
 
-        raw = np.asarray(self._times, dtype=np.float64)
-        # Unwrap relative to the first buffered sample (deltas are modulo-2^32).
-        steps_us = np.diff(raw) % _TS_MODULUS
-        unwrapped = np.empty_like(raw)
-        unwrapped[0] = 0.0
-        np.cumsum(steps_us, out=unwrapped[1:])
-        span = unwrapped[-1]
+        span = self._clock[-1] - self._clock[0]
         if span <= 0:
             return None
 
-        # Point times: sensor clock -> IMU clock (offset) -> unwrapped buffer frame.
+        # Point times: sensor clock -> IMU clock (offset) -> µs after the first buffered record.
         # offset_us overrides the configured offset per call — the merged-dual
         # pipeline deskews BOTH sensors' clouds against this one gyro buffer,
         # each with its own measured sensor->IMU clock offset.
         off = self._offset_us if offset_us is None else float(offset_us)
         point_us = t0_us + np.asarray(timestamps, dtype=np.float64) * duration_us
-        point_us = (point_us + off - raw[0]) % _TS_MODULUS
+        point_us = (point_us + off - self._times[0]) % _TS_MODULUS
         # A modulo distance larger than half the modulus means "before the buffer".
         point_us = np.where(point_us > _TS_MODULUS / 2, point_us - _TS_MODULUS, point_us)
         first = float(point_us.min())
@@ -211,25 +224,17 @@ class GyroDeskewer:
         # is applied at ingest (_all_rates), so the integral is the rig's own
         # rotation; R(v) applied to the observed point recovers the spin-start
         # frame (the same convention the yaw-only path used: Rz for pure yaw).
-        dt = steps_us / 1e6
         if first == last:
             return points.copy()
-        lo = int(np.searchsorted(unwrapped, first, side="right")) - 1
-        hi = int(np.searchsorted(unwrapped, last, side="left")) + 1
-        if dt[lo : max(lo + 1, hi - 1)].max() > _MAX_INNER_GAP_S:
+        lo, hi = self._window(self._clock[0] + first, self._clock[0] + last)
+        clock, integral = self._integrate(lo, hi)
+        if np.diff(clock).max() > _MAX_INNER_GAP_S * 1e6:
             return None
-        rates3 = self._corrected_rates()  # bias-subtracted, sign included
-        integral = np.empty((len(raw), 3), dtype=np.float64)
-        integral[0] = 0.0
-        np.cumsum(
-            0.5 * (rates3[:-1] + rates3[1:]) * dt[:, None],
-            axis=0,
-            out=integral[1:],
-        )
-        base = np.array([np.interp(first, unwrapped, integral[:, k]) for k in range(3)])
+        point_us += self._clock[0]
+        first += self._clock[0]
         vec = np.empty((points.shape[0], 3), dtype=np.float64)
         for k in range(3):
-            vec[:, k] = np.interp(point_us, unwrapped, integral[:, k]) - base[k]
+            vec[:, k] = np.interp(point_us, clock, integral[:, k]) - np.interp(first, clock, integral[:, k])
         # IMU axes -> this lidar's axes. R·integral(w) = integral(R·w) for a fixed R,
         # so rotating the integral is exact.
         mount = self._mount if lidar_from_imu is None else lidar_from_imu
@@ -247,30 +252,17 @@ class GyroDeskewer:
     def rotation_between(self, t_a_us: float, t_b_us: float) -> np.ndarray | None:
         if t_b_us <= t_a_us or len(self._times) < 2:
             return None
-        raw = np.asarray(self._times, dtype=np.float64)
-        rates = self._corrected_rates()  # bias-subtracted, sign included
-        steps_us = np.diff(raw) % _TS_MODULUS
-        unwrapped = np.empty_like(raw)
-        unwrapped[0] = 0.0
-        np.cumsum(steps_us, out=unwrapped[1:])
-
-        a = (t_a_us + self._offset_us - raw[0]) % _TS_MODULUS
-        b = (t_b_us + self._offset_us - raw[0]) % _TS_MODULUS
+        a = (t_a_us + self._offset_us - self._times[0]) % _TS_MODULUS
+        b = (t_b_us + self._offset_us - self._times[0]) % _TS_MODULUS
         a = a - _TS_MODULUS if a > _TS_MODULUS / 2 else a
         b = b - _TS_MODULUS if b > _TS_MODULUS / 2 else b
-        if a < 0 or b > unwrapped[-1]:
+        if a < 0 or b <= a or b > self._clock[-1] - self._clock[0]:
             return None
 
-        # Per-sample trapezoid integrals of all three axes over the unwrapped clock.
-        dt = steps_us / 1e6
-        integral = np.empty((len(raw), 3), dtype=np.float64)
-        integral[0] = 0.0
-        np.cumsum(
-            0.5 * (rates[:-1] + rates[1:]) * dt[:, None],
-            axis=0,
-            out=integral[1:],
-        )
-        ia = np.array([np.interp(a, unwrapped, integral[:, k]) for k in range(3)])
-        ib = np.array([np.interp(b, unwrapped, integral[:, k]) for k in range(3)])
+        a += self._clock[0]
+        b += self._clock[0]
+        clock, integral = self._integrate(*self._window(a, b))
+        ia = np.array([np.interp(a, clock, integral[:, k]) for k in range(3)])
+        ib = np.array([np.interp(b, clock, integral[:, k]) for k in range(3)])
         vec = ib - ia
         return vec if self._mount is None else self._mount @ vec

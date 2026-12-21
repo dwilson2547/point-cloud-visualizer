@@ -113,10 +113,17 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
 | **with two spins in flight:** `batterywalk3` (IMU), 60 s, viewer | one process, unit's settings | 84 % | 0.60 → 0.42 s, worst 2.2 s | 0 |
 | **with two spins in flight:** `dual-room-walk2` a+b, 180 s, viewer on each | a process each, unit's settings | 68 / 66 % | 0.22 → 0.82, 0.21 → 0.48 s, worst 2.9 s | 0 |
 
-- **The live map keeps up with one lidar per process since the server hands the odometry worker the next spin
-  while it fuses the last one** (`MAX_IN_FLIGHT_SPINS` in `src/raw-capture.ts`, 2026-12-20). Before that the
-  two times added up (roughly 45 + 55 ms against a budget of ~95 ms) and the lag grew for the whole walk.
-  The lag still creeps up as the map grows; ⬜ walks longer than 3 minutes are not measured.
+- **With one lidar per process the live map keeps up for the first 2 to 3 minutes of a walk**, since the server
+  hands the odometry worker the next spin while it fuses the last one (`MAX_IN_FLIGHT_SPINS` in
+  `src/raw-capture.ts`, 2026-12-20). Before that the two times added up (roughly 45 + 55 ms against a budget
+  of ~95 ms) and the lag grew from the start.
+- **It does not keep up for longer walks yet.** Real capture `walk-2026-12-20-221715` (262 s, `d8fa470`, no
+  viewer connected when checked): A slipped from about 130 s and dropped 98 spins, B none. Two costs grow with the walk:
+  - Gyro deskew converted and integrated its whole one-minute buffer twice per spin. On the desktop that was
+    15 of the worker's 21 ms per spin once the buffer was full; integrating only the spin's own records takes
+    3 ms, for 8 ms in all, and all 2,618 poses are the same (`pcv_kiss_icp/deskew.py`).
+  - With a viewer open, refreshing its map tiles (`refreshLiveBases`) grew from 3 to 12 ms per spin for A and
+    from 3 to 6 ms for B (desktop, 3x speed). Everything else per spin stayed level.
 - **The poses are the same as before:** 45 s of `dual-room-walk2` b through the old and the new code gave 454
   spins each, all poses within 0.01 mm, as close as two runs of the old code are to each other.
 - Past 100 queued spins the server still drops spins from the live map, so a Wi-Fi dropout longer than about
@@ -132,4 +139,4 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
   its Wi-Fi, 68.6 s, with the rig's Wi-Fi down for 12 s in the middle. By the lidars' own packet times, 0 of
   51,657 and 0 of 51,693 packets are missing from the `.raw` files. The live map took 442 and 460 spins and
   dropped 467, about a third: the backlog after the dropout is longer than the 100-spin queue.
-- ⬜ Not measured: a walk longer than 3 minutes, the NUC as the server.
+- ⬜ Not measured: the NUC as the server.
