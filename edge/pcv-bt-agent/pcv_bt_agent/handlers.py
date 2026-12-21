@@ -320,7 +320,9 @@ class Handlers:
             # The running forwarders would stay with the old server.
             raise CommandError("stop the capture first")
         if op == "server_find":
-            return self._find_server()
+            # Only a list: which one to use is the user's choice (server_set).
+            hosts = [url.removeprefix("http://") for url in _find_servers(self.config.wifi_interface)]
+            return {"srvs": hosts}, f"server_find: {hosts}"
         if op == "server_set":
             url = server_url(str(payload.get("host", "")))
             if not _pcv_server(url):
@@ -333,11 +335,7 @@ class Handlers:
             # The forwarders exit if the server is away when a capture starts, and
             # the phone would show "recording", then "stopped".
             if not _pcv_server(self.config.viewer_base_url):
-                found, _ = self._find_server()
-                if len(found["srvs"]) != 1:
-                    raise CommandError("capture not started: " + (
-                        "several pcv servers here, pick one" if found["srvs"]
-                        else "pcv server unreachable"))
+                raise CommandError("server not answering: find and pick one first")
             _run(["systemctl", "start", self.config.forwarder_unit])
             return {"cap": 1}, "capture_start"
         if op == "capture_stop":
@@ -357,15 +355,6 @@ class Handlers:
 
     def capturing(self) -> bool:
         return unit_state(self.config.forwarder_unit) in ("active", "activating")
-
-    def _find_server(self) -> tuple[dict, str]:
-        """Look for servers on the current network, and use it if there is just one."""
-        servers = _find_servers(self.config.wifi_interface)
-        result: dict = {"srvs": [url.removeprefix("http://") for url in servers]}
-        if len(servers) == 1:
-            self.config.save_server(servers[0])
-            result["url"] = servers[0]
-        return result, f"server_find: {result['srvs']}"
 
     def shutdown_state(self) -> int:
         if self.shutdown_armed_at is None:

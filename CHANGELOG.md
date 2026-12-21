@@ -16,7 +16,7 @@
 - The page is at <https://pcv-edge.danwils.com> and keeps a copy on the phone for use without internet.
 - The rig can be moved between WiFi networks. Joining one it already knew failed with "key-mgmt: property is
   missing". After a wrong password it returns to the network it was on.
-- The rig finds the pcv server on whatever network it is on, and the page can set it by hand.
+- The page lists the pcv servers on the network the rig is on, and the rig uses the one picked there.
 - WiFi names with accents, curly apostrophes or other scripts show correctly and can be joined.
 - Lidar B records to a second server process on port 8081 when there is one.
 

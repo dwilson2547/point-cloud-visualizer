@@ -44,6 +44,7 @@
   }
   .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 10px; }
   .chips button { background: #2a323c; color: #e8eaed; font-weight: 400; padding: 6px 12px; }
+  .chips button.on { background: #8ab4f8; color: #0f1318; font-weight: 600; }
   .note { font-size: 13px; color: #9aa0a6; margin-top: 8px; }
   .err { color: #f28b82; font-size: 14px; min-height: 18px; margin-top: 6px; }
   .hidden { display: none; }
@@ -97,6 +98,7 @@
   <div class="row" style="margin-bottom:10px">
     <button class="ghost" id="btnServerFind">Find server on this network</button>
   </div>
+  <div class="note hidden" id="serversNote">Tap the one to use:</div>
   <div id="servers" class="chips"></div>
   <input type="text" id="serverHost" placeholder="or its address, e.g. 192.168.0.126" autocomplete="off" autocapitalize="off">
   <div class="row">
@@ -188,7 +190,7 @@ function renderStatus(value) {
     return; // truncated long value (scan lists can outrun the MTU) — keep last good render
   }
   if (status.ans && status.err) {
-    showErr('stErr', `rig: ${status.err}`);
+    showErr(answerBox, `rig: ${status.err}`);
     // Whatever was in progress ("scanning…") ended with this error.
     for (const id of ['nets', 'servers']) if ($(id).textContent.endsWith('…')) $(id).textContent = '';
   } else if (!status.ans) {
@@ -198,9 +200,8 @@ function renderStatus(value) {
   if (status.nets) showChips('nets', status.nets, 'no networks found', (ssid) => { $('ssid').value = ssid; });
   if (status.joined) $('nets').textContent = `joined ${status.wifi}`;
   if (status.srvs) {
-    // With one server the rig has already switched to it; with several, one tap picks.
-    if (status.srvs.length === 1) $('servers').textContent = `using ${status.srvs[0]}`;
-    else showChips('servers', status.srvs, 'no pcv server found on this network', useServer);
+    showChips('servers', status.srvs, 'no pcv server found on this network', useServer);
+    $('serversNote').classList.toggle('hidden', !status.srvs.length);
   }
   $('stWifi').textContent = status.wifi || 'not connected';
   $('stIp').textContent = status.ip || '–';
@@ -215,6 +216,7 @@ function renderStatus(value) {
     link.href = status.url;
     link.classList.remove('hidden');
     $('stServer').textContent = status.url.replace(/^https?:\/\//, '').split('/')[0];
+    for (const chip of $('servers').children) chip.classList.toggle('on', chip.textContent === $('stServer').textContent);
   }
   const armed = status.shdn === 1;
   $('btnShdnGo').classList.toggle('hidden', !armed);
@@ -222,8 +224,16 @@ function renderStatus(value) {
   $('shdnNote').textContent = armed ? 'Armed — confirm within 15 s.' : '';
 }
 
+// The rig's error to a command shows next to the button that sent it.
+const ERROR_BOXES = {
+  wifi_scan: 'wifiErr', wifi_set: 'wifiErr', server_find: 'serverErr', server_set: 'serverErr',
+  capture_start: 'capErr', capture_stop: 'capErr',
+};
+let answerBox = 'stErr';
+
 async function sendOp(op, extra = {}) {
   showErr('stErr', '');
+  answerBox = ERROR_BOXES[op] ?? 'stErr';
   const payload = new TextEncoder().encode(JSON.stringify({ op, ...extra }));
   await cmdChar.writeValue(payload); // 512-byte write limit; our payloads are tiny
 }
@@ -333,7 +343,8 @@ function useServer(host) {
 }
 $('btnServerFind').onclick = () => {
   showErr('serverErr', '');
-  $('servers').textContent = 'looking (a few seconds)…'; // replaced when the result arrives
+  $('serversNote').classList.add('hidden');
+  $('servers').textContent = 'looking (about 10 s)…'; // replaced when the result arrives
   busy('btnServerFind', sendOp('server_find')).catch((e) => showErr('serverErr', e.message));
 };
 $('btnServerSet').onclick = () => {

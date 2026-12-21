@@ -32,8 +32,8 @@ Step 4 was checked with `netplan generate` on a copy of the file; joining a seco
 
 ## 2. Put the rig on the same Wi-Fi
 
-On the phone page: connect to `pcv-edge`, scan, pick the network, enter its password ⚠. Then let the page
-find the server. It looks through the rig's own network for a pcv server on port 8080.
+On the phone page: connect to `pcv-edge`, scan, pick the network, enter its password ⚠. Then tap
+"Find server on this network" and tap the 5070 in the list (it turns blue). Start refuses until that is done.
 
 ## 3. Record
 

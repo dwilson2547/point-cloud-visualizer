@@ -142,14 +142,17 @@ def on_network(address: str):
                  f"3: wlx0    inet {address} brd 127.0.9.255 scope global wlx0" if argv[0] == "ip" else "")
 
 
-def test_start_moves_to_the_only_server_on_a_new_network(serve, tmp_path) -> None:
+def test_start_uses_only_the_picked_server(serve, tmp_path) -> None:
     serve("127.0.9.20")
-    serve("127.0.9.30", b"<html>a printer</html>")
     conf = tmp_path / "edge.conf"
     conf.write_text("viewer_base_url: http://127.0.8.1:9\nnetwork_backend: nmcli\nwifi_interface: wlx0\n")
-    config = AgentConfig.load(conf)
+    handlers = Handlers(AgentConfig.load(conf))
     with on_network("127.0.9.10/24") as run:
-        Handlers(config).dispatch("capture_start", {})
+        with pytest.raises(CommandError, match="pick one"):
+            handlers.dispatch("capture_start", {})
+        run.assert_not_called()  # it neither started nor went looking
+        handlers.dispatch("server_set", {"host": handlers.dispatch("server_find", {})[0]["srvs"][0]})
+        handlers.dispatch("capture_start", {})
     assert run.call_args.args[0] == ["systemctl", "start", "pcv-forwarder.service"]
     reloaded = AgentConfig.load(conf)
     assert reloaded.viewer_base_url.startswith("http://127.0.9.20:")
@@ -157,26 +160,15 @@ def test_start_moves_to_the_only_server_on_a_new_network(serve, tmp_path) -> Non
     assert conf.read_text().count("viewer_base_url") == 1
 
 
-@pytest.mark.parametrize("hosts, message", [([], "server unreachable"), (["127.0.9.20", "127.0.9.21"], "pick one")])
-def test_start_refuses_without_exactly_one_server(serve, hosts, message) -> None:
+@pytest.mark.parametrize("hosts", [[], ["127.0.9.20"], ["127.0.9.20", "127.0.9.21"]])
+def test_find_lists_the_servers_and_leaves_the_choice_open(serve, hosts) -> None:
+    serve("127.0.9.30", b"<html>a printer</html>")
     for host in hosts:
         serve(host)
     handlers = make_handlers()
-    handlers.config.viewer_base_url = "http://127.0.8.1:9"
-    with on_network("127.0.9.10/24") as run:
-        with pytest.raises(CommandError, match=message):
-            handlers.dispatch("capture_start", {})
-    assert all(call.args[0][0] == "ip" for call in run.call_args_list)
-    assert handlers.config.viewer_base_url == "http://127.0.8.1:9"
-
-
-def test_find_lists_several_servers_and_leaves_the_choice_open(serve) -> None:
-    serve("127.0.9.20")
-    serve("127.0.9.21")
-    handlers = make_handlers()
     with on_network("127.0.9.10/16"):  # a big network: only the rig's own /24 is tried
         result, _ = handlers.dispatch("server_find", {})
-    assert [server.split(":")[0] for server in result["srvs"]] == ["127.0.9.20", "127.0.9.21"]
+    assert [server.split(":")[0] for server in result["srvs"]] == hosts
     assert handlers.config.viewer_base_url == "http://192.168.0.10:8080"
 
 
@@ -188,7 +180,6 @@ def test_a_server_on_cable_and_wifi_is_one_server_at_its_faster_address(serve) -
     with on_network("127.0.9.10/24"):
         result, _ = handlers.dispatch("server_find", {})
     assert [server.split(":")[0] for server in result["srvs"]] == ["127.0.9.21"]
-    assert handlers.config.viewer_base_url == result["url"] == f"http://{result['srvs'][0]}"
 
 
 def test_find_passes_over_a_device_that_does_not_speak_http(serve) -> None:
@@ -411,7 +402,7 @@ def test_fit_status_keeps_the_found_servers_beside_a_long_foreign_network_name()
               "srvs": [f"192.168.100.{host}:8080" for host in (201, 202, 203, 204)]}
     line = fit_status(status)
     assert len(line.encode()) <= STATUS_MAX_BYTES
-    # Fewer than two would read as "none found" or "using this one" on the page.
+    # An empty list would read as "no server found" on the page.
     assert len(json.loads(line)["srvs"]) >= 2
 
 

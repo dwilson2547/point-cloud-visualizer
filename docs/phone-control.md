@@ -24,12 +24,12 @@ the one that fetched it. The pcv server also serves the page at `/phone/`, but o
 **Releasing the page:** build `deploy/phone-page/Dockerfile` with `public/phone` as context from a clean clone,
 push `dwilson2547/pcv-edge-page:<version>`, bump the tag in `infra/cluster-config/pcv-edge-page/`.
 
-**Which server.** `viewer_base_url` in `/etc/pcv/edge.conf`, changed from the page's Server section or by Start:
-if the saved server does not answer, Start looks through the rig's own network (its /24, port 8080,
-`/healthz`) and switches if it finds exactly one. With several it asks for a choice on the page. A server on
-both cable and WiFi counts once, at its faster address (`instance` in `/healthz`). Lidar B goes to port 8081
-of the same machine if a pcv server answers there, otherwise to the same port as A. The server cannot be
-changed while a capture runs.
+**Which server.** `viewer_base_url` in `/etc/pcv/edge.conf`, changed only by picking one on the page (the
+user's decision, 2026-12-20: the rig never switches by itself). Find lists the pcv servers on the rig's own
+network (its /24, port 8080, `/healthz`), even if there is just one; other devices are left out. Start uses the
+picked server and refuses if it does not answer. A server on both cable and WiFi is listed once, at its
+faster address (`instance` in `/healthz`). Lidar B goes to port 8081 of the same machine if a pcv server
+answers there, otherwise to the same port as A. The server cannot be changed while a capture runs.
 
 **Install or update on the capture host:** `./edge/pcv-edge-ctl/install.sh [server-url]` from the repo
 checkout. It writes `/etc/pcv/edge.conf` once (NetworkManager, the WiFi interface it finds), and installs
