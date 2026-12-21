@@ -13,7 +13,7 @@ the capture host carries out what it asks.
 | Start / Stop capture (both lidars + IMU) | works: 69 s into the Wyse 5070, no lidar packet lost, with the rig's WiFi off for 12 s in the middle |
 | Connect rig to a network it knows, with or without retyping the password | works, 5 to 18 s |
 | Connect rig to a new network | ⚠ unverified on a second network (only one in range at home). A wrong password and a missing network were tried: the rig went back to the old one |
-| Find server | works, about 7 s |
+| Find server | works, about 10 s |
 | Shutdown | ⚠ unverified on the 3040: only the refusal without arming was tried |
 
 **Opening the page:** <https://pcv-edge.danwils.com>, a plain bookmark in Chrome. Web Bluetooth needs HTTPS.
