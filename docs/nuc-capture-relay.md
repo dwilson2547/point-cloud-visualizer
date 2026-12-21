@@ -2,7 +2,7 @@
 
 > **The rig's capture host is now the Wyse 3040** (`ssh 3040tc`, since 2026-12-17): its setup is in
 > [`wyse-3040-capture-host.md`](wyse-3040-capture-host.md). The capture commands below (§2–3) run
-> unchanged there.
+> there with the IMU flags that page gives: the serial port belongs to the phone control service.
 
 The walk-around-the-house capture host: the VLP-16 and the ESP32-S3-Zero IMU plug into the
 NUC's own ports, a thin forwarder runs there, and everything streams to the server on the

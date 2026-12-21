@@ -6,8 +6,12 @@ the ESP32-S3-Zero IMU and the buffer SSD plug into the 3040, and everything stre
 on the desktop over WiFi. The forwarder only relays raw packets (the server decodes them), so the
 Atom CPU carries no decoding.
 
-**Starting and stopping captures is identical to the NUC**: same repo path, same nvm setup, same
-device and mount paths, same flags. Use [`nuc-capture-relay.md`](nuc-capture-relay.md) §2–3 and
+**Captures start and stop from the phone** since 2026-12-20: [`phone-control.md`](phone-control.md).
+`pcv-edge-ctl.service` owns the IMU's serial port, so a manual capture must not open it.
+
+**By hand it is the same as on the NUC, except for the IMU**: same repo path, same nvm setup, same
+mount paths, but `--imu-port 8765` for the offset tool and `--imu-tcp 127.0.0.1:8765` for the forwarder
+instead of `--imu-serial /dev/ttyACM0`. Use [`nuc-capture-relay.md`](nuc-capture-relay.md) §2–3 and
 its gotchas as written; on the dual head that means two forwarders, sensor B on
 `--udp-port 2369 --udp-bind-address 192.168.2.100` ([`dual-vlp16-head.md`](dual-vlp16-head.md),
 "Capture setup").
@@ -108,10 +112,10 @@ resets the IMU over RST before every bring-up and starts over if no accel arrive
   (the ESP32's uptime ran on through an `rtcwake -m off` cycle), and its root hub cannot switch
   port power (`uhubctl` finds nothing).
 - Before a walk, check that the server line shows deskew near N/N within the first seconds. To
-  look at the port directly: `stty -F /dev/ttyACM0 raw -echo -ixon -ixoff; timeout 5 cat
+  look at the port directly, `sudo systemctl stop pcv-edge-ctl` first (start it again after), then: `stty -F /dev/ttyACM0 raw -echo -ixon -ixoff; timeout 5 cat
   /dev/ttyACM0 > imu.bin`, then decode with the firmware README's snippet. A `dropped` count that
   stays fixed is harmless: it counts the records that queued before anything opened the port.
-- To reflash the ESP32 from here: [`firmware/bno085_streamer/flash-from-host.sh`](../firmware/bno085_streamer/flash-from-host.sh)
+- To reflash the ESP32 from here, also with `pcv-edge-ctl` stopped: [`firmware/bno085_streamer/flash-from-host.sh`](../firmware/bno085_streamer/flash-from-host.sh)
   (Debian `esptool`, installed).
 
 ## Power (Kill-a-Watt at the wall, 2026-12-17)

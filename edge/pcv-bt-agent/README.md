@@ -1,5 +1,8 @@
 # pcv-bt-agent
 
+> Retired as a service. `edge/pcv-edge-ctl` still uses `handlers.py` and `status.py` from here; install
+> that with `edge/pcv-edge-ctl/install.sh`. The steps below are for the old BlueZ agent.
+
 BLE control plane for the pcv edge capture rig — see [`docs/phone-control.md`](../../docs/phone-control.md)
 for the architecture and phasing. The phone app pairs once and then controls
 the rig in the field: wifi network + password, capture start/stop, a

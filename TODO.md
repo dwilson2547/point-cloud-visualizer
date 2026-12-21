@@ -16,6 +16,13 @@
 - [ ] Pull the SSD while it is mounted (not only after a clean unmount) and check the mount stops
       and the copy restarts on replug.
 
+## Phone control (`docs/phone-control.md`)
+
+- [ ] Host the phone page over HTTPS, so it opens without the desktop and adb.
+- [ ] Join another network from the page (a phone hotspot is enough), and shut the rig down from it.
+- [ ] Stop and shutdown should keep a capture's buffered data when the server is away; the forwarder
+      deletes its spool on close.
+
 ## Server back-end on Wyse 5070s (`ssh 5070n1`, `docs/wyse-5070-server-node.md`)
 
 - [ ] Measure the whole server path on the 5070: install the server, replay a raw journal, and

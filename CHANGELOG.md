@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.9.22] — 2026-12-20
+
+### Phone control runs on the Wyse 3040
+
+- The phone page can start and stop a capture of both lidars with the IMU, and shows the rig's network,
+  session and buffer disk. `edge/pcv-edge-ctl/install.sh` sets it up on the capture host.
+- A capture started from the phone now gets IMU data. The control service and the forwarder were both
+  waiting for the other to connect.
+- The network name and address read correctly on NetworkManager hosts, and the scan no longer merges
+  neighbouring access points.
+- Long scan results and error messages reach the phone; the firmware used to drop them whole.
+- "Open stitch view" opens the running session.
+- Start says so when the pcv server cannot be reached.
+
+Details: `docs/phone-control.md`.
+
 ## [0.9.21] — 2026-12-17
 
 ### Merged dual replay: spins are paired by the lidars' own clocks

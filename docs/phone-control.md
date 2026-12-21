@@ -1,6 +1,46 @@
-# Phone control over BLE — plan
+# Phone control over BLE
 
-> **Status (2026-12-15, end of session): BLE moved to the ESP32 — one blocker left.**
+The phone page is [`public/phone/index.html`](../public/phone/index.html), titled "pcv edge", opened in
+**Chrome on Android**. It connects to the rig's ESP32 over Bluetooth (`pcv-edge`), and `pcv-edge-ctl` on
+the capture host carries out what it asks.
+
+## Current state (verified on the Wyse 3040 with the Galaxy S21 Ultra, 2026-12-20)
+
+| From the page | State |
+|---|---|
+| Connect, live status (network, address, capture, session, buffer disk, uptime) | works |
+| Scan networks | works; takes about 11 s on the 3040's USB WiFi |
+| Start / Stop capture (both lidars + IMU) | works: 58 s capture, 0 dropped, both sessions closed |
+| Connect rig to another network | ⚠ unverified: only the "no such network" answer was tried |
+| Shutdown | ⚠ unverified on the 3040: only the refusal without arming was tried |
+
+**Opening the page.** Web Bluetooth needs HTTPS or `localhost`, and nothing hosts the page over HTTPS
+yet. So the phone reaches the desktop through adb: serve `public/` (the pcv server does, or
+`python3 -m http.server 8090 --bind 127.0.0.1 -d public`), then with the phone on wireless debugging
+`adb reverse tcp:8080 tcp:<port>` and open `http://localhost:8080/phone/index.html`. If the page hangs
+while loading, the Windows portproxy on 8080 points at an old WSL address: adb connects to
+`127.0.0.1:8080`, which the portproxy answers. Fix the rule, or use another port as above.
+
+**Install or update on the capture host:** `./edge/pcv-edge-ctl/install.sh [server-url]` from the repo
+checkout. It writes `/etc/pcv/edge.conf` once (NetworkManager, the WiFi interface it finds), and installs
+`pcv-edge-ctl.service` (enabled) and `pcv-forwarder.service` (started only on request).
+
+**What Start does** (`edge/pcv-edge-ctl/pcv-capture.sh`): checks that the pcv server answers, measures the
+IMU offset, then runs one forwarder per lidar as `walk-<date>-<time>-a` and `-b`. The server has to be
+reachable at the start; after that an outage is buffered on the SSD.
+
+- **Stop while the server is unreachable loses the buffered part of the capture.** The forwarder deletes
+  its spool when it closes. Shutdown stops the capture the same way. Get the rig back on the network
+  and let it catch up first.
+- `pcv-edge-ctl` owns `/dev/ttyACM0`. Anything else that opens the port steals bytes from it: use
+  `--imu-port 8765` / `--imu-tcp 127.0.0.1:8765` for manual captures, and stop the service to flash.
+- Status lines are limited to 199 bytes by the firmware, which drops longer ones whole. `fit_status`
+  shortens them, so a long scan shows the strongest networks only.
+
+## History: how the link got here
+
+> **Status (2026-12-15, end of session): BLE moved to the ESP32 — one blocker left** (resolved the same
+> day: [`issues/2026_12_14_ble_phone_control_triage.md`](issues/2026_12_14_ble_phone_control_triage.md) §3).
 > The NUC's Intel 8260 was proven unable to accept LE connections as a
 > peripheral (`HCI_ERR_CONN_FAILED_ESTABLISHMENT` from two independent
 > centrals; scans fine, connects never — radio/driver, not code; BlueZ
@@ -10,7 +50,8 @@
 > relayed over USB CDC (`PCVEVT`/`PCVSTS` text lines interleaved with the
 > IMU record stream, never torn) to the edge daemon, which reuses the
 > agent's `handlers.py`/`status.py` verbatim and re-serves IMU records to
-> the forwarder over `--imu-tcp 127.0.0.1:8765`. **Verified working end to
+> the forwarder over `--imu-tcp 127.0.0.1:8765` (that never connected: both
+> sides listened; since 2026-12-20 the daemon dials the forwarder). **Verified working end to
 > end**: advert with service UUID in the ADV payload (the filtered picker
 > finds it), connect, pairing via numeric comparison (both sides showed
 > 138208), persistent encrypted bond (`le_encrypted:T`, `le_authenticated:T`,
