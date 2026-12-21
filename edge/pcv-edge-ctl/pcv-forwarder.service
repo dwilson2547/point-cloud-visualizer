@@ -1,0 +1,12 @@
+[Unit]
+Description=pcv capture: both lidars and the IMU (started from the phone page)
+After=network-online.target pcv-edge-ctl.service
+
+# Not enabled at boot on purpose: a capture starts when someone asks for one.
+[Service]
+Type=simple
+User=@USER@
+RuntimeDirectory=pcv-capture
+ExecStart=@REPO@/edge/pcv-edge-ctl/pcv-capture.sh
+# SIGTERM reaches the forwarders directly; each closes its session, then exits.
+TimeoutStopSec=15

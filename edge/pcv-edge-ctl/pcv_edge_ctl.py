@@ -3,10 +3,11 @@
 
 Owns the ESP32's USB CDC port and splits its two payloads:
 
-  - IMU records (kind 1-3, fixed 20 B — firmware/bno085_streamer) are
-    re-served to the forwarder over TCP (--imu-tcp), so the forwarder no
-    longer opens /dev/ttyACM0 itself. The wire bytes are unchanged, so the
-    forwarder's existing resync logic is untouched.
+  - IMU records (kind 1-3, fixed 20 B — firmware/bno085_streamer) go to the
+    forwarder over TCP: this daemon dials --imu-connect, where the forwarder
+    listens (--imu-tcp 127.0.0.1:8765), so the forwarder no longer opens
+    /dev/ttyACM0 itself. The wire bytes are unchanged, so the forwarder's
+    existing resync logic is untouched.
   - "PCVEVT {json}" text lines carry phone commands relayed from the ESP32's
     BLE GATT server (the BlueZ agent's replacement — the NUC's Intel 8260
     could not accept LE connections). Commands dispatch through the SAME
@@ -43,7 +44,6 @@ LINE_PREFIX = b"PCVEVT "
 STATUS_PREFIX = "PCVSTS "
 STATUS_PERIOD_S = 1.0
 COMMAND_QUEUE_MAX = 4
-IMU_CLIENT_QUEUE_MAX_BYTES = 4 * 1024 * 1024
 
 
 def log(message: str) -> None:
@@ -54,8 +54,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="/etc/pcv/edge.conf")
     parser.add_argument("--port", default="/dev/ttyACM0")
-    parser.add_argument("--imu-listen", default="127.0.0.1:8765",
-                        help="host:port the forwarder dials with --imu-tcp")
+    parser.add_argument("--imu-connect", default="127.0.0.1:8765",
+                        help="host:port the forwarder listens on with --imu-tcp")
     parser.add_argument("--agent-path", default="/opt/pcv-bt-agent",
                         help="where the reusable handlers/status modules live")
     args = parser.parse_args()
@@ -63,7 +63,8 @@ def main() -> None:
     # Reuse the agent's transport-agnostic core (deliberately BlueZ-free).
     sys.path.insert(0, args.agent_path)
     from pcv_bt_agent.handlers import CommandError, Handlers  # noqa: E402
-    from pcv_bt_agent.status import AgentConfig, build_status  # noqa: E402
+    from pcv_bt_agent.status import (  # noqa: E402
+        AgentConfig, build_status, fit_status, read_session_id)
 
     config = AgentConfig.load(Path(args.config))
     state = Handlers(config)
@@ -80,61 +81,49 @@ def main() -> None:
     serial_write_lock = threading.Lock()
 
     def send_status(override: dict | None = None) -> None:
-        payload = json.loads(build_status(config, state, None).decode())
+        payload = json.loads(build_status(
+            config, state, read_session_id(config.session_file)).decode())
         if override:
             payload.update(override)
-        line = STATUS_PREFIX + json.dumps(payload, separators=(",", ":")) + "\n"
+        line = STATUS_PREFIX + fit_status(payload) + "\n"
         with serial_write_lock:
             try:
                 os.write(serial_fd, line.encode())
             except OSError as error:
                 log(f"serial write failed: {error}")
 
-    # ---- IMU re-serve: one TCP client (the forwarder), bounded queue ----
-    listener_host, _, listener_port = args.imu_listen.rpartition(":")
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((listener_host or "127.0.0.1", int(listener_port)))
-    listener.listen(1)
-    log(f"imu re-serve listening on {args.imu_listen}")
-
-    imu_lock = threading.Lock()
+    # ---- IMU feed: dial whoever is listening (the deskew tool, then the
+    # forwarder: both open a listener for --imu-tcp / --imu-port). Records are
+    # dropped while nobody listens: old ones are no use to a new capture ----
+    imu_host, _, imu_port = args.imu_connect.rpartition(":")
+    imu_address = (imu_host or "127.0.0.1", int(imu_port))
     imu_client: socket.socket | None = None
-    imu_backlog = bytearray()
-    imu_dropped = 0
 
-    def accept_imu_clients() -> None:
+    def dial_imu() -> None:
         nonlocal imu_client
         while True:
-            client, _ = listener.accept()
-            with imu_lock:
-                if imu_client is not None:
-                    client.close()  # one forwarder at a time
-                    continue
-                imu_client = client
-                backlog = bytes(imu_backlog)  # replay what arrived before it dialed
-                imu_backlog.clear()
-            client.sendall(backlog)
-            log("imu client connected (forwarder)")
+            if imu_client is None:
+                try:
+                    client = socket.create_connection(imu_address, timeout=1.0)
+                    log(f"imu feed connected to {args.imu_connect}")
+                    imu_client = client  # last: the reader sends as soon as it is set
+                except OSError:
+                    pass  # no capture running
+            time.sleep(0.5)
 
-    threading.Thread(target=accept_imu_clients, daemon=True).start()
+    threading.Thread(target=dial_imu, daemon=True).start()
 
     def forward_imu(record: bytes) -> None:
-        nonlocal imu_client, imu_dropped
-        with imu_lock:
-            if imu_client is None:
-                if len(imu_backlog) + len(record) <= IMU_CLIENT_QUEUE_MAX_BYTES:
-                    imu_backlog.extend(record)
-                else:
-                    imu_dropped += 1
-                    del imu_backlog[:len(record)]  # oldest out, newest in
-                return
-            try:
-                imu_client.sendall(record)
-            except OSError:
-                log("imu client disconnected")
-                imu_client.close()
-                imu_client = None
+        nonlocal imu_client
+        client = imu_client
+        if client is None:
+            return
+        try:
+            client.sendall(record)
+        except OSError:  # includes a listener that stopped reading for 1 s
+            log("imu feed disconnected")
+            client.close()
+            imu_client = None
 
     # ---- Command dispatch: a worker thread, so netplan apply (up to 60 s)
     # never blocks the IMU/serial reader ----
@@ -196,8 +185,9 @@ def main() -> None:
     while True:
         for _key, _mask in selector.select(timeout=0.5):
             chunk = os.read(serial_fd, 65536)
-            if chunk:
-                buf.extend(chunk)
+            if not chunk:  # hung up: the ESP32 was unplugged or reset
+                sys.exit("serial port gone")  # systemd restarts us onto the new one
+            buf.extend(chunk)
         if not buf:
             continue
 

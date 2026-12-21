@@ -11,8 +11,10 @@ rig down: the arm is announced in status ("shdn":1) and expires after 15 s.
 
 from __future__ import annotations
 
+import re
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 # Ops the agent understands; anything else is an unknown-op error surfaced to
@@ -87,7 +89,7 @@ class NetplanBackend:
 
 
 class NetworkManagerBackend:
-    """WiFi via nmcli (the thin client will run NetworkManager)."""
+    """WiFi via nmcli (the Wyse 3040 runs NetworkManager)."""
 
     def __init__(self, interface: str = "wlan0"):
         self.interface = interface
@@ -96,26 +98,32 @@ class NetworkManagerBackend:
         return _parse_iw_scan(_run(["iw", "dev", self.interface, "scan"]))
 
     def set_wifi(self, ssid: str, psk: str) -> None:
-        _run(["nmcli", "dev", "wifi", "connect", ssid, "password", psk], timeout=60.0)
+        _run(
+            ["nmcli", "dev", "wifi", "connect", ssid, "password", psk, "ifname", self.interface],
+            timeout=60.0,
+        )
 
     def wifi_state(self) -> dict:
         try:
-            ssid = _run(
-                ["nmcli", "-t", "-f", "GENERAL.CONNECTION", "dev", "show", self.interface],
+            # -g prints bare values, one line per field (-t -f would prefix each
+            # with its name: "GENERAL.CONNECTION:HomeNet").
+            lines = _run(
+                ["nmcli", "-e", "no", "-g", "GENERAL.CONNECTION,IP4.ADDRESS",
+                 "dev", "show", self.interface],
                 timeout=10.0,
-            ).strip()
-            ip = _run(
-                ["nmcli", "-t", "-f", "IP4.ADDRESS", "dev", "show", self.interface],
-                timeout=10.0,
-            ).strip().split("/")[0]
+            ).splitlines()
         except CommandError:
             return {"wifi": None, "ip": None}
+        ssid = lines[0].strip() if lines else ""
+        ip = lines[1].split("/")[0].strip() if len(lines) > 1 else ""
         return {"wifi": None if ssid in ("", "--") else ssid, "ip": ip or None}
 
 
 def _parse_iw_scan(raw: str) -> list[dict]:
     ssids: list[dict] = []
-    for block in raw.split("\tBSS "):
+    # Each access point starts with "BSS <mac>" in column 0. The indented
+    # "BSS Load:" inside an entry is not a boundary, and not every AP sends it.
+    for block in re.split(r"^BSS ", raw, flags=re.MULTILINE):
         lines = block.splitlines()
         if not lines or not lines[0].strip():
             continue
@@ -138,6 +146,17 @@ def _parse_iw_scan(raw: str) -> list[dict]:
             seen.add(entry["ssid"])
             ordered.append(entry)
     return ordered
+
+
+def _require_server(base_url: str) -> None:
+    """The forwarders exit if the server is away when a capture starts, so say so
+    here: the phone would otherwise show "recording" and then "stopped"."""
+    if not base_url:
+        return
+    try:
+        urllib.request.urlopen(f"{base_url.rstrip('/')}/sessions", timeout=4.0).close()
+    except (OSError, ValueError) as error:
+        raise CommandError("capture not started: pcv server unreachable") from error
 
 
 class Handlers:
@@ -171,6 +190,7 @@ class Handlers:
             state = self.wifi.wifi_state()
             return state, f"wifi_set: joined {ssid!r}"
         if op == "capture_start":
+            _require_server(self.config.viewer_base_url)
             _run(["systemctl", "start", self.config.forwarder_unit])
             return {"cap": 1}, "capture_start"
         if op == "capture_stop":

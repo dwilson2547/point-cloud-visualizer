@@ -1,6 +1,5 @@
 [Unit]
-Description=pcv edge control daemon (ESP32 CDC: IMU re-serve + phone BLE relay)
-After=bluetooth.service
+Description=pcv edge control daemon (ESP32 CDC: IMU feed + phone BLE relay)
 StartLimitIntervalSec=0
 
 [Service]
@@ -8,7 +7,7 @@ Type=simple
 ExecStart=/usr/bin/python3 /opt/pcv-edge-ctl/pcv_edge_ctl.py --config /etc/pcv/edge.conf --port /dev/ttyACM0
 Restart=always
 RestartSec=2
-# Runs as root: handlers reach netplan, systemctl and shutdown(8).
+# Runs as root: handlers reach nmcli or netplan, systemctl and shutdown(8).
 
 [Install]
 WantedBy=multi-user.target
