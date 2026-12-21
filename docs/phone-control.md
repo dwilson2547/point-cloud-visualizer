@@ -10,28 +10,38 @@ the capture host carries out what it asks.
 |---|---|
 | Connect, live status (network, address, capture, session, buffer disk, uptime) | works |
 | Scan networks | works; takes about 11 s on the 3040's USB WiFi |
-| Start / Stop capture (both lidars + IMU) | works: 58 s capture, 0 dropped, both sessions closed |
-| Connect rig to another network | ⚠ unverified: only the "no such network" answer was tried |
+| Start / Stop capture (both lidars + IMU) | works: 69 s into the Wyse 5070, no lidar packet lost, with the rig's WiFi off for 12 s in the middle |
+| Connect rig to a network it knows, with or without retyping the password | works, 5 to 18 s |
+| Connect rig to a new network | ⚠ unverified on a second network (only one in range at home). A wrong password and a missing network were tried: the rig went back to the old one |
+| Find server | works, about 7 s |
 | Shutdown | ⚠ unverified on the 3040: only the refusal without arming was tried |
 
-**Opening the page.** Web Bluetooth needs HTTPS or `localhost`, and nothing hosts the page over HTTPS
-yet. So the phone reaches the desktop through adb: serve `public/` (the pcv server does, or
-`python3 -m http.server 8090 --bind 127.0.0.1 -d public`), then with the phone on wireless debugging
-`adb reverse tcp:8080 tcp:<port>` and open `http://localhost:8080/phone/index.html`. If the page hangs
-while loading, the Windows portproxy on 8080 points at an old WSL address: adb connects to
-`127.0.0.1:8080`, which the portproxy answers. Fix the rule, or use another port as above.
+**Opening the page:** <https://pcv-edge.danwils.com>, a plain bookmark in Chrome. Web Bluetooth needs HTTPS.
+The page keeps a copy on the phone (`public/phone/sw.js`), so it also opens without internet once it has been
+opened with it; ⚠ checked in a desktop browser, not yet on the phone. A new version shows on the load after
+the one that fetched it. The pcv server also serves the page at `/phone/`, but only `localhost` works there.
+
+**Releasing the page:** build `deploy/phone-page/Dockerfile` with `public/phone` as context from a clean clone,
+push `dwilson2547/pcv-edge-page:<version>`, bump the tag in `infra/cluster-config/pcv-edge-page/`.
+
+**Which server.** `viewer_base_url` in `/etc/pcv/edge.conf`, changed from the page's Server section or by Start:
+if the saved server does not answer, Start looks through the rig's own network (its /24, port 8080,
+`/healthz`) and switches if it finds exactly one. With several it asks for a choice on the page. A server on
+both cable and WiFi counts once, at its faster address (`instance` in `/healthz`). Lidar B goes to port 8081
+of the same machine if a pcv server answers there, otherwise to the same port as A.
 
 **Install or update on the capture host:** `./edge/pcv-edge-ctl/install.sh [server-url]` from the repo
 checkout. It writes `/etc/pcv/edge.conf` once (NetworkManager, the WiFi interface it finds), and installs
 `pcv-edge-ctl.service` (enabled) and `pcv-forwarder.service` (started only on request).
 
-**What Start does** (`edge/pcv-edge-ctl/pcv-capture.sh`): checks that the pcv server answers, measures the
-IMU offset, then runs one forwarder per lidar as `walk-<date>-<time>-a` and `-b`. The server has to be
-reachable at the start; after that an outage is buffered on the SSD.
+**What Start does** (`edge/pcv-edge-ctl/pcv-capture.sh`), about 15 s: finds the server, measures the IMU
+offset, then runs one forwarder per lidar as `walk-<date>-<time>-a` and `-b`.
 
-- **Stop while the server is unreachable loses the buffered part of the capture.** The forwarder deletes
-  its spool when it closes. Shutdown stops the capture the same way. Get the rig back on the network
-  and let it catch up first.
+- **Stop or Shutdown out of range loses what has not been sent yet.** Go back into range and wait about
+  half a minute first. After the 12 s dropout above, data arrived again 27 s after it had stopped.
+- **A dropout is held in memory, not on the SSD, for as long as the connection counts as open.** The spool
+  stayed empty during that dropout. It starts only when the connection is reported closed, which Linux can
+  take about 15 minutes to do. ⚠ Longer dropouts are untested on the 3040 (1.9 GB RAM).
 - `pcv-edge-ctl` owns `/dev/ttyACM0`. Anything else that opens the port steals bytes from it: use
   `--imu-port 8765` / `--imu-tcp 127.0.0.1:8765` for manual captures, and stop the service to flash.
 - Status lines are limited to 199 bytes by the firmware, which drops longer ones whole. `fit_status`

@@ -27,11 +27,16 @@ Install facts for the box itself (BIOS, GRUB, shutdown) are in the workspace not
 
 | Port (which USB 2.0 port is which is not recorded) | Device | Config |
 |---|---|---|
-| onboard GbE `enp1s0` | sensor a (VLP-16 Lite-A 11506214213574) | NM profile `lidar-a`: `192.168.1.100/24`, never-default, no IPv6 |
-| USB 2.0, `enxa0cec812adfa` (RTL8152, the NUC's adapter) | sensor b (VLP-16 Lite-A 11506214240286) | NM profile `lidar-b`: `192.168.2.100/24`, never-default, no IPv6 |
+| onboard GbE `enp1s0` | sensor a (VLP-16 Lite-A 11506214213574) | NM profile `lidar-a`: `192.168.1.100/32` with a route to `192.168.1.201` only, never-default, no IPv6 |
+| USB 2.0, `enxa0cec812adfa` (RTL8152, the NUC's adapter) | sensor b (VLP-16 Lite-A 11506214240286) | NM profile `lidar-b`: `192.168.2.100/32` with a route to `192.168.2.201` only, never-default, no IPv6 |
 | USB 2.0 | ESP32-S3-Zero IMU streamer | `/dev/ttyACM0`, user in `dialout` |
 | front USB 3.0 (blue) | buffer SSD (OWC USB-SATA, ext4, label `pcv-buffer`) | fstab `LABEL=pcv-buffer /mnt/pcv-buffer ext4 defaults,noatime,nofail 0 2` |
 | USB 2.0 | Linksys WUSB6300 V2 WiFi (`rtw_8822bu`) | NM, the only default route; 5 GHz on the home LAN |
+
+**Why /32 (2026-12-20):** as /24 the lidar ports claimed all of 192.168.1.x and 192.168.2.x, so on a WiFi
+network using either range the rig looked for the server on a lidar port. `/etc/sysctl.d/98-pcv-lidar-arp.conf`
+also stops it answering on WiFi for the two lidar-port addresses. Still taken: a server at exactly
+`192.168.1.100`, `.1.201`, `.2.100` or `.2.201` cannot be reached.
 
 **The M.2 (key E) slot takes SDIO Wi-Fi only, so the WiFi stays on the USB dongle.** Tried
 2026-12-18: an Intel 9260NGW with antennas fitted was not seen at all. `lspci` shows the one PCIe

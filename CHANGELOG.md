@@ -13,6 +13,11 @@
 - Long scan results and error messages reach the phone; the firmware used to drop them whole.
 - "Open stitch view" opens the running session.
 - Start says so when the pcv server cannot be reached.
+- The page is at <https://pcv-edge.danwils.com> and keeps a copy on the phone for use without internet.
+- The rig can be moved between WiFi networks. Joining one it already knew failed with "key-mgmt: property is
+  missing". After a wrong password it returns to the network it was on.
+- The rig finds the pcv server on whatever network it is on, and the page can set it by hand.
+- Lidar B records to a second server process on port 8081 when there is one.
 
 Details: `docs/phone-control.md`.
 

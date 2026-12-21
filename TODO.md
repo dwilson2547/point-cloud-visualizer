@@ -18,10 +18,11 @@
 
 ## Phone control (`docs/phone-control.md`)
 
-- [ ] Host the phone page over HTTPS, so it opens without the desktop and adb.
-- [ ] Join another network from the page (a phone hotspot is enough), and shut the rig down from it.
-- [ ] Stop and shutdown should keep a capture's buffered data when the server is away; the forwarder
-      deletes its spool on close.
+- [ ] Join a second network from the page, open the page with the phone offline, and shut the rig down from it.
+- [ ] Keep a capture safe when the server is out of reach. Stop and shutdown drop what is not sent (the
+      forwarder deletes its spool on close), and a dropout is held in memory until the connection is
+      reported closed, not on the SSD. Send new frames to the spool once the socket backs up, keep the spool
+      on Stop, and deliver it later. Then test a dropout of several minutes.
 
 ## Server back-end on Wyse 5070s (`ssh 5070n1`, `docs/wyse-5070-server-node.md`)
 
