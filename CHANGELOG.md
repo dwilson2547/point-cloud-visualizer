@@ -16,6 +16,13 @@
 
 Details: `docs/phone-control.md`.
 
+### Server on the Wyse 5070
+
+- `deploy/pcv-server@.service` runs one server process per lidar at boot, on ports 8080 and 8081.
+- The compiled server (`npm start`) serves the viewer and the phone page. It answered 404 for both.
+- Measured with recorded walks: every packet is recorded, but the live map falls behind on a house-sized
+  walk. Numbers in `docs/wyse-5070-server-node.md`.
+
 ## [0.9.21] — 2026-12-17
 
 ### Merged dual replay: spins are paired by the lidars' own clocks

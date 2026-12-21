@@ -1,8 +1,8 @@
 # Wyse 5070 server node (`ssh 5070n1`)
 
 First of the Wyse 5070s planned to run the server back-end as a small cluster (the user's plan,
-2026-12-18); the 3040 stays a capture forwarder (`docs/wyse-3040-capture-host.md`). Nothing of the
-server is installed on it yet.
+2026-12-18); the 3040 stays a capture forwarder (`docs/wyse-3040-capture-host.md`). Since 2026-12-20 it
+runs two server processes at boot, and is the capture server for use away from home.
 
 ## Host (verified 2026-12-20)
 
@@ -73,5 +73,54 @@ Same journal and settings as the 3040 measurement (`vlp16-batterywalk3-2026-12-1
 
 On the server the Python decode is not in the path: Node decodes the packets and sends xyz points to
 the per-session Python worker (`src/odom-worker.ts` → `pcv_kiss_icp/odom_worker.py`). KISS-ICP takes
-about an eighth of a 5070 core per lidar (12–13 ms of every 93 ms). ⬜ Not measured: Node's decode,
-ingest and journal writing on this CPU, which together decide how many sessions one 5070 carries.
+about an eighth of a 5070 core per lidar (12–13 ms of every 93 ms) in this bench. In the server, with the IMU
+path and a larger map, the worker used 43–48 % of a core on the same walk (below).
+
+## Two server processes (installed 2026-12-20)
+
+| | |
+|---|---|
+| Services | `pcv-server@8080` (sensor A) and `pcv-server@8081` (sensor B), enabled at boot; unit `deploy/pcv-server@.service`, copied to `/etc/systemd/system/` |
+| Code | clone at `~/workspace/tools/point-cloud-visualizer`, Node 24.24.0 via nvm, compiled build (`dist/`), KISS-ICP venv in `clients/kiss-icp/.venv` |
+| Data | `~/pcv-live/8080` and `~/pcv-live/8081`, one folder per process |
+| Name | `5070n1.local` through `avahi-daemon`, announced on the cable and the Wi-Fi; resolved from Windows with both up |
+| Recordings to date | `~/pcv-data/data` (78,310 files, checksums verified) and `~/pcv-data/data.zip`; not served by the two processes |
+
+Reboot test: both ports answered 40 s after the restart command, no failed units.
+
+**Update:** `git pull && npm run build` in the clone (Node is only on nvm's path), then `sudo systemctl
+restart pcv-server@8080 pcv-server@8081`. Copy the unit again if it changed.
+
+**Another Wi-Fi network:** add it under `access-points:` in `/etc/netplan/60-wifi.yaml`, next to the
+existing one, then `sudo netplan try`. Checked with `netplan generate` on a copy; not yet joined.
+
+## Whole server path (measured 2026-12-20)
+
+Recorded journals sent from the desktop over the cable at 1x, each packet at its recorded time. Lag =
+last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main thread, % of a core.
+
+| Run | Server | Main | Lag p50, first → last quarter | Spins dropped from the map |
+|---|---|---|---|---|
+| `dual-room-walk2` a, 20 s | one process, defaults | 63 % | 0.19 → 0.42 s | 0 |
+| `dual-room-walk2` a+b, 20 s, viewer on a | one process, defaults | 81 % | 3.5 → 15 s | 24 |
+| `dual-room-walk2` a+b, 20 s | a process each, defaults | 68 / 65 % | 0.36 → 0.59, 0.31 → 0.20 s | 0 |
+| `dual-room-walk2` a+b, 180 s, viewer on each | a process each, defaults | 72 / 74 % | 1.7 → 27, 0.6 → 4.6 s | 245 / 0 |
+| `batterywalk3` (IMU), 60 s, viewer | one process, defaults, profiler on | 71 % | 1.3 → 18 s | 66 |
+| `batterywalk3` (IMU), 40 s, viewer | one process, defaults | 71 % | 0.9 → 8.2 s | 0 |
+| `batterywalk3` (IMU), 40 s, viewer | one process, unit's settings | 71 % | 0.6 → 2.8 s | 0 |
+| `batterywalk3` (IMU) + `dual-room-walk2` b, 40 s, viewer on each | the two services | 69 / 67 % | 1.2 → 5.9, 0.45 → 0.38 s | 0 |
+
+- **The live map does not keep up on a house-sized walk, even with one lidar per process.** The lag grows
+  with the map; past 100 queued spins the server drops spins from the live map.
+- **The recording is unaffected.** In the two runs checked (two lidars in one process, about 12 s behind; and
+  the two services), all four `.raw` journals held every frame sent, byte for byte. The map can be re-made with
+  `scripts/replay-raw-capture.ts`.
+- **One process cannot take two lidars:** a spin costs about 60 ms of the main thread (decode, encode,
+  fusion, map saves), and two lidars bring about 21 spins/s.
+- **Hypothesis for the rest:** `RawCapture.publishSpin` waits for the odometry worker and then does the map
+  work, one spin at a time, so the two times add up (roughly 45 + 55 ms against a budget of ~95 ms) while
+  neither process is full. For: both are under 100 % while the queue grows. Check: let the worker take the
+  next spin while the last one is being fused, and replay `batterywalk3` again.
+- `MAX_DIRTY_CHUNKS` and `FLUSH_POINT_THRESHOLD` alone did not rescue two lidars in one process. The SSD
+  takes 5 ms per 370 KB write + fsync.
+- ⬜ Not measured: over Wi-Fi, a whole walk with the unit's settings, the NUC as the server.
