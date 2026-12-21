@@ -134,13 +134,15 @@ class NetworkManagerBackend:
             raise CommandError("could not save the network")
         try:
             self._activate(match[1])
-        except CommandError:
+        except CommandError as error:
             _run(["nmcli", "con", "delete", "uuid", match[1]])
             if previous:
                 try:
                     self._activate(previous)
                 except CommandError:
                     pass  # NetworkManager keeps trying the saved networks by itself
+            if "Secrets were required" in str(error):
+                raise CommandError(f"wrong password for {ssid}") from error
             raise
         for uuid in saved:
             _run(["nmcli", "con", "delete", "uuid", uuid])
@@ -278,7 +280,7 @@ class Handlers:
             psk = str(payload.get("psk", ""))
             self.wifi.set_wifi(ssid, psk)
             state = self.wifi.wifi_state()
-            return state, f"wifi_set: joined {ssid!r}"
+            return {**state, "joined": 1}, f"wifi_set: joined {ssid!r}"
         if op == "server_find":
             return self._find_server()
         if op == "server_set":

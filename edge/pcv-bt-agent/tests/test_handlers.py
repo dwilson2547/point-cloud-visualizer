@@ -229,7 +229,7 @@ def test_wifi_set_replaces_the_saved_profile_of_a_known_network() -> None:
 def test_wifi_set_with_a_wrong_password_goes_back_to_the_old_network() -> None:
     nmcli = FakeNmcli({"old": "Home Net"}, active="old", joins=False)
     with patch("pcv_bt_agent.handlers._run", side_effect=nmcli):
-        with pytest.raises(CommandError, match="Secrets"):
+        with pytest.raises(CommandError, match="wrong password for Home Net"):
             NetworkManagerBackend("wlx0").set_wifi("Home Net", "wrongwrong")
     assert nmcli.saved == {"old": "Home Net"} and nmcli.active == "old"
 
