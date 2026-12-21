@@ -18,7 +18,7 @@
 
 ## Phone control (`docs/phone-control.md`)
 
-- [ ] Join a second network from the page, open the page with the phone offline, and shut the rig down from it.
+- [ ] Join a second network from the page, and open the page with the phone offline.
 - [ ] Keep a capture safe when the server is out of reach. Stop and shutdown drop what is not sent (the
       forwarder deletes its spool on close), and a dropout is held in memory until the connection is
       reported closed, not on the SSD. Send new frames to the spool once the socket backs up, keep the spool
@@ -32,6 +32,12 @@
       last one is fused. The one-minute house walk that ended 18 s behind now stays about half a second behind.
 - [ ] Live map lag after 2 to 3 minutes: the viewer's map tile refresh (`refreshLiveBases`) grows with the map.
       Replay `walk-2026-12-20-221715` a+b for its full 262 s with a viewer on each; numbers in the 5070 doc.
+- [ ] Storage: a cleaner for finished captures (user's idea, 2026-12-20: keep the finished scene, wipe or archive the
+      rest; not decided). Measured on `walk-2026-12-20-221715`, both lidars, 262 s, GB per hour: batch logs (`.log`)
+      28.4, raw 6.8, map chunks 3.4. The logs can go once the final map is made: a replay of the raw rebuilds them, but
+      alignment reads them, so not before. Raw, tested on 49 MB of B: `xz -6` leaves 43%; with azimuth, distance and
+      reflectivity stored separately and distances as differences per laser, 28% (gzip 32%). Try the raw of a whole
+      session and one replay from the archive before anything is deleted.
 - [ ] Live map gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
 - [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
       D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power
