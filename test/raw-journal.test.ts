@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { connect, messagesOf, reservePort, startServer, stopServer } from './helpers.js';
-import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
+import { JournalTail, RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
 import { replayRawCapture } from '../scripts/replay-raw-capture.js';
 import { IMU_RECORD_BYTES, RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET } from '../src/protocol.js';
 import { encodeImuRecord, IMU_KIND_ACCEL } from '../src/imu-log.js';
@@ -190,4 +190,80 @@ test('RawJournalWriter refuses to reopen a journal with a different capture conf
   // The journal is untouched by the refused reopen.
   assert.equal(readRawJournal(journalPath).frames.length, 1);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Following a journal while it is written (src/live-join.ts).
+function journalFile(t: { after(fn: () => void): void }): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-tail-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return path.join(dir, 'walk.raw');
+}
+const payloads = (frames: { payload: Buffer }[]): string[] => frames.map((f) => f.payload.toString());
+
+test('following a journal gives every frame once, whole, however it arrives', (t) => {
+  const file = journalFile(t);
+  const written = Array.from({ length: 40 }, (_, i) => `frame ${i} ${'x'.repeat(i * 7)}`);
+  const whole = `${file}.whole`;
+  const writer = new RawJournalWriter(whole, { create_raw_capture: { sensor: 'x' }, tagged: true });
+  written.forEach((text, i) => writer.writeFrame(Buffer.from(text), 1_000 + i));
+  writer.close();
+  const bytes = fs.readFileSync(whole);
+
+  assert.throws(() => new JournalTail(file)); // not there yet
+  fs.writeFileSync(file, bytes.subarray(0, 30));
+  assert.throws(() => new JournalTail(file), /truncated header/);
+  const headerEnd = bytes.length - written.reduce((n, text) => n + 24 + text.length, 0);
+  fs.writeFileSync(file, bytes.subarray(0, headerEnd));
+  const tail = new JournalTail(file);
+  t.after(() => tail.close());
+  assert.deepEqual(tail.header, { create_raw_capture: { sensor: 'x' }, tagged: true });
+  const got: { payload: Buffer; wallUs: number }[] = [];
+  for (let at = headerEnd; at < bytes.length; at += 37) {
+    fs.appendFileSync(file, bytes.subarray(at, Math.min(at + 37, bytes.length)));
+    got.push(...tail.read(100));
+  }
+  for (let more = tail.read(100); more.length > 0; more = tail.read(100)) got.push(...more);
+  assert.deepEqual(payloads(got), written);
+  assert.deepEqual(got.map((f) => f.wallUs), written.map((_, i) => 1_000 + i));
+  assert.equal(tail.discardedBytes, 0);
+  assert.equal(tail.unreadBytes, 0);
+});
+
+test('following a journal goes on behind a record that a crash cut short', (t) => {
+  const file = journalFile(t);
+  const header = { create_raw_capture: {}, tagged: false };
+  const first = new RawJournalWriter(file, header);
+  first.writeFrame(Buffer.from('one'), 1);
+  first.writeFrame(Buffer.from('cut short here'), 2);
+  first.close();
+  fs.truncateSync(file, fs.statSync(file).size - 5);
+  const tail = new JournalTail(file);
+  t.after(() => tail.close());
+  assert.deepEqual(payloads(tail.read(1_000)), ['one']);
+  assert.deepEqual(tail.read(1_000), []); // may still be completed
+  const second = new RawJournalWriter(file, header); // the server is back
+  second.writeFrame(Buffer.from('two'), 3);
+  second.writeFrame(Buffer.from('three'), 4);
+  second.close();
+  const got: string[] = [];
+  for (let i = 0; i < 3; i += 1) got.push(...payloads(tail.read(1_000)));
+  assert.deepEqual(got, ['two', 'three']);
+  assert.ok(tail.discardedBytes > 0);
+});
+
+test('following a journal from its end skips what was there, also half a record', (t) => {
+  const file = journalFile(t);
+  const writer = new RawJournalWriter(file, { create_raw_capture: {}, tagged: false });
+  writer.writeFrame(Buffer.from('old'), 1);
+  const cut = fs.statSync(file).size + 10;
+  writer.writeFrame(Buffer.from('being written'), 2);
+  const rest = fs.readFileSync(file).subarray(cut);
+  fs.truncateSync(file, cut);
+  const tail = new JournalTail(file, { fromEnd: true });
+  t.after(() => tail.close());
+  fs.appendFileSync(file, rest);
+  writer.writeFrame(Buffer.from('new'), 3);
+  writer.close();
+  assert.deepEqual(payloads(tail.read(1_000)), ['new']);
+  assert.equal(tail.discardedBytes, 0); // nothing was lost
 });

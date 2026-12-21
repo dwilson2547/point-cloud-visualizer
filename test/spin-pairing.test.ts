@@ -3,14 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 
-import {
-  collectSpins,
-  lidarClockOffset,
-  mergePair,
-  pairSpins,
-  type SpinPair,
-  type TimedSpin,
-} from '../scripts/replay-merged-dual.js';
+import { collectSpins, lidarClockOffset, pairSpins } from '../scripts/replay-merged-dual.js';
+import { mergePair, type SpinPair, type TimedSpin } from '../src/dual-head-join.js';
 import { NOMINAL_DUAL_HEAD_AB, extrinsicMatrix } from '../src/dual-head-extrinsics.js';
 import { readRawJournal } from '../src/raw-journal.js';
 

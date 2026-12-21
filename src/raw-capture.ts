@@ -35,6 +35,7 @@ const DEFAULT_MINIMUM_POINTS = 1_000;
 // never lost a frame. 100 spins (~30 MB worst case) rides out any hold burst.
 const MAX_QUEUED_SPINS = process.env.MAX_QUEUED_SPINS ? Number(process.env.MAX_QUEUED_SPINS) : 100;
 const IMU_HEALTH_INTERVAL_MS = 10_000;
+const RECORDING_TELL_MS = 5_000;
 const SEQ_MODULUS = 0x1_0000;
 const SEQ_GAP_CEILING = 0x8000; // a "gap" larger than this is a wrap artifact, not a drop
 // Gyro records covering a spin's tail arrive AFTER the packets that completed the
@@ -58,13 +59,16 @@ export interface RawCaptureHooks {
   // The accepted-batch path shared with publisher batches (log + fuse + fan-out +
   // point_batch_ack on this connection).
   acceptBatch(header: PointBatchHeaderMessage, payload: Buffer): void;
+  // Called now and then while a capture that is only recorded receives data: it has no
+  // batches to show that it is alive.
+  recording(): void;
   // Fatal problem on this connection (worker death, payload construction failure).
   fail(message: string): void;
 }
 
 export class RawCapture {
   private readonly assembler: SpinAssembler;
-  private readonly worker: OdomWorker;
+  private readonly worker: OdomWorker | null;
   private readonly sessionId: string;
   private readonly publisherId: string;
   private readonly hooks: RawCaptureHooks;
@@ -77,6 +81,7 @@ export class RawCapture {
   private readonly imuLog: ImuLogWriter | null;
   private imuLastSeq: number | null = null;
   private imuLastHealthMs = 0;
+  private recordingToldMs = 0;
   private imuLastWallMs = 0; // wall time of the last IMU payload (drives the deskew hold)
   malformedPackets = 0;
   malformedFrames = 0;
@@ -93,7 +98,8 @@ export class RawCapture {
     lastSequence: number;
     calibration: LaserCalibration[];
     minimumPoints: number;
-    worker: OdomWorker;
+    // null: only record (journal and IMU log); no spins, no odometry, no map.
+    worker: OdomWorker | null;
     hooks: RawCaptureHooks;
     // When set, binary frames are tagged envelopes and IMU records go to this
     // sidecar (the server passes chunkStore.sessionImuLogPath(sessionId)).
@@ -112,7 +118,7 @@ export class RawCapture {
     this.worker = options.worker;
     this.imuLog = options.imuLogPath ? new ImuLogWriter(options.imuLogPath) : null;
     this.journal = options.journal ?? null;
-    this.worker.ready().catch((error: Error) => this.hooks.fail(error.message));
+    this.worker?.ready().catch((error: Error) => this.hooks.fail(error.message));
   }
 
   private readonly journal: RawJournalWriter | null;
@@ -121,7 +127,12 @@ export class RawCapture {
   // an IMU stream was declared, bare packets otherwise. Everything is journaled
   // as received before routing — the replay must see exactly what the live path saw.
   addFrame(frame: Buffer): void {
-    this.journal?.writeFrame(frame, Date.now() * 1000);
+    const nowMs = Date.now();
+    this.journal?.writeFrame(frame, nowMs * 1000);
+    if (!this.worker && nowMs - this.recordingToldMs >= RECORDING_TELL_MS) {
+      this.recordingToldMs = nowMs;
+      this.hooks.recording();
+    }
     if (!this.imuLog) {
       this.addPacket(frame);
       return;
@@ -144,6 +155,8 @@ export class RawCapture {
   }
 
   addPacket(packet: Buffer): void {
+    const { worker } = this;
+    if (!worker) return;
     let spins: Spin[];
     try {
       spins = this.assembler.addPacket(packet);
@@ -162,12 +175,12 @@ export class RawCapture {
       }
       const arrivalWallMs = Date.now();
       this.queued += 1;
-      const submitted = this.submitTail.then(() => this.submitSpin(spin, arrivalWallMs));
+      const submitted = this.submitTail.then(() => this.submitSpin(worker, spin, arrivalWallMs));
       this.submitTail = submitted;
       this.tail = this.tail
         .then(async () => {
           const { result } = await submitted;
-          this.publishSpin(await this.whileWorkerIsFed(result));
+          this.publishSpin(await this.whileWorkerIsFed(worker, result));
         })
         .catch((error: unknown) => {
           this.hooks.fail(error instanceof Error ? error.message : String(error));
@@ -203,7 +216,7 @@ export class RawCapture {
     }
     this.imuLog?.append(payload);
     // Gyro samples for the configured deskew path (no-op when not configured).
-    this.worker.sendImu(payload);
+    this.worker?.sendImu(payload);
     this.imuLastWallMs = Date.now();
     const now = Date.now();
     if (this.imuLastHealthMs === 0) {
@@ -214,13 +227,13 @@ export class RawCapture {
     if (now - this.imuLastHealthMs >= IMU_HEALTH_INTERVAL_MS) {
       const elapsedS = (now - this.imuLastHealthMs) / 1000;
       const rate = Math.round((this.imuRecords / elapsedS) * 10) / 10;
-      const deskew = this.worker.imuDeskewConfigured
+      const deskew = this.worker?.imuDeskewConfigured
         ? `, imu deskew ${this.imuDeskewed}/${this.spins} spins`
         : '';
-      const gravity = this.worker.imuGravityConfigured
+      const gravity = this.worker?.imuGravityConfigured
         ? `, gravity ${this.imuGravityAligned}/${this.spins} spins`
         : '';
-      const gated = this.worker.imuDeskewConfigured ? `, gated ${this.gatedSpins}` : '';
+      const gated = this.worker?.imuDeskewConfigured ? `, gated ${this.gatedSpins}` : '';
       console.log(
         `raw capture ${this.sessionId}: imu ${this.imuRecords} records (${rate}/s), ${this.imuGaps} gaps, ${this.malformedFrames} malformed frames${deskew}${gravity}${gated}`,
       );
@@ -229,7 +242,7 @@ export class RawCapture {
   }
 
   close(): void {
-    this.worker.close();
+    this.worker?.close();
     this.imuLog?.close();
     this.journal?.close();
   }
@@ -243,10 +256,14 @@ export class RawCapture {
 
   // Hands one spin to the worker once a place is free. The result is wrapped, so that the
   // next spin waits for the hand-over and not for the pose.
-  private async submitSpin(spin: Spin, arrivalWallMs: number): Promise<{ result: Promise<OdomPoseResult> }> {
+  private async submitSpin(
+    worker: OdomWorker,
+    spin: Spin,
+    arrivalWallMs: number,
+  ): Promise<{ result: Promise<OdomPoseResult> }> {
     // With gyro deskew configured, give the IMU stream time to cover the spin's
     // tail (see DESKEW_IMU_ARRIVAL_MARGIN_MS) before the worker integrates.
-    if (this.worker.imuDeskewConfigured && this.imuLastWallMs > 0) {
+    if (worker.imuDeskewConfigured && this.imuLastWallMs > 0) {
       const target = arrivalWallMs + DESKEW_IMU_ARRIVAL_MARGIN_MS;
       const cap = arrivalWallMs + DESKEW_IMU_ARRIVAL_CAP_MS;
       while (this.imuLastWallMs < target && Date.now() < cap) {
@@ -259,7 +276,7 @@ export class RawCapture {
       });
     }
     this.inFlight += 1;
-    const result = this.worker.registerSpin(spin.points, spin.timestamps, {
+    const result = worker.registerSpin(spin.points, spin.timestamps, {
       t0Us: spin.timestampUs,
       durationUs: spin.durationUs,
     });
@@ -270,9 +287,9 @@ export class RawCapture {
 
   // The pose for a spin, once the worker also has the whole of the next spin (if one is
   // waiting): publishing blocks this thread, and with it the rest of that write.
-  private async whileWorkerIsFed(result: Promise<OdomPoseResult>): Promise<OdomPoseResult> {
+  private async whileWorkerIsFed(worker: OdomWorker, result: Promise<OdomPoseResult>): Promise<OdomPoseResult> {
     const pose = await result;
-    await this.worker.spinWritten();
+    await worker.spinWritten();
     return pose;
   }
 

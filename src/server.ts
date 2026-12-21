@@ -160,6 +160,11 @@ const liveRefreshMs = parseIntegerEnv(process.env.LIVE_REFRESH_MS, 250);
 // cache rewrite (see docs/batch-log.md).
 const checkpointTickMs = parseIntegerEnv(process.env.CHECKPOINT_TICK_MS, 1000);
 const checkpointChunksPerTick = parseIntegerEnv(process.env.CHECKPOINT_CHUNKS_PER_TICK, 8);
+// off: raw captures are only recorded, for a server whose live map src/live-join.ts makes.
+const rawOdometry = process.env.RAW_ODOMETRY ?? 'on';
+if (rawOdometry !== 'on' && rawOdometry !== 'off') {
+  throw new Error(`RAW_ODOMETRY must be "on" or "off", not "${rawOdometry}"`);
+}
 let shuttingDown = false;
 const maxPayloadBytes = Math.max(64 * 1024, maxPointsPerBatch * POINT_STRIDE_BYTES);
 // permessage-deflate on both roles (clients negotiate it; ws, browsers and the Python
@@ -866,7 +871,8 @@ function acceptPointBatch(ws: WebSocket, header: PointBatchHeaderMessage, payloa
 }
 
 // ------------------------------------------------------------------ raw capture
-// Builds the per-connection raw capture: spin assembly + the odometry worker, wired to
+// Builds the per-connection raw capture: spin assembly + the odometry worker (neither when
+// RAW_ODOMETRY is off), wired to
 // the same session operations the publisher protocol uses. The default worker command
 // points at the repo's kiss-icp venv; ODOM_WORKER_PYTHON or a per-session
 // worker_command override it (tests use the latter with a stub).
@@ -921,7 +927,7 @@ function createRawCapture(
   const imuGravity = config.imu && odometry.imu_gravity
     ? { timeConstantMs: odometry.imu_gravity.time_constant_ms ?? 1500 }
     : undefined;
-  const worker = new OdomWorker(command, {
+  const worker = rawOdometry === 'off' ? null : new OdomWorker(command, {
     cwd,
     minRange: odometry.min_range ?? RAW_CAPTURE_DEFAULTS.minRange,
     maxRange: odometry.max_range ?? RAW_CAPTURE_DEFAULTS.maxRange,
@@ -945,6 +951,7 @@ function createRawCapture(
         runStorageOperation('persist pose sequence', () => chunkStore.syncSession(updated));
       },
       acceptBatch: (header, payload) => acceptPointBatch(ws, header, payload),
+      recording: () => sessionStore.touch(session.sessionId),
       fail: (message) => {
         console.error(`raw capture ${session.sessionId}: ${message}`);
         send(ws, makeError('odometry_error', message, true, session.sessionId));

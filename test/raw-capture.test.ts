@@ -168,6 +168,7 @@ function pairedCapture(t: test.TestContext, workerArgs: string[]) {
     hooks: {
       applyPose: (message) => events.push({ x: message.pose.translation_m[0] }),
       acceptBatch: (header) => events.push({ points: header.point_count }),
+      recording: () => {},
       fail: (message) => events.push({ failed: message }),
     },
   });

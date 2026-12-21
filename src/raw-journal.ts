@@ -121,49 +121,128 @@ export function parseJournalHeader(file: Buffer, filePath = '<journal>'): Journa
   if (version !== JOURNAL_VERSION) {
     throw new Error(`raw journal ${filePath}: unsupported version ${version}`);
   }
-  const jsonLength = ((file.readUInt16LE(6) << 16) >>> 0) + file.readUInt32LE(8);
-  if (HEADER_FIXED_BYTES + jsonLength > file.byteLength) {
+  const headerBytes = journalHeaderBytes(file);
+  if (headerBytes > file.byteLength) {
     throw new Error(`raw journal ${filePath}: truncated header`);
   }
-  return JSON.parse(
-    file.subarray(HEADER_FIXED_BYTES, HEADER_FIXED_BYTES + jsonLength).toString('utf8'),
-  ) as JournalHeader;
+  return JSON.parse(file.subarray(HEADER_FIXED_BYTES, headerBytes).toString('utf8')) as JournalHeader;
+}
+
+function journalHeaderBytes(file: Buffer): number {
+  return HEADER_FIXED_BYTES + ((file.readUInt16LE(6) << 16) >>> 0) + file.readUInt32LE(8);
+}
+
+// The frame record at `offset`, or why there is none: 'partial' when the file ends before
+// the record does, 'corrupt' when these bytes are not a whole record.
+function frameAt(file: Buffer, offset: number): { frame: JournalFrame; end: number } | 'partial' | 'corrupt' {
+  if (offset + FRAME_FIXED_BYTES > file.byteLength) return 'partial';
+  if (file.readUInt32LE(offset) !== FRAME_MAGIC) return 'corrupt';
+  const start = offset + FRAME_FIXED_BYTES;
+  const end = start + file.readUInt32LE(offset + 4);
+  if (end > file.byteLength) return 'partial';
+  const payload = Buffer.from(file.subarray(start, end));
+  if (zlib.crc32(payload) !== file.readUInt32LE(offset + 16)) return 'corrupt';
+  return { frame: { payload, wallUs: Number(file.readBigUInt64LE(offset + 8)) }, end };
 }
 
 export function readRawJournal(filePath: string): Journal {
   const file = fs.readFileSync(filePath);
   const header = parseJournalHeader(file, filePath);
-  const jsonLength = ((file.readUInt16LE(6) << 16) >>> 0) + file.readUInt32LE(8);
   const frames: JournalFrame[] = [];
-  let offset = HEADER_FIXED_BYTES + jsonLength;
+  let offset = journalHeaderBytes(file);
   let truncated = 0;
-  while (offset + FRAME_FIXED_BYTES <= file.byteLength) {
-    if (file.readUInt32LE(offset) !== FRAME_MAGIC) {
-      // Out of sync: keep scanning forward for the next frame magic so a
-      // single torn record does not discard the rest of the journal.
-      truncated += 1;
-      offset += 1;
+  while (offset < file.byteLength) {
+    const next = frameAt(file, offset);
+    if (next === 'partial') {
+      truncated += file.byteLength - offset; // torn tail
+      break;
+    }
+    if (next === 'corrupt') {
+      if (file.readUInt32LE(offset) === FRAME_MAGIC) {
+        // A whole record that fails its checksum; skip it.
+        const length = FRAME_FIXED_BYTES + file.readUInt32LE(offset + 4);
+        truncated += length;
+        offset += length;
+      } else {
+        // Out of sync: keep scanning forward for the next frame magic so a
+        // single torn record does not discard the rest of the journal.
+        truncated += 1;
+        offset += 1;
+      }
       continue;
     }
-    const length = file.readUInt32LE(offset + 4);
-    const wallUs = Number(file.readBigUInt64LE(offset + 8));
-    const crc = file.readUInt32LE(offset + 16);
-    const start = offset + FRAME_FIXED_BYTES;
-    if (start + length > file.byteLength) {
-      truncated += file.byteLength - offset;
-      break; // torn tail
-    }
-    const payload = Buffer.from(file.subarray(start, start + length));
-    if (zlib.crc32(payload) !== crc) {
-      truncated += FRAME_FIXED_BYTES + length;
-      offset = start + length;
-      continue; // corrupt frame; skip it
-    }
-    frames.push({ payload, wallUs });
-    offset = start + length;
-  }
-  if (offset < file.byteLength) {
-    truncated += file.byteLength - offset;
+    frames.push(next.frame);
+    offset = next.end;
   }
   return { header, frames, truncatedBytes: truncated };
+}
+
+// No frame on the wire comes near this; a length beyond it is a damaged record.
+const MAX_FRAME_BYTES = 1 << 20;
+
+// Follows a journal while its server is still writing it (src/live-join.ts). Each read()
+// returns the frames added since the last one; a record that is not completely there yet
+// waits for the next read. It only ever reads the file, so nothing here can harm a
+// recording.
+export class JournalTail {
+  readonly header: JournalHeader;
+  discardedBytes = 0;
+  unreadBytes = 0; // what the last read() left behind, whole frames or not
+  private readonly fd: number;
+  private offset: number;
+  private inSync: boolean;
+
+  // Throws while the header is not there yet (a server that is just creating the file).
+  // `fromEnd` starts at what is written from now on instead of at the first frame.
+  constructor(filePath: string, options: { fromEnd?: boolean } = {}) {
+    this.fd = fs.openSync(filePath, 'r');
+    try {
+      const size = fs.fstatSync(this.fd).size;
+      const head = this.readAt(0, Math.min(size, 1 << 20));
+      this.header = parseJournalHeader(head, filePath);
+      this.offset = options.fromEnd ? Math.max(size, journalHeaderBytes(head)) : journalHeaderBytes(head);
+      // The end of the file may be in the middle of a record.
+      this.inSync = !options.fromEnd;
+    } catch (error) {
+      fs.closeSync(this.fd);
+      throw error;
+    }
+  }
+
+  // The next whole frames, from at most maxBytes of the file (one frame at least).
+  read(maxBytes: number): JournalFrame[] {
+    const available = fs.fstatSync(this.fd).size - this.offset;
+    this.unreadBytes = available;
+    if (available < FRAME_FIXED_BYTES) return [];
+    const block = this.readAt(this.offset, Math.min(available, Math.max(maxBytes, FRAME_FIXED_BYTES + MAX_FRAME_BYTES)));
+    const frames: JournalFrame[] = [];
+    let at = 0;
+    while (at + FRAME_FIXED_BYTES <= block.byteLength && at < maxBytes) {
+      let next = frameAt(block, at);
+      if (next === 'partial' && block.readUInt32LE(at + 4) > MAX_FRAME_BYTES) next = 'corrupt';
+      if (next === 'partial') break;
+      if (next === 'corrupt') {
+        // One byte at a time, also past a bad checksum: after a crash the server writes on
+        // behind the torn record, so good records can start inside what this one claims.
+        if (this.inSync) this.discardedBytes += 1;
+        at += 1;
+        continue;
+      }
+      this.inSync = true;
+      frames.push(next.frame);
+      at = next.end;
+    }
+    this.offset += at;
+    this.unreadBytes -= at;
+    return frames;
+  }
+
+  close(): void {
+    fs.closeSync(this.fd);
+  }
+
+  private readAt(position: number, length: number): Buffer {
+    const block = Buffer.allocUnsafe(length);
+    return block.subarray(0, fs.readSync(this.fd, block, 0, length, position));
+  }
 }

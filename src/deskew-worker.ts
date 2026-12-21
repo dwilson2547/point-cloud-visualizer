@@ -117,10 +117,8 @@ export class DeskewWorker {
         const header = this.currentHeader;
         this.currentHeader = null;
         if (header && this.pendingResolve) {
-          const points = new Float32Array(payload.byteLength / 4);
-          for (let i = 0; i < points.length; i += 1) {
-            points[i] = payload.readFloatLE(i * 4);
-          }
+          // Copied, so that it starts on a float boundary.
+          const points = new Float32Array(Uint8Array.from(payload).buffer);
           const resolve = this.pendingResolve;
           this.pendingResolve = null;
           this.pendingReject = null;
@@ -181,13 +179,9 @@ export class DeskewWorker {
     if (!stdin || this.closed) {
       return Promise.reject(new Error('deskew worker is not running'));
     }
-    const wire = Buffer.alloc(count * 12 + count * 4);
-    for (let i = 0; i < count * 3; i += 1) {
-      wire.writeFloatLE(points[i], i * 4);
-    }
-    for (let i = 0; i < count; i += 1) {
-      wire.writeFloatLE(timestamps[i], count * 12 + i * 4);
-    }
+    const wire = new Float32Array(count * 4); // the host is little-endian, like the wire
+    wire.set(points, 0);
+    wire.set(timestamps, count * 3);
     const request = this.tail.then(
       () =>
         new Promise<DeskewResult>((resolve, reject) => {
@@ -203,7 +197,7 @@ export class DeskewWorker {
               ...(timing.lidarFromImuXyzw ? { lidar_from_imu_xyzw: timing.lidarFromImuXyzw } : {}),
             }) + '\n',
           );
-          stdin.write(wire);
+          stdin.write(Buffer.from(wire.buffer));
         }),
     );
     this.tail = request.then(

@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { DeskewWorker } from '../src/deskew-worker.js';
-import { deskewToCommonStart } from '../scripts/replay-merged-dual.js';
+import { deskewToCommonStart } from '../src/dual-head-join.js';
 
 // Deskew-only worker bridge (merged-dual pipeline): exercises the real
 // pcv_kiss_icp.odom_worker 'deskew' request end-to-end — the protocol round

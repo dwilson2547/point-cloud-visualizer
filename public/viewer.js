@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { framingBox } from './framing.js';
+import { isRecording, joinedMapFor } from './joined-map.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
 
 // Wire layouts (src/point-formats.ts). The overlay receives whatever the publisher
@@ -1493,6 +1494,24 @@ async function refreshSessions() {
     // server unreachable: keep the last rendered list
   }
 }
+
+// A walk's recordings may have no map of their own, only one that both lidars share
+// (src/live-join.ts). The link on the phone names a recording, so go to that map from here,
+// as soon as there is one.
+setInterval(async () => {
+  const opened = currentSession;
+  if (!isRecording(opened) || chunkExtents.size > 0) return;
+  try {
+    const res = await fetch('/sessions');
+    const map = res.ok ? joinedMapFor(opened, await res.json()) : null;
+    if (!map || currentSession !== opened) return;
+    firstData = true;
+    sessionInput.value = map;
+    connect(map);
+  } catch {
+    // server unreachable: try again next time
+  }
+}, 2000);
 
 // --------------------------------------------------------------- timeline mode
 const tlBar = document.getElementById('timeline-bar');

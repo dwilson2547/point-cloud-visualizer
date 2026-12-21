@@ -137,6 +137,11 @@ export class SessionStore {
     return session;
   }
 
+  // A capture that is only recorded has no poses or batches to be seen by.
+  touch(sessionId: string): void {
+    this.requireSession(sessionId).lastSeenAt = new Date().toISOString();
+  }
+
   closeSession(sessionId: string, publisherId: string, sequence: number): SessionRecord {
     const session = this.requireOwnedSession(sessionId, publisherId);
     this.assertOpen(session);

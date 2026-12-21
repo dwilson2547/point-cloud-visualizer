@@ -16,7 +16,8 @@ import {
   type DualHeadExtrinsics,
   type Quaternion,
 } from '../src/dual-head-extrinsics.js';
-import { collectSpins, lidarClockOffset, pairSpins, type SpinPair } from '../scripts/replay-merged-dual.js';
+import { collectSpins, lidarClockOffset, pairSpins } from '../scripts/replay-merged-dual.js';
+import type { SpinPair } from '../src/dual-head-join.js';
 import { readRawJournal } from '../src/raw-journal.js';
 
 type Vec = [number, number, number];
