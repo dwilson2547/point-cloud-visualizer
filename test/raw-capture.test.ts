@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+import { OdomWorker } from '../src/odom-worker.js';
+import { RawCapture } from '../src/raw-capture.js';
 import { connect, messagesOf, reservePort, startServer, stopServer } from './helpers.js';
 
 // Raw capture inlet: packets in, server-side odometry (stubbed worker), pose-tagged
@@ -144,4 +146,72 @@ test('a raw capture connection rejects publisher-protocol messages and bad calib
   assert.equal(error.type, 'error');
   assert.match(String(error.message), /exactly 16 laser entries/);
   ws.close();
+});
+
+function pairedCapture(t: test.TestContext, workerArgs: string[]) {
+  const calibration = Array.from({ length: 16 }, (_, laserId) => ({
+    laserId,
+    verticalDegrees: 0,
+    distanceOffsetMeters: 0,
+  }));
+  const events: Array<{ x: number } | { points: number } | { failed: string }> = [];
+  const capture = new RawCapture({
+    sessionId: 'paired',
+    publisherId: 'test',
+    lastSequence: 0,
+    calibration,
+    minimumPoints: 100,
+    worker: new OdomWorker(
+      [process.execPath, 'test/fixtures/stub-odom-worker-paired.mjs', ...workerArgs],
+      { cwd: process.cwd(), minRange: 0.5, maxRange: 100 },
+    ),
+    hooks: {
+      applyPose: (message) => events.push({ x: message.pose.translation_m[0] }),
+      acceptBatch: (header) => events.push({ points: header.point_count }),
+      fail: (message) => events.push({ failed: message }),
+    },
+  });
+  t.after(() => capture.close());
+  return { capture, events };
+}
+
+async function until(done: () => boolean): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!done()) {
+    assert.ok(Date.now() < deadline, 'timed out');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+// One packet more than `spins` revolutions of 5 packets, after the wrap that synchronizes.
+function revolutions(spins: number): Buffer[] {
+  const azimuths = [300, 340, ...Array.from({ length: spins }, () => [5, 80, 160, 240, 320]).flat(), 5];
+  return azimuths.map((azimuth, index) => packet(azimuth, 1_000_000 + index * 1_500));
+}
+
+test('the next spin goes to the odometry worker before the last one is answered, and order holds', async (t) => {
+  const { capture, events } = pairedCapture(t, []);
+  for (const data of revolutions(6)) {
+    capture.addPacket(data);
+  }
+  // The stub always holds back the newest spin, so five of the six come out.
+  await until(() => events.length >= 10);
+  assert.deepEqual(
+    events,
+    [0, 1, 2, 3, 4].flatMap((x) => [{ x }, { points: 5 * 384 }]),
+  );
+});
+
+test('an odometry worker that dies with two spins in flight fails the capture and leaves nothing waiting', async (t) => {
+  const { capture, events } = pairedCapture(t, ['die']);
+  for (const data of revolutions(4)) {
+    capture.addPacket(data);
+  }
+  await Promise.race([
+    capture.drain(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('drain never finished')), 5_000).unref()),
+  ]);
+  assert.ok(events.length > 0);
+  assert.ok(events.every((event) => 'failed' in event), JSON.stringify(events));
+  assert.match((events[0] as { failed: string }).failed, /exited unexpectedly \(code=3/);
 });

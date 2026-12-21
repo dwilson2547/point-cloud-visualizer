@@ -9,8 +9,8 @@ import type { Quaternion } from './dual-head-extrinsics.js';
 //           + N float32 LE timestamps
 //           JSON line {"type":"imu","n":K} + K*20-byte IMU records (deskew sessions only)
 //   stdout: JSON line {"type":"pose",...,"deskewed_n":M,"imu_deskew":B} + M*3 float32 LE xyz
-// The worker is single-threaded and replies strictly in order, so requests are chained
-// through one promise and each response resolves exactly one pending request.
+// The worker is single-threaded and replies strictly in order, so requests may be written
+// ahead of the replies: each response resolves the oldest pending request.
 
 export interface OdomPoseResult {
   translationM: [number, number, number];
@@ -50,9 +50,8 @@ export interface ImuGravityOptions {
 export class OdomWorker {
   private readonly child: ChildProcess;
   private readyPromise: Promise<void>;
-  private tail: Promise<unknown> = Promise.resolve();
-  private pending: ((result: OdomPoseResult) => void) | null = null;
-  private pendingReject: ((error: Error) => void) | null = null;
+  private readonly pending: Array<{ resolve: (result: OdomPoseResult) => void; reject: (error: Error) => void }> = [];
+  private lastSpinWritten: Promise<void> = Promise.resolve();
   private buffer = Buffer.alloc(0);
   private expectBytes = 0; // binary bytes still owed after the current pose header
   private currentHeader: {
@@ -169,10 +168,10 @@ export class OdomWorker {
 
   private fail(error: Error): void {
     this.closed = true;
-    this.pendingReject?.(error);
+    for (const request of this.pending.splice(0)) {
+      request.reject(error);
+    }
     this.rejectReady?.(error);
-    this.pending = null;
-    this.pendingReject = null;
     this.resolveReady = null;
     this.rejectReady = null;
   }
@@ -189,11 +188,9 @@ export class OdomWorker {
         this.expectBytes = 0;
         const header = this.currentHeader;
         this.currentHeader = null;
-        if (header && this.pending) {
-          const resolve = this.pending;
-          this.pending = null;
-          this.pendingReject = null;
-          resolve({
+        const request = header ? this.pending.shift() : undefined;
+        if (header && request) {
+          request.resolve({
             translationM: [header.translation_m[0], header.translation_m[1], header.translation_m[2]],
             rotationXyzw: [
               header.rotation_xyzw[0],
@@ -265,8 +262,9 @@ export class OdomWorker {
     }
   }
 
-  // Register one spin; resolves with the worker's pose for it. Chained so spins are
-  // always answered (and therefore published) in the order they were assembled.
+  // Register one spin; resolves with the worker's pose for it. Spins are answered (and
+  // therefore published) in the order of these calls. A call may be made before the previous
+  // one is answered: the worker then starts on it as soon as it is free.
   // timing carries the spin's absolute sensor-clock window, which the worker needs
   // to map points onto the IMU clock when deskew is configured.
   registerSpin(
@@ -279,35 +277,32 @@ export class OdomWorker {
       return Promise.reject(new Error('odometry worker is not running'));
     }
     const count = points.length / 3;
-    const wire = Buffer.alloc(count * 12 + count * 4);
-    for (let i = 0; i < count * 3; i += 1) {
-      wire.writeFloatLE(points[i], i * 4);
-    }
-    for (let i = 0; i < count; i += 1) {
-      wire.writeFloatLE(timestamps[i], count * 12 + i * 4);
-    }
-    const request = this.tail.then(
-      () =>
-        new Promise<OdomPoseResult>((resolve, reject) => {
-          this.pending = resolve;
-          this.pendingReject = reject;
-          stdin.write(
-            JSON.stringify({
-              type: 'spin',
-              n: count,
-              ...(timing && this.imuDeskew
-                ? { t0_us: timing.t0Us, duration_us: timing.durationUs }
-                : {}),
-            }) + '\n',
-          );
-          stdin.write(wire);
-        }),
+    const wire = new Float32Array(count * 4); // the host is little-endian, like the wire
+    wire.set(points, 0);
+    wire.set(timestamps, count * 3);
+    const request = new Promise<OdomPoseResult>((resolve, reject) => {
+      this.pending.push({ resolve, reject });
+    });
+    stdin.write(
+      JSON.stringify({
+        type: 'spin',
+        n: count,
+        ...(timing && this.imuDeskew
+          ? { t0_us: timing.t0Us, duration_us: timing.durationUs }
+          : {}),
+      }) + '\n',
     );
-    this.tail = request.then(
-      () => undefined,
-      () => undefined,
-    );
+    this.lastSpinWritten = new Promise((resolve) => {
+      // Called with an error when the worker died; the exit handler reports that.
+      stdin.write(Buffer.from(wire.buffer), () => resolve());
+    });
     return request;
+  }
+
+  // Resolves once the last registered spin has left this process. A spin is larger than the
+  // pipe's buffer, so while this thread is busy the worker sits waiting for the rest of it.
+  spinWritten(): Promise<void> {
+    return this.lastSpinWritten;
   }
 
   // Forward raw IMU records (already validated whole-record payloads) to the worker.

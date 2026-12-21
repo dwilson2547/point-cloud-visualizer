@@ -110,22 +110,26 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
 | `batterywalk3` (IMU), 40 s, viewer | one process, defaults | 71 % | 0.9 → 8.2 s | 0 |
 | `batterywalk3` (IMU), 40 s, viewer | one process, unit's settings | 71 % | 0.6 → 2.8 s | 0 |
 | `batterywalk3` (IMU) + `dual-room-walk2` b, 40 s, viewer on each | the two services | 69 / 67 % | 1.2 → 5.9, 0.45 → 0.38 s | 0 |
+| **with two spins in flight:** `batterywalk3` (IMU), 60 s, viewer | one process, unit's settings | 84 % | 0.60 → 0.42 s, worst 2.2 s | 0 |
+| **with two spins in flight:** `dual-room-walk2` a+b, 180 s, viewer on each | a process each, unit's settings | 68 / 66 % | 0.22 → 0.82, 0.21 → 0.48 s, worst 2.9 s | 0 |
 
-- **The live map does not keep up on a house-sized walk, even with one lidar per process.** The lag grows
-  with the map; past 100 queued spins the server drops spins from the live map.
-- **The recording is unaffected.** In the two runs checked (two lidars in one process, about 12 s behind; and
-  the two services), all four `.raw` journals held every frame sent, byte for byte. The map can be re-made with
+- **The live map keeps up with one lidar per process since the server hands the odometry worker the next spin
+  while it fuses the last one** (`MAX_IN_FLIGHT_SPINS` in `src/raw-capture.ts`, 2026-12-20). Before that the
+  two times added up (roughly 45 + 55 ms against a budget of ~95 ms) and the lag grew for the whole walk.
+  The lag still creeps up as the map grows; ⬜ walks longer than 3 minutes are not measured.
+- **The poses are the same as before:** 45 s of `dual-room-walk2` b through the old and the new code gave 454
+  spins each, all poses within 0.01 mm, as close as two runs of the old code are to each other.
+- Past 100 queued spins the server still drops spins from the live map, so a Wi-Fi dropout longer than about
+  10 s leaves gaps in it.
+- **The recording was complete in every run checked**, old code and new: each `.raw` journal held every frame
+  sent, byte for byte. The map can be re-made with
   `scripts/replay-raw-capture.ts`.
 - **One process cannot take two lidars:** a spin costs about 60 ms of the main thread (decode, encode,
   fusion, map saves), and two lidars bring about 21 spins/s.
-- **Hypothesis for the rest:** `RawCapture.publishSpin` waits for the odometry worker and then does the map
-  work, one spin at a time, so the two times add up (roughly 45 + 55 ms against a budget of ~95 ms) while
-  neither process is full. For: both are under 100 % while the queue grows. Check: let the worker take the
-  next spin while the last one is being fused, and replay `batterywalk3` again.
 - `MAX_DIRTY_CHUNKS` and `FLUSH_POINT_THRESHOLD` alone did not rescue two lidars in one process. The SSD
   takes 5 ms per 370 KB write + fsync.
 - **Real capture into the two services (2026-12-20):** `walk-2026-12-20-212141-a` / `-b`, from the 3040 over
   its Wi-Fi, 68.6 s, with the rig's Wi-Fi down for 12 s in the middle. By the lidars' own packet times, 0 of
   51,657 and 0 of 51,693 packets are missing from the `.raw` files. The live map took 442 and 460 spins and
   dropped 467, about a third: the backlog after the dropout is longer than the 100-spin queue.
-- ⬜ Not measured: a whole walk with the unit's settings, the NUC as the server.
+- ⬜ Not measured: a walk longer than 3 minutes, the NUC as the server.

@@ -1,6 +1,6 @@
 import type { LaserCalibration } from './vlp32-calibration.js';
 import { SpinAssembler, type Spin } from './spin-assembler.js';
-import { OdomWorker } from './odom-worker.js';
+import { OdomWorker, type OdomPoseResult } from './odom-worker.js';
 import { ImuLogWriter, decodeImuRecord } from './imu-log.js';
 import type { RawJournalWriter } from './raw-journal.js';
 import type { Pose, PointBatchHeaderMessage, PoseUpdateMessage } from './protocol.js';
@@ -45,6 +45,11 @@ const SEQ_GAP_CEILING = 0x8000; // a "gap" larger than this is a wrap artifact, 
 const DESKEW_IMU_ARRIVAL_MARGIN_MS = 60;
 const DESKEW_IMU_ARRIVAL_CAP_MS = 150;
 
+// Spins handed to the odometry worker and not yet published. Two lets the worker register the
+// next spin while this thread fuses the last one; one after the other, the two do not fit in a
+// spin's 100 ms on a Wyse 5070 (docs/wyse-5070-server-node.md).
+const MAX_IN_FLIGHT_SPINS = 2;
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface RawCaptureHooks {
@@ -64,8 +69,11 @@ export class RawCapture {
   private readonly publisherId: string;
   private readonly hooks: RawCaptureHooks;
   private sequence: number;
-  private tail: Promise<void> = Promise.resolve();
+  private submitTail: Promise<unknown> = Promise.resolve(); // spins go to the worker in order
+  private tail: Promise<void> = Promise.resolve(); // and are published in the same order
   private queued = 0;
+  private inFlight = 0;
+  private slotFree: (() => void) | null = null;
   private readonly imuLog: ImuLogWriter | null;
   private imuLastSeq: number | null = null;
   private imuLastHealthMs = 0;
@@ -154,13 +162,20 @@ export class RawCapture {
       }
       const arrivalWallMs = Date.now();
       this.queued += 1;
+      const submitted = this.submitTail.then(() => this.submitSpin(spin, arrivalWallMs));
+      this.submitTail = submitted;
       this.tail = this.tail
-        .then(() => this.publishSpin(spin, arrivalWallMs))
+        .then(async () => {
+          const { result } = await submitted;
+          this.publishSpin(await this.whileWorkerIsFed(result));
+        })
         .catch((error: unknown) => {
           this.hooks.fail(error instanceof Error ? error.message : String(error));
         })
         .finally(() => {
           this.queued -= 1;
+          this.inFlight -= 1;
+          this.slotFree?.();
         });
     }
   }
@@ -226,7 +241,9 @@ export class RawCapture {
     return this.tail;
   }
 
-  private async publishSpin(spin: Spin, arrivalWallMs: number): Promise<void> {
+  // Hands one spin to the worker once a place is free. The result is wrapped, so that the
+  // next spin waits for the hand-over and not for the pose.
+  private async submitSpin(spin: Spin, arrivalWallMs: number): Promise<{ result: Promise<OdomPoseResult> }> {
     // With gyro deskew configured, give the IMU stream time to cover the spin's
     // tail (see DESKEW_IMU_ARRIVAL_MARGIN_MS) before the worker integrates.
     if (this.worker.imuDeskewConfigured && this.imuLastWallMs > 0) {
@@ -236,10 +253,30 @@ export class RawCapture {
         await sleep(10);
       }
     }
-    const result = await this.worker.registerSpin(spin.points, spin.timestamps, {
+    while (this.inFlight >= MAX_IN_FLIGHT_SPINS) {
+      await new Promise<void>((resolve) => {
+        this.slotFree = resolve;
+      });
+    }
+    this.inFlight += 1;
+    const result = this.worker.registerSpin(spin.points, spin.timestamps, {
       t0Us: spin.timestampUs,
       durationUs: spin.durationUs,
     });
+    // Its failure is reported when this spin's turn to publish comes.
+    result.catch(() => undefined);
+    return { result };
+  }
+
+  // The pose for a spin, once the worker also has the whole of the next spin (if one is
+  // waiting): publishing blocks this thread, and with it the rest of that write.
+  private async whileWorkerIsFed(result: Promise<OdomPoseResult>): Promise<OdomPoseResult> {
+    const pose = await result;
+    await this.worker.spinWritten();
+    return pose;
+  }
+
+  private publishSpin(result: OdomPoseResult): void {
     if (result.imuDeskew) {
       this.imuDeskewed += 1;
     }

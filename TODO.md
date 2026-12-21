@@ -27,9 +27,10 @@
 ## Server back-end on Wyse 5070s (`ssh 5070n1`, `docs/wyse-5070-server-node.md`)
 
 - [x] Whole server path measured, and two server processes installed at boot (2026-12-20): one process
-      per lidar is needed, recordings stay complete, the live map lags on a house-sized walk.
-- [ ] Live map lag on the 5070: let the odometry worker take the next spin while the last one is fused
-      (`RawCapture.publishSpin`), then replay `batterywalk3`. Numbers and reasoning in the 5070 doc.
+      per lidar is needed, recordings stay complete.
+- [x] Live map lag on the 5070 (2026-12-20): the odometry worker takes the next spin while the last one is
+      fused. The house walk that ended 18 s behind now stays about half a second behind.
+- [ ] Live map gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
 - [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
       D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power
       saving off; cable-unplug test passed.

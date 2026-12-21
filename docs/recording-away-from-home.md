@@ -4,9 +4,10 @@ The rig (Wyse 3040, both VLP-16s and the IMU) records into the Wyse 5070 (`5070n
 is there. The desktop is not needed. Written 2026-12-20; steps marked ⚠ had not been tried by then.
 A real 69 s capture that evening, over the home Wi-Fi with a 12 s dropout in the middle, lost no packets.
 
-**The recording is what counts, not the live map.** On a house-sized walk the live map falls behind and
-skips spins, and after a dropout it skips many: 467 of 1,369 in that capture. The raw recordings on the
-5070 were complete each time they were checked, and the map can be made again from them.
+**The recording is what counts, not the live map.** The live map follows a walk about a second behind
+(replays of up to 3 minutes), but a Wi-Fi dropout longer than about 10 s leaves gaps in it: 467 of 1,369
+spins in that capture. The raw recordings on the 5070 were complete each time they were checked, and the
+map can be made again from them.
 
 ## Before leaving
 
@@ -56,7 +57,7 @@ ssh daniel@5070n1.local 'ls -lh ~/pcv-live/*/log'
 
 Each walk has `<session>-a.raw` in `8080/log` and `<session>-b.raw` in `8081/log`, about 55 MB per minute
 each. If B is in `8080/log` too, the rig did not find the second server: the recording is still good, but
-the live map falls behind sooner.
+the live map falls far behind.
 
 If the servers do not answer: `systemctl status pcv-server@8080 pcv-server@8081`, and
 `journalctl -u pcv-server@8080 -n 50`.
@@ -89,6 +90,6 @@ rsync -av --partial daniel@5070n1.local:pcv-live/ <folder>/
 ## More detail
 
 - [`wyse-5070-server-node.md`](wyse-5070-server-node.md): how the 5070 is set up, updating it, and the
-  measurements behind "the live map falls behind".
+  measurements of how far behind the live map runs.
 - [`phone-control.md`](phone-control.md): the phone page, and what Start and Stop do.
 - [`wyse-3040-capture-host.md`](wyse-3040-capture-host.md): the rig's computer.

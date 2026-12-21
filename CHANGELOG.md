@@ -26,8 +26,9 @@ Details: `docs/phone-control.md`.
 
 - `deploy/pcv-server@.service` runs one server process per lidar at boot, on ports 8080 and 8081.
 - The compiled server (`npm start`) serves the viewer and the phone page. It answered 404 for both.
-- Measured with recorded walks: every packet is recorded, but the live map falls behind on a house-sized
-  walk. Numbers in `docs/wyse-5070-server-node.md`.
+- The live map keeps up on a house-sized walk with one lidar per process. The odometry worker now gets the
+  next spin while the last one is added to the map; before, a one-minute walk ended 18 s behind.
+- Every packet was recorded in each replay checked. Numbers in `docs/wyse-5070-server-node.md`.
 
 ## [0.9.21] — 2026-12-17
 
