@@ -47,8 +47,6 @@
 - [ ] Live joined map (`src/live-join.ts`, built and tested on the desktop 2026-12-21): put it on the 5070, steps in
       `docs/dual-vlp16-head.md`. First replay `walk-2026-12-20-221715` there and read how many spins it leaves out,
       then a real capture with the viewer open.
-- [ ] Put the forwarder fix of 2026-12-21 on the Wyse 3040
-      (`docs/issues/2026_12_21_forwarder_exits_when_link_breaks_during_replay.md`).
 - [ ] Packets that were sent twice after a broken replay look like a lidar restart to `join-walk` and the live join.
       Drop the ones the recording already has.
 - [ ] ⚠ From reading the code, not tried: when a connection ends, frames the forwarder had already handed to it are

@@ -15,7 +15,7 @@ Details: `docs/dual-vlp16-head.md`.
 ### The forwarder survives a second outage
 
 - It no longer exits when the link breaks while it resends what it kept during the outage before
-  (`docs/issues/2026_12_21_forwarder_exits_when_link_breaks_during_replay.md`). Not on the Wyse 3040 yet.
+  (`docs/issues/2026_12_21_forwarder_exits_when_link_breaks_during_replay.md`). On the Wyse 3040 since 2026-12-21.
 
 ### Joining after a walk
 

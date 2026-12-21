@@ -3,7 +3,7 @@
 **Date:** 2026-12-21
 **Component:** `src/forwarder-spool.ts` (`replayOldest`), `src/vlp16-forwarder.ts`
 **Severity:** High. That lidar's recording ends for the rest of the walk.
-**Status:** Fixed in the repo. ⚠ Not on the Wyse 3040 yet.
+**Status:** Fixed, on the Wyse 3040 since 2026-12-21. Not tried on a real walk yet.
 
 ## Observed symptom
 
@@ -34,6 +34,7 @@ and sends the segment again. The same in the loop that sends the live frames hel
 `test/record-only-replay.test.ts` runs the real forwarder over a slow link that breaks after 1.9 of 3 MB: all
 2,500 packets are in the recording. The version before this, with a normal server and packets from
 `walk-2026-12-20-221715`, exits with code 1 in the same test.
+The fixed version also passes it on the Wyse 3040 itself.
 
 ## Still open
 
