@@ -88,13 +88,26 @@ apart. That does not matter for the recording. The joined map is made afterwards
 better than either:
 
 ```bash
-npx tsx scripts/replay-merged-dual.ts --session-a walk-<date>-<time>-a --session-b walk-<date>-<time>-b \
-  --data-dir ~/pcv-live/8080 --data-dir-b ~/pcv-live/8081 --server-url ws://localhost:8080/ws/ingest
+ssh daniel@5070n1.local join-walk        # the newest walk
 ```
 
-It appears on port 8080 as `walk-<date>-<time>-a-merged`. Joining 60 s of walk took the 5070 78 s without
-saving the map (measured 2026-12-20), so allow roughly twice the length of the walk ⚠ unverified. Do not run
-it while recording.
+Stop the capture first; it refuses while something is recording. It shows its progress, prints the address of
+the map at the end, and finishes by itself if the connection drops. The map appears on port 8080 as
+`walk-<date>-<time>-joined`.
+
+| | |
+|---|---|
+| `join-walk --list` | all walks, and which are joined |
+| `join-walk 2217` | the walk with `2217` in its name |
+| `join-walk --again` | join the newest walk once more, as `...-joined-2` |
+
+Allow twice the length of the walk. On the 5070 the 262 s walk `walk-2026-12-20-221715` took 7 min 49 s, 1.8 times
+its length, with all 2,618 spins joined and at most 1.0 GB of memory in use (measured 2026-12-20). Before spins were
+assembled one at a time it took 6 min 30 s and 5.2 GB. Both raw recordings are still read into memory, about
+1.9 MB per second of walk; walks longer than that one have not been joined on the 5070 ⚠ unverified.
+
+A join that was stopped half way leaves an unfinished map in the session list; running `join-walk` again makes a
+new one next to it. The command is `scripts/join-walk`, linked into `/usr/local/bin` on the 5070.
 
 ## Copy the recordings home
 

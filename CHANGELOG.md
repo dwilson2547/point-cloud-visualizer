@@ -30,6 +30,10 @@ Details: `docs/phone-control.md`.
 - Both clouds of a pair are corrected to the same moment. B was up to half a spin behind A.
 - `--data-dir-b` for recordings kept in two folders, `--imu off` for the old behaviour without the gyro.
 
+- `join-walk` on the recording machine joins the newest walk (`--list`, `--again`, or part of a walk's name).
+- Joining assembles each spin when it is needed instead of the whole walk up front, so long walks fit in memory.
+- A join stops with an error when the server goes away; it used to finish with an incomplete map.
+
 Details: `docs/dual-vlp16-head.md`.
 
 ### Viewer aims at the map
