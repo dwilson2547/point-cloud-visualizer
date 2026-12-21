@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { pairSpins } from '../scripts/replay-merged-dual.js';
 import type { TimedSpin } from '../src/dual-head-join.js';
-import { LidarClocks, LivePairer } from '../src/live-pairing.js';
+import { CatchUp, LidarClocks, LivePairer } from '../src/live-pairing.js';
 
 // Pairing while the data arrives (src/live-pairing.ts). The pairing after a walk,
 // pairSpins, is the reference where both can answer.
@@ -65,6 +65,45 @@ test('clock difference: measured again after a lidar restarts, and unknown until
   feed(clocks, 'a', 9e6, 14e6, 500e6, () => 4_000);
   feed(clocks, 'b', 9e6, 14e6, -9e6, () => 4_000);
   assert.ok(Math.abs(clocks.differenceUs()! - -509e6) < 100, `${clocks.differenceUs()}`);
+});
+
+// The difference as it is asked for while both lidars' packets come in, once a second.
+function follow(untilUs: number, delays: { a: (t: number) => number; b: (t: number) => number }, fromUs = 0): (number | null)[] {
+  const packets: { lidar: 'a' | 'b'; at: number; clock: number }[] = [];
+  for (const [lidar, clockUs] of [['a', 500e6], ['b', 777e6]] as const) {
+    let at = 0;
+    for (let t = fromUs; t < untilUs; t += PACKET_US) {
+      at = Math.max(at, t + delays[lidar](t));
+      packets.push({ lidar, at, clock: Math.floor(t + clockUs) });
+    }
+  }
+  packets.sort((x, y) => x.at - y.at);
+  const clocks = new LidarClocks();
+  const seen: (number | null)[] = [];
+  let next = packets[0].at;
+  for (const { lidar, at, clock } of packets) {
+    clocks.add(lidar, WALL_US + Math.round(at), clock);
+    if (at < next) continue;
+    next += 1e6;
+    seen.push(clocks.differenceUs());
+  }
+  return seen;
+}
+// Each forwarder reconnects by itself and then sends what it kept, faster than it came in.
+const outage = (fromUs: number, backUs: number) => (t: number): number =>
+  t < fromUs ? 4_000 : Math.max(4_000, backUs + (t - fromUs) / 1.4 - t);
+
+test('clock difference: an outage that ends 8 s later for B than for A does not move it', () => {
+  const seen = follow(240e6, { a: outage(30e6, 62e6), b: outage(30e6, 70e6) });
+  const known = seen.slice(5) as number[];
+  assert.ok(known.every((us) => us !== null && Math.abs(us - 277e6) < 2_000), `${known.map((us) => Math.round(us / 1e6))}`);
+});
+
+test('clock difference: put right when it was first measured while B was behind', () => {
+  // The first 10 s of B come 8 s late, and A's do not.
+  const seen = follow(90e6, { a: () => 4_000, b: outage(0, 8e6) });
+  assert.ok(Math.abs(seen[8 + 5]! - 277e6) > 1e6, 'the case needs a wrong start');
+  assert.ok(Math.abs(seen.at(-1)! - 277e6) < 2_000, `${seen.at(-1)}`);
 });
 
 // Hands the spins over in the order they would arrive and pairs as soon as possible.
@@ -132,6 +171,25 @@ test('A does not wait for ever on a B that keeps sending old data', () => {
   while (pairer.next(0, 1_000)) alone += 1;
   assert.equal(alone, 5); // the rest may still get a partner
   assert.equal(pairer.waiting, 20);
+});
+
+test('catching up changes the step between registered spins by one at a time', () => {
+  const catchUp = new CatchUp();
+  const taken: number[] = [];
+  for (let i = 0; i < 60; i += 1) if (catchUp.takes(i < 5 || i >= 40 ? 0 : 35)) taken.push(i);
+  const steps = taken.slice(1).map((at, i) => at - taken[i]);
+  assert.deepEqual(steps.slice(0, 8), [1, 1, 1, 1, 1, 2, 3, 3]);
+  assert.equal(steps.at(-1), 1);
+  assert.ok(steps.every((step, i) => i === 0 || Math.abs(step - steps[i - 1]) <= 1), steps.join());
+});
+
+test('a backlog of both lidars keeps every partner', () => {
+  // live-join lets 60 spins of A wait, and B may have been read further.
+  const pairer = new LivePairer();
+  pairer.heardB(0);
+  spins(60, 0).forEach((s) => pairer.addA(s));
+  spins(80, 10_000).forEach((s) => pairer.addB(s));
+  for (let i = 0; i < 60; i += 1) assert.ok(pairer.next(0, 0)?.b, `spin ${i} of A went alone`);
 });
 
 test('only spins that could go now count as a backlog', () => {

@@ -24,7 +24,7 @@ import { MEASURED_DUAL_HEAD_AB, loadExtrinsics, type DualHeadExtrinsics } from '
 import { HeadJoiner, headCapture, joinedOdometryOptions, type HeadCapture, type SpinPair } from './dual-head-join.js';
 import { ImuRecordFramer } from './imu-framer.js';
 import { IMU_KIND_GYRO, decodeImuRecord } from './imu-log.js';
-import { LidarClocks, LivePairer } from './live-pairing.js';
+import { CatchUp, LidarClocks, LivePairer } from './live-pairing.js';
 import { MapPublisher, type PlacedCloud } from './map-publisher.js';
 import { OdomWorker } from './odom-worker.js';
 import { IMU_RECORD_BYTES, RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET, type Pose } from './protocol.js';
@@ -37,10 +37,6 @@ const READ_EVERY_MS = 10;
 const READ_BYTES = 256 * 1024; // of each recording at a time, a quarter of a second
 // Not reading on leaves the data on disk instead of in memory.
 const MAX_SPINS_IN_MEMORY = 60;
-// Pairs that wait for this process, from which every second one, or two of three, are left out to catch up. The
-// registration copes with a gap of two or three spins; the map only gets thinner.
-const BEHIND_SPINS = 10;
-const FAR_BEHIND_SPINS = 30;
 // The gyro reading for a spin's end can arrive after the spin's last packet.
 const GYRO_WAIT_MS = 500;
 const GYRO_SILENT_MS = 1_000;
@@ -106,7 +102,7 @@ export class LiveJoin {
   private mapLagMs: number | null = null;
   private inputEnded = false;
   private finishing = false;
-  private offered = 0;
+  private readonly catchUp = new CatchUp();
   // Since the last report, for the time a pair takes in each step.
   private spent = { pairs: 0, gyroMs: 0, joinMs: 0, registerMs: 0 };
   private registeredMs = 0;
@@ -116,7 +112,7 @@ export class LiveJoin {
     this.tailA = openTail(options.journalA);
     this.assemblerA = assemblerFor(this.tailA);
     this.capture = headCapture(this.tailA.header.create_raw_capture);
-    if (!this.capture.imu || !this.tailA.header.tagged) {
+    if (this.capture.imu?.offsetUs === undefined || !this.tailA.header.tagged) {
       this.tailA.close();
       throw new CannotJoin('sensor A was recorded without the IMU');
     }
@@ -257,7 +253,7 @@ export class LiveJoin {
 
   // Corrects one pair while the odometry worker registers the one before.
   private async register(joiner: HeadJoiner, workers: JoinWorkers): Promise<void> {
-    const offsetAUs = this.capture.imu!.offsetUs;
+    const offsetAUs = this.capture.imu!.offsetUs!;
     for (;;) {
       const differenceUs = this.clocks.differenceUs();
       const pair = this.pairer.next(differenceUs, Date.now(), this.inputEnded);
@@ -266,14 +262,14 @@ export class LiveJoin {
         await sleep(READ_EVERY_MS / 2);
         continue;
       }
-      if (!this.hasTimeFor(this.pairer.ready(differenceUs, Date.now()))) {
+      if (!this.catchUp.takes(this.pairer.ready(differenceUs, Date.now()))) {
         this.counts.leftOut += 1;
         continue;
       }
       const fromMs = performance.now();
       await this.gyroFor(pair, offsetAUs);
       const correctedFromMs = performance.now();
-      const cloud = await joiner.join(pair, offsetAUs, offsetAUs - (differenceUs ?? 0));
+      const cloud = await joiner.join(pair, offsetAUs);
       this.spent.pairs += 1;
       this.spent.gyroMs += correctedFromMs - fromMs;
       this.spent.joinMs += performance.now() - correctedFromMs;
@@ -307,12 +303,6 @@ export class LiveJoin {
 
   private async oneRegistered(): Promise<void> {
     await Promise.race([this.published, new Promise<void>((resolve) => (this.registeredOne = resolve))]);
-  }
-
-  private hasTimeFor(waiting: number): boolean {
-    if (waiting < BEHIND_SPINS) return true;
-    this.offered += 1;
-    return this.offered % (waiting < FAR_BEHIND_SPINS ? 2 : 3) === 0;
   }
 
   // Waits until the gyro is known up to the end of the pair, unless it has gone silent.
@@ -486,6 +476,7 @@ async function main(): Promise<void> {
       continue;
     }
     const name = liveMapName(walk, new Set((await sessionsOf(options.server)).map((s) => s.sessionId)));
+    if (stopping) break;
     const map = new MapPublisher(`${options.server.replace(/^http/, 'ws')}/ws/ingest`, name);
     const newerWalk = setInterval(() => {
       const newest = growingWalk(logA, Date.now(), done);

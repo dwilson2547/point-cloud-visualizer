@@ -151,8 +151,10 @@ export class HeadJoiner {
     this.aFromB = extrinsicMatrix(options.extrinsic);
   }
 
-  // offsets: each lidar's clock to the IMU's, µs.
-  async join({ a, b, lagUs }: SpinPair, offsetAUs: number, offsetBUs: number): Promise<JoinedCloud> {
+  // offsets: each lidar's clock to the IMU's, µs. B's follows from the pair: the clock
+  // difference would not do, it leaves open which hour.
+  async join({ a, b, lagUs }: SpinPair, offsetAUs: number, givenOffsetBUs?: number): Promise<JoinedCloud> {
+    const offsetBUs = givenOffsetBUs ?? offsetAUs + a.spin.timestampUs + lagUs - (b?.spin.timestampUs ?? 0);
     const [cloudA, cloudB] = await Promise.all([
       deskewToCommonStart(this.options.deskewA, a.spin, Math.max(0, -lagUs), {
         offsetUs: offsetAUs,
@@ -185,10 +187,11 @@ export class HeadJoiner {
 }
 
 // What a capture says about the head it was made with: the IMU's place on it, and how the
-// gyro is read. `imu` is null when the recording has no usable gyro.
+// gyro is read. `imu` is null when it says nothing about the gyro; without `offsetUs` the
+// gyro cannot be used until someone measures that.
 export interface HeadCapture {
   aFromImuXyzw: Quaternion;
-  imu: (ImuDeskewOptions & { offsetUs: number }) | null;
+  imu: ImuDeskewOptions | null;
   minRange?: number;
   maxRange?: number;
   voxelSize?: number;
@@ -206,15 +209,14 @@ export function headCapture(rawCapture: Record<string, unknown>): HeadCapture {
   const gyro = odometry.imu_deskew;
   return {
     aFromImuXyzw: recordedMount ?? NOMINAL_A_FROM_IMU_XYZW,
-    imu:
-      gyro?.offset_us === undefined
-        ? null
-        : {
-            yawAxis: gyro.yaw_axis ?? 'z',
-            sign: gyro.sign ?? 1,
-            offsetUs: gyro.offset_us,
-            ...(gyro.bias_tau_ms !== undefined ? { biasTauMs: gyro.bias_tau_ms } : {}),
-          },
+    imu: gyro
+      ? {
+          yawAxis: gyro.yaw_axis ?? 'z',
+          sign: gyro.sign ?? 1,
+          ...(gyro.offset_us !== undefined ? { offsetUs: gyro.offset_us } : {}),
+          ...(gyro.bias_tau_ms !== undefined ? { biasTauMs: gyro.bias_tau_ms } : {}),
+        }
+      : null,
     minRange: odometry.min_range,
     maxRange: odometry.max_range,
     voxelSize: odometry.voxel_size,

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -8,7 +10,7 @@ import test, { type TestContext } from 'node:test';
 import { batchHeadersFromLogBuffer, connect, messagesOf, reservePort, startServer, stopServer } from './helpers.js';
 import { replayRawCapture } from '../scripts/replay-raw-capture.js';
 import { collectSpins } from '../scripts/replay-merged-dual.js';
-import type { SpinPair } from '../src/dual-head-join.js';
+import { headCapture, type SpinPair } from '../src/dual-head-join.js';
 import { IMU_KIND_GYRO, encodeImuRecord } from '../src/imu-log.js';
 import {
   CannotJoin,
@@ -25,7 +27,7 @@ import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
 
 const PACKETS_PER_SPIN = 30;
 const PACKET_US = 100_000 / PACKETS_PER_SPIN;
-const A_CLOCK_US = 1_000_000_000;
+const A_CLOCK_US = 2_500_000_000;
 const B_CLOCK_US = 1_700_000_000;
 const IMU_CLOCK_US = 40_000_000;
 const WALL_US = 1_765_000_000_000_000;
@@ -184,13 +186,16 @@ test('the live join', { concurrency: true }, async (t) => {
       assert.equal(map.length, spinsOfA);
     }),
     t.test('matches B again after B restarted', async (t) => {
-      const { pairs } = await joinWalk(t, (a, b) => {
+      const { pairs, offsets } = await joinWalk(t, (a, b) => {
         writeA(a, { seconds: 11 });
         writeB(b, { seconds: 11, clock: (us) => (us < 5e6 ? B_CLOCK_US + us : us - 5e6) });
       });
       const last = pairs.filter((p) => p.b).at(-1)!;
       assert.ok(last.b!.spin.timestampUs < 6e6, 'the last pair is from before the restart');
       assert.ok(Math.abs(last.lagUs - 20_000) < 1_500, `${last.lagUs}`);
+      // The clocks are now more than half an hour apart. The gyro has to be read at the right hour.
+      const offset = offsets.b.at(-1)!;
+      assert.ok(Math.abs(offset - (IMU_CLOCK_US + 5e6)) < 1_500, `${offset}`);
     }),
     t.test('ends the map, not the recording, when A restarted', async (t) => {
       await assert.rejects(
@@ -219,7 +224,7 @@ test('the live join', { concurrency: true }, async (t) => {
       assert.deepEqual(closed.sort(), ['a', 'b', 'odometry']);
     }),
     t.test('leaves pairs out when it cannot keep up, and still comes to the end', async (t) => {
-      const { counts, map, spinsOfA } = await joinWalk(
+      const { counts, map, pairs, spinsOfA } = await joinWalk(
         t,
         (a, b) => {
           writeA(a, { seconds: 9 });
@@ -230,6 +235,11 @@ test('the live join', { concurrency: true }, async (t) => {
       assert.ok(counts.leftOut > 20, JSON.stringify(counts));
       assert.equal(counts.leftOut + counts.joined + counts.aAlone, spinsOfA);
       assert.deepEqual(xs(map), inOrder(map.length));
+      // The odometry expects the rig to move on as far as it did last time.
+      const starts = pairs.map((p) => p.a.spin.timestampUs);
+      const steps = starts.slice(1).map((us, i) => Math.round((us - starts[i]) / 100_000));
+      assert.ok(steps.includes(3), steps.join());
+      assert.ok(steps.every((step, i) => i === 0 || Math.abs(step - steps[i - 1]) <= 1), steps.join());
     }),
   ]);
 });
@@ -241,6 +251,12 @@ test('thinning gives every point its turn', () => {
   const seen = [0, 1, 2].flatMap((turn) => [...keepOneIn(points, 3, turn)]).sort((a, b) => a - b);
   assert.deepEqual(seen, [...points]);
   assert.equal(keepOneIn(new Float32Array(3), 3, 2).length, 0);
+});
+
+test('a recording that does not say the gyro offset still says how the gyro is read', () => {
+  const { imu } = headCapture({ odometry: { imu_deskew: { yaw_axis: 'x', sign: -1, bias_tau_ms: 900 } } });
+  assert.deepEqual(imu, { yawAxis: 'x', sign: -1, biasTauMs: 900 });
+  assert.equal(headCapture({}).imu, null);
 });
 
 test('finds the newest walk that is being recorded, and a free name for its map', (t) => {
@@ -361,6 +377,30 @@ test('a server that only records keeps every frame, makes no map and shows the c
   const recorded = readRawJournal(path.join(dataDir, 'log', 'walk-a.raw')).frames.map((f) => f.payload);
   assert.ok(Buffer.concat(sent).equals(Buffer.concat(recorded)));
   ws.close();
+});
+
+test('stops at once when told to while it is asking the server for the walk', async (t) => {
+  const dir = tempDir(t);
+  fs.mkdirSync(path.join(dir, 'log'));
+  writeA(path.join(dir, 'log', 'walk-1-a.raw'), { seconds: 1 });
+  let asked = false;
+  const server = http.createServer((_request, response) => {
+    asked = true;
+    setTimeout(() => response.end('[]'), 1_000);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const join = spawn(process.execPath, ['--import', 'tsx', 'src/live-join.ts', '--data-a', dir, '--data-b', dir, '--server', url]);
+  let log = '';
+  join.stdout.on('data', (data) => (log += data));
+  join.stderr.on('data', (data) => (log += data));
+  t.after(() => join.kill('SIGKILL'));
+  await until('it asks', () => asked);
+  join.kill('SIGTERM');
+  await until('it has ended', () => join.exitCode !== null, 5_000);
+  assert.equal(join.exitCode, 0, log);
+  assert.doesNotMatch(log, /following/);
 });
 
 // The whole of it with a real walk and the real workers, as the services run it.

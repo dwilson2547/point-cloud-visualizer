@@ -6,6 +6,7 @@ import { MAX_PAIR_LAG_SPINS, lidarRestarted, withinHalfHour, type SpinPair, type
 
 // B's lidar clock minus A's, from the packets' arrival times.
 //
+// Measuring:
 // A packet's delay is its arrival less the lidar's own time for it. In a slice this short
 // both streams see the same delay on the Wi-Fi, so the quickest packet of each differ by the
 // clocks alone; the median over the slices ignores those where one stream stalled by itself.
@@ -15,6 +16,11 @@ import { MAX_PAIR_LAG_SPINS, lidarRestarted, withinHalfHour, type SpinPair, type
 const SLICE_US = 250_000;
 const MINIMUM_SLICES = 12;
 const KEPT_SLICES = 240; // a minute
+// Keeping: after an outage each forwarder comes back by itself, and for minutes one stream can
+// be seconds later than the other. The clocks only drift, by less than this in a minute, so
+// slices that say otherwise do not count. Unless both streams were quicker in them than in
+// those that agree: being late only ever adds, so then the first measurement was the late one.
+const DRIFT_US = 20_000;
 
 type Lidar = 'a' | 'b';
 
@@ -22,7 +28,8 @@ export class LidarClocks {
   private last: Partial<Record<Lidar, { atUs: number; clockUs: number }>> = {};
   private reference: Partial<Record<Lidar, number>> = {}; // the first delay, so an hour wrap is not a jump
   private slices = new Map<number, Partial<Record<Lidar, number>>>(); // smallest delay, less the reference
-  private known: { slice: number; differenceUs: number | null } = { slice: -1, differenceUs: null };
+  private known: { differenceUs: number; delayUs: number } | null = null; // both less the references
+  private checkedSlice = -1;
 
   // 'restarted' when this lidar's clock began again: its earlier packets then say nothing.
   add(lidar: Lidar, atUs: number, clockUs: number): 'ok' | 'restarted' {
@@ -46,34 +53,73 @@ export class LidarClocks {
   // Modulo one hour; null until there is enough to go by.
   differenceUs(): number | null {
     const newest = Math.max(...this.slices.keys());
-    if (this.slices.size > 0 && this.known.slice === newest) return this.known.differenceUs;
-    const differences: number[] = [];
+    if (this.slices.size > 0 && this.checkedSlice !== newest) {
+      this.checkedSlice = newest;
+      this.measure(newest);
+    }
+    return this.known && withinHalfHour(this.reference.a! - this.reference.b! + this.known.differenceUs);
+  }
+
+  private measure(newest: number): void {
+    const slices: { differenceUs: number; delayUs: number }[] = [];
     for (const [key, { a, b }] of this.slices) {
       // The newest slice may have only one stream's packets so far.
-      if (key !== newest && a !== undefined && b !== undefined) differences.push(a - b);
+      if (key !== newest && a !== undefined && b !== undefined) slices.push({ differenceUs: a - b, delayUs: a + b });
     }
-    differences.sort((x, y) => x - y);
-    const differenceUs =
-      differences.length < MINIMUM_SLICES
-        ? null
-        : withinHalfHour(this.reference.a! - this.reference.b! + differences[differences.length >> 1]);
-    this.known = { slice: newest, differenceUs };
-    return differenceUs;
+    const agreeing = (us: number): typeof slices => slices.filter((s) => Math.abs(s.differenceUs - us) <= DRIFT_US);
+    const shortest = (list: typeof slices): number => Math.min(...list.map((s) => s.delayUs));
+    let use = slices;
+    if (this.known) {
+      const { differenceUs } = this.known;
+      use = agreeing(differenceUs);
+      const delayUs = Math.min(this.known.delayUs, shortest(use));
+      this.known = { differenceUs, delayUs };
+      const quicker = slices.filter((s) => s.delayUs < delayUs - DRIFT_US);
+      if (quicker.length >= MINIMUM_SLICES) use = quicker;
+    }
+    if (use.length < MINIMUM_SLICES) return;
+    const sorted = use.map((s) => s.differenceUs).sort((x, y) => x - y);
+    const differenceUs = sorted[sorted.length >> 1];
+    this.known = { differenceUs, delayUs: shortest(agreeing(differenceUs)) };
   }
 
   private forget(): void {
     this.reference = {};
     this.slices.clear();
-    this.known = { slice: -1, differenceUs: null };
+    this.known = null;
+    this.checkedSlice = -1;
   }
 }
+
+// Which pairs to register when they come faster than that goes: every one, every second or
+// every third. One step at a time, because the odometry expects the rig to move as far as it
+// did last time, and rejects a match that is more than 25 cm off.
+export class CatchUp {
+  private every = 1;
+  private leftOut = 0;
+
+  // `waiting`: how many could be registered now.
+  takes(waiting: number): boolean {
+    if (this.leftOut + 1 < this.every) {
+      this.leftOut += 1;
+      return false;
+    }
+    this.leftOut = 0;
+    const wanted = waiting < BEHIND_SPINS ? 1 : waiting < FAR_BEHIND_SPINS ? 2 : 3;
+    this.every += Math.sign(wanted - this.every);
+    return true;
+  }
+}
+const BEHIND_SPINS = 10;
+const FAR_BEHIND_SPINS = 30;
 
 // B silent for this long is taken as gone, and A goes on alone until B is heard again.
 const B_SILENT_MS = 1_500;
 // A spins waiting for their partner, at most: B may be sending, but only old data.
 const MAX_WAITING_SPINS = 20;
-// B spins kept while there is nothing to pair them with.
-const MAX_KEPT_B_SPINS = 50;
+// B spins kept while there is nothing to pair them with. More than the A spins that live-join
+// lets wait, or their partners would go first.
+const MAX_KEPT_B_SPINS = 120;
 const NOMINAL_PERIOD_US = 100_000; // 600 rpm
 
 // How much later B's spin began than A's.

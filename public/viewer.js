@@ -1497,14 +1497,18 @@ async function refreshSessions() {
 
 // A walk's recordings may have no map of their own, only one that both lidars share
 // (src/live-join.ts). The link on the phone names a recording, so go to that map from here,
-// as soon as there is one.
+// as soon as there is one, and on to the next when the walk gets another: a live join that had
+// to start again begins a new map.
+let followed = null; // { recording, map }: the map we went to, and for which recording
 setInterval(async () => {
-  const opened = currentSession;
-  if (!isRecording(opened) || chunkExtents.size > 0) return;
+  const shown = currentSession;
+  const recording = followed?.map === shown ? followed.recording : shown;
+  if (!isRecording(recording) || (recording === shown && chunkExtents.size > 0)) return;
   try {
     const res = await fetch('/sessions');
-    const map = res.ok ? joinedMapFor(opened, await res.json()) : null;
-    if (!map || currentSession !== opened) return;
+    const map = res.ok ? joinedMapFor(recording, await res.json()) : null;
+    if (!map || map === shown || currentSession !== shown) return;
+    followed = { recording, map };
     firstData = true;
     sessionInput.value = map;
     connect(map);

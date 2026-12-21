@@ -388,7 +388,6 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   if (options.deskewOffsetBUs !== undefined && offsetA === undefined) {
     throw new Error("--deskew-offset-a-us is required with deskew (B's offset alone cannot enable it)");
   }
-  const offsetB = options.deskewOffsetBUs ?? (offsetA === undefined ? undefined : offsetA - clockOffsetUs);
   const deskewImuFrames =
     options.useImu !== false && offsetA !== undefined
       ? collectImuFrames(
@@ -497,7 +496,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
         }
       }
       // Without the gyro the clouds are only put side by side, and KISS-ICP corrects them.
-      const joined = joiner ? await joiner.join(pair, offsetA!, offsetB!) : null;
+      const joined = joiner ? await joiner.join(pair, offsetA!, options.deskewOffsetBUs) : null;
       if (joined?.deskewedA) deskewAppliedA += 1;
       if (joined?.deskewedB) deskewAppliedB += 1;
       const mergedSpin = joined ?? mergePair(pair, x, pair.a.spin.points, pair.b && pair.b.spin.points);

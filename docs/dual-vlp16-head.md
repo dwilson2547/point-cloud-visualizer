@@ -161,8 +161,8 @@ Replayed `walk-2026-12-20-221715` (262 s, 2,618 spins), compared with the full j
 | live, desktop on 4 cores at 3.7x speed | 731 | −725.0° | 0.24 m | 39.9 (fewer spins, so not comparable) |
 
 At real speed the map was 0.1 s behind. The last row stands in for the 5070, whose CPU took 3.5 to 3.9 times
-as long for the same steps. That run shared the desktop with other work; two runs over the first 75 s on a
-quiet one left out 8 and 10%. ⚠ estimate until it has run on the 5070.
+as long for the same steps. That run shared the desktop with other work; three runs over the first 75 s on a
+quiet one left out 8 to 13%. ⚠ estimate until it has run on the 5070.
 
 **Switching it on** (⚠ not done yet), in the clone on the 5070 after `git pull && npm run build`:
 
