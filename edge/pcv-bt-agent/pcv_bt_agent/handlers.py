@@ -43,7 +43,9 @@ def _run(argv: list[str], timeout: float = 30.0) -> str:
         # Not the exception's own text: it quotes argv, which can hold a WiFi password.
         raise CommandError(f"{argv[0]} took longer than {timeout:.0f} s") from error
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip().splitlines()
+        # nmcli ends with a "Hint: use journalctl ..." line; the reason is above it.
+        detail = [line for line in (result.stderr or result.stdout).strip().splitlines()
+                  if not line.startswith("Hint:")]
         raise CommandError(detail[-1][:120] if detail else f"{argv[0]} failed ({result.returncode})")
     return result.stdout
 

@@ -6,7 +6,12 @@ set -euo pipefail
 
 # The server the phone page found or was given: http://host:port
 server=$(sed -n 's/^viewer_base_url: *//p' /etc/pcv/edge.conf)
-SERVER_URL=${PCV_SERVER_URL:-ws://${server#http://}/ws/ingest}
+server_b=$server
+# One server process on a Wyse 5070 cannot keep up with two lidars live, so it runs a
+# second one on 8081 (docs/wyse-5070-server-node.md). Any other server gets both.
+if [[ $server == *:8080 ]] && curl -sf -m 4 "${server%:8080}:8081/healthz" | grep -q ingestFormats; then
+  server_b=${server%:8080}:8081
+fi
 SPOOL_DIR=${PCV_SPOOL_DIR:-/mnt/pcv-buffer/pcv-spool}
 SESSION_FILE=${PCV_SESSION_FILE:-/run/pcv-capture/session}
 IMU_PORT=8765
@@ -21,16 +26,18 @@ offset=$(sed -n 's/^imu_us = lidar_us + //p' <<<"$measured")
 
 session="walk-$(date +%F-%H%M%S)"
 echo "$session-a" > "$SESSION_FILE"
-echo "capture $session, imu offset $offset us"
+echo "capture $session, imu offset $offset us, a to $server, b to $server_b"
 
-common=(--server-url "$SERVER_URL" --calibration-file vlp16-calibration.json --spool-dir "$SPOOL_DIR")
+common=(--calibration-file vlp16-calibration.json --spool-dir "$SPOOL_DIR")
 # exec, so $! is node itself and not a shell around it
 (exec node --import tsx src/vlp16-forwarder.ts --session-id "$session-a" "${common[@]}" \
+  --server-url "ws://${server#http://}/ws/ingest" \
   --udp-bind-address 192.168.1.100 --imu-tcp "127.0.0.1:$IMU_PORT" \
   --imu-deskew-yaw-axis z --imu-deskew-sign 1 --imu-deskew-offset-us "$offset" \
   --imu-gravity-tau-ms 1500 --lidar-from-imu-xyzw -0.382683,0,0,0.923880) &
 a=$!
 (exec node --import tsx src/vlp16-forwarder.ts --session-id "$session-b" "${common[@]}" \
+  --server-url "ws://${server_b#http://}/ws/ingest" \
   --udp-port 2369 --udp-bind-address 192.168.2.100) &
 b=$!
 

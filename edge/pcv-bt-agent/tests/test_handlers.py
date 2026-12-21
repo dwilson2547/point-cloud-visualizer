@@ -251,6 +251,11 @@ def test_wifi_set_uses_sae_only_where_wpa2_is_not_offered() -> None:
         assert nmcli.added[nmcli.added.index("wifi-sec.key-mgmt") + 1] == expected
 
 
+def test_a_failed_command_reports_its_reason_not_the_hint() -> None:
+    with pytest.raises(CommandError, match="^Error: no secrets$"):
+        _run(["sh", "-c", "echo 'Error: no secrets' >&2; echo 'Hint: use journalctl' >&2; exit 4"])
+
+
 def test_a_command_that_hangs_does_not_put_the_password_in_the_error() -> None:
     with pytest.raises(CommandError) as caught:
         _run(["sh", "-c", "sleep 5", "hunter2000"], timeout=0.1)
