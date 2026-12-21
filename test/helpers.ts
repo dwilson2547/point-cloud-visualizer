@@ -76,8 +76,9 @@ export async function startServer(
   port: number,
   dataDir: string,
   extraEnv: Record<string, string> = {},
+  entry: string[] = ['--import', 'tsx', 'src/server.ts'],
 ): Promise<ChildProcessWithoutNullStreams> {
-  const child = spawn(process.execPath, ['--import', 'tsx', 'src/server.ts'], {
+  const child = spawn(process.execPath, entry, {
     cwd: path.resolve(import.meta.dirname, '..'),
     env: {
       ...process.env,

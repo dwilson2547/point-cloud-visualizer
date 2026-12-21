@@ -170,9 +170,10 @@ const wsDeflate = (process.env.WS_DEFLATE ?? '1') !== '0'
 const ingestWss = new WebSocketServer({ noServer: true, maxPayload: maxPayloadBytes, perMessageDeflate: wsDeflate });
 const viewerWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, perMessageDeflate: wsDeflate });
 
-// Static viewer assets live in <project>/public; resolve relative to this module
-// so it works from both src/ (tsx) and dist/ (built).
-const publicDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+// Static viewer assets live in <project>/public. This module runs from <project>/src under tsx
+// and from <project>/dist/src when compiled, so the project root is one or two levels up.
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+const publicDir = path.resolve(moduleDir, path.basename(path.dirname(moduleDir)) === 'dist' ? '../..' : '..', 'public');
 const STATIC_CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
