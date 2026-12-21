@@ -139,6 +139,12 @@ carrier board would power instead. The 12 V branch to the 3040 draws less than t
 **RTC wake from soft-off works** (`rtcwake -m off -s 60` brought it back unattended), but it does
 not power-cycle anything on USB.
 
+**Carry case (2026-12-20):** until the carrier board is done, a printed case with a handle holds the 3040, both
+lidar interface boxes, the buffer SSD and the battery. Both lidars and the 3040 run from one USB-C PD trigger module,
+one power cable. The lidars report their own supply (`http://192.168.1.201/cgi/diag.json`, `pwr_v_in` x 55 / 4096):
+11.76 V and 11.82 V with both spinning, and about 7 W each. The trigger is on the 12 V level, which not every USB-C
+supply offers.
+
 ## Network: one manager, and rp_filter per interface
 
 - **NetworkManager owns every interface** (`/etc/NetworkManager/conf.d/10-rig.conf`:
