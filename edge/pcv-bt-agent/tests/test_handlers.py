@@ -7,7 +7,7 @@ import pytest
 
 from pcv_bt_agent import PCV_CHAR_COMMAND, PCV_CHAR_STATUS, PCV_CONTROL_SERVICE
 from pcv_bt_agent.handlers import Handlers, NetplanBackend, NetworkManagerBackend, _parse_iw_scan, CommandError
-from pcv_bt_agent.status import STATUS_MAX_BYTES, AgentConfig, build_status, fit_status, read_session_id
+from pcv_bt_agent.status import STATUS_MAX_BYTES, AgentConfig, _disk_percent, build_status, fit_status, read_session_id
 
 
 class Config(AgentConfig):
@@ -155,6 +155,14 @@ def test_status_never_raises_on_backend_failure() -> None:
         blob = build_status(Config(), handlers, None)
     status = json.loads(blob)
     assert status["wifi"] == "" and status["ip"] == ""
+
+
+def test_disk_is_zero_only_without_a_buffer_disk(tmp_path: Path) -> None:
+    assert _disk_percent(str(tmp_path)) == 0  # exists, but nothing is mounted there
+    usage = type("Usage", (), {"used": 1, "total": 10_000})
+    with patch("pcv_bt_agent.status.os.path.ismount", return_value=True), \
+         patch("pcv_bt_agent.status.shutil.disk_usage", return_value=usage):
+        assert _disk_percent("/mnt/x") == 1
 
 
 def test_failed_capture_is_reported() -> None:

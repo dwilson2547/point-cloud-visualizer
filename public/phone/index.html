@@ -48,7 +48,7 @@
 </head>
 <body>
 <h1><span class="dot" id="connDot"></span> pcv edge</h1>
-<div class="sub">rig control over Bluetooth &middot; passkey is on the rig label</div>
+<div class="sub">rig control over Bluetooth</div>
 
 <section id="connectSection">
   <div class="row">
@@ -277,6 +277,7 @@ function busy(id, promise) {
 $('btnConnect').onclick = connect;
 $('btnScan').onclick = () => {
   showErr('wifiErr', '');
+  $('nets').textContent = 'scanning (about 10 s)…'; // replaced when the result arrives
   busy('btnScan', sendOp('wifi_scan')).catch((e) => showErr('wifiErr', e.message));
 };
 $('btnWifiSet').onclick = () => {

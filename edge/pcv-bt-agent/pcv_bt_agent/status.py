@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -86,13 +87,15 @@ def fit_status(status: dict) -> str:
 
 
 def _disk_percent(path: str) -> int:
-    # Best-effort by contract: the buffer path may not be mounted yet — the
-    # phone app shows "disk:0", it does not lose status.
+    # 0 means "no buffer disk", which the phone shows as a dash. An unmounted path
+    # would otherwise report the system disk, and a nearly empty one would round to 0.
+    if not os.path.ismount(path):
+        return 0
     try:
         usage = shutil.disk_usage(path)
     except OSError:
         return 0
-    return int(100 * usage.used / usage.total) if usage.total else 0
+    return max(1, int(100 * usage.used / usage.total)) if usage.total else 0
 
 
 def build_status(config: AgentConfig, state: handlers.Handlers, session_id: str | None) -> bytes:
