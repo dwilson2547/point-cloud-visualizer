@@ -1,0 +1,29 @@
+# One pcv server process per lidar on a Wyse 5070 (docs/wyse-5070-server-node.md, "Two server
+# processes"). The instance name is the port: pcv-server@8080 and pcv-server@8081.
+# Paths and user are the 5070's; change them for another host.
+[Unit]
+Description=point-cloud-visualizer server on port %i
+# Not network-online.target: the server listens on every address, and must come up with no
+# cable and no known Wi-Fi.
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=daniel
+WorkingDirectory=/home/daniel/workspace/tools/point-cloud-visualizer
+Environment=PORT=%i DATA_DIR=/home/daniel/pcv-live/%i
+# Less map saving and fewer viewer refreshes than the defaults, so the live map lags less on this
+# CPU (measured in the doc). Nothing is lost: every packet and batch is on disk before this.
+Environment=MAX_DIRTY_CHUNKS=2048 FLUSH_POINT_THRESHOLD=100000000
+Environment=CHECKPOINT_CHUNKS_PER_TICK=2 LIVE_REFRESH_MS=1000
+ExecStartPre=/usr/bin/mkdir -p /home/daniel/pcv-live/%i
+ExecStart=/home/daniel/.nvm/versions/node/v24.24.0/bin/node --disable-warning=ExperimentalWarning dist/src/server.js
+Restart=always
+RestartSec=2
+# SIGTERM to the server only: it flushes the map and stops its odometry workers itself.
+KillMode=mixed
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
