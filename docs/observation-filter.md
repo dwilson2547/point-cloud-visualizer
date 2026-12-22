@@ -107,3 +107,26 @@ Measured on trimmed `vlp16-batterywalk3-fixed` (`2,751` batches, `0.06 m` voxels
   trimmed capture into selectable pipelines (loop-closure alignment, ray-traversal cleaning,
   configurable histogram thresholding for consistent vs. transient returns, and surface/object
   cleanup).
+
+## The operator in the map (2026-12-21, walk `walk-2026-12-20-221715-joined`)
+
+The person carrying the dual-head rig shows up as a trail along the walk: head 0.54–0.68 m from the lidar,
+the arm holding the rig, the other arm, feet. The ray cleaner above leaves them, probably because the head
+shadows its own trail (⚠ unverified). Tried, on the 5070, results looked at in the viewer by the user:
+
+| Approach | Removed | Result |
+|---|---|---|
+| `join-walk --min-range 0.8` | — | head mostly gone, arm still in; start-to-end 0.52 m against 0.22 m at 0.5 m. Cutting deep enough for the arm (~1.5 m) would lose most indoor data |
+| Rig-frame cells filled in ≥ 20 % of spins, minus cells whose world voxel was hit from > 2.5 m, grown 1 cell | 1.9 % | removed set accurate; streak of the other arm, a foot and head points left |
+| World voxels never hit from beyond X m | 4.5 % at 1.2 m, 24 % at 2 m, 56 % at 3 m | **does not work for this rig**: the tilted ±15° bands see most surfaces only from close by, so it eats real structure long before it reaches the feet |
+| **Per-spin body cylinder** (below), plus the rig-frame cells | 8.1 % | **best so far**: trail, foot and head gone; some wall and ceiling removed, coverage of the kept map still good |
+
+**Body cylinder.** Up = the smallest-spread axis of the walk's path (it stays on one floor). In a level frame
+that turns with the rig, the head is a dense column at (0.46, −0.43) m, 0.64 m beside the rig, 0.12–0.58 m
+above it; the floor is 1.07–1.23 m below (operator 1.75 m tall, rig held a bit below shoulder height). Each
+spin drops points within 0.45 m of the vertical line through the head, from 1.6 m below to 0.75 m above the
+rig. Radius 0.35 / 0.45 / 0.55 m removes 5.9 / 8.1 / 10.7 %. Static geometry survives because it is cut
+only in the spins where the operator stood next to it. Caveat: the rig's height along that up axis varies
+by 0.35 m (sd) over the walk, so the map is a few degrees off level or the poses drift; the cylinder's ends
+are the parts this affects. Not yet tried: applying it before odometry, so the poses improve too.
+Scripts were run by hand (`selfcheck.py`, `bodyframe.py`, `selfcheck3.py`), not committed.
