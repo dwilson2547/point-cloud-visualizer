@@ -13,7 +13,7 @@
 //   npx tsx scripts/replay-merged-dual.ts --session-a <walk-a> --session-b <walk-b> \
 //     [--data-dir data] [--replay-session-id <id>] [--server-url ws://localhost:8080/ws/ingest] \
 //     [--data-dir-b <data dir of B, when it is not A's>] [--extrinsic-json <file>] \
-//     [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file.json>] [--imu off]
+//     [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file.json>] [--imu off] [--remove-body on]
 //
 // When A's recording has the IMU, it is used without further options: A's clock
 // offset to it is in the recording, and B's follows from the lidars' own clocks.
@@ -60,6 +60,7 @@ import type { LaserCalibration } from '../src/vlp32-calibration.js';
 import { RAW_FRAME_KIND_IMU } from '../src/protocol.js';
 import { ImuRecordFramer } from '../src/imu-framer.js';
 import { DeskewWorker } from '../src/deskew-worker.js';
+import { DEFAULT_BODY_CYLINDER, GravityEstimate, removeBody, type BodyCylinder } from '../src/body-filter.js';
 
 export interface MergedReplayOptions {
   journalAPath: string;
@@ -97,6 +98,9 @@ export interface MergedReplayOptions {
   // IMU axes -> A's axes (default: the journal's recorded mount, else the dual
   // head's nominal). B's follows from it and the extrinsic.
   aFromImuXyzw?: Quaternion;
+  // Drop the person carrying the rig from every joined cloud before odometry
+  // (src/body-filter.ts). Needs the IMU: the cylinder stands along the accelerometer's up.
+  removeBody?: BodyCylinder;
 }
 
 export interface MergedReplayResult {
@@ -113,6 +117,9 @@ export interface MergedReplayResult {
   trajectory: TrajectorySample[];
   deskewAppliedA: number;
   deskewAppliedB: number;
+  // With removeBody: points dropped, and spins left uncut because gravity was not known yet.
+  bodyPointsRemoved: number;
+  bodySpinsUncut: number;
 }
 
 export interface TrajectorySample {
@@ -409,6 +416,10 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   const cwd = path.resolve('clients/kiss-icp');
   const deskewWorker = capture.imu ? new DeskewWorker({ cwd, python, ...capture.imu }) : null;
   if (deskewWorker) await deskewWorker.ready();
+  if (options.removeBody && !deskewWorker) {
+    throw new Error('removing the operator needs the IMU (its accelerometer gives up), and this capture has none in use');
+  }
+  const gravity = options.removeBody ? new GravityEstimate() : null;
   const joiner =
     deskewWorker &&
     new HeadJoiner({ extrinsic, aFromImuXyzw: capture.aFromImuXyzw, deskewA: deskewWorker, deskewB: deskewWorker });
@@ -472,6 +483,8 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   let pointsB = 0;
   let deskewAppliedA = 0;
   let deskewAppliedB = 0;
+  let bodyPointsRemoved = 0;
+  let bodySpinsUncut = 0;
   let imuFeedIndex = 0;
   let prev: { xyz: [number, number, number]; q: [number, number, number, number] } | null = null;
   let pathLengthM = 0;
@@ -492,6 +505,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
         ) {
           deskewWorker.sendImu(deskewImuFrames[imuFeedIndex].payload);
           worker.sendImu(deskewImuFrames[imuFeedIndex].payload);
+          gravity?.add(deskewImuFrames[imuFeedIndex].payload);
           imuFeedIndex += 1;
         }
       }
@@ -499,7 +513,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
       const joined = joiner ? await joiner.join(pair, offsetA!, options.deskewOffsetBUs) : null;
       if (joined?.deskewedA) deskewAppliedA += 1;
       if (joined?.deskewedB) deskewAppliedB += 1;
-      const mergedSpin = joined ?? mergePair(pair, x, pair.a.spin.points, pair.b && pair.b.spin.points);
+      let mergedSpin = joined ?? mergePair(pair, x, pair.a.spin.points, pair.b && pair.b.spin.points);
       const nA = pair.a.spin.points.length / 3;
       pointsA += nA;
       if (pair.b) {
@@ -507,6 +521,16 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
         pointsB += mergedSpin.points.length / 3 - nA;
       } else {
         aOnly += 1;
+      }
+      if (options.removeBody) {
+        const up = gravity!.up();
+        if (up) {
+          const cut = removeBody(mergedSpin.points, mergedSpin.timestamps, up, options.removeBody);
+          bodyPointsRemoved += cut.removed;
+          mergedSpin = { ...mergedSpin, points: cut.points, timestamps: cut.timestamps };
+        } else {
+          bodySpinsUncut += 1;
+        }
       }
       const result = await worker.registerSpin(mergedSpin.points, mergedSpin.timestamps, {
         t0Us: mergedSpin.t0Us,
@@ -645,6 +669,8 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
     trajectory,
     deskewAppliedA,
     deskewAppliedB,
+    bodyPointsRemoved,
+    bodySpinsUncut,
   };
 }
 
@@ -657,7 +683,7 @@ function parseArgs(argv: string[]): MergedReplayOptions {
   const sessionB = values.get('--session-b');
   if (!sessionA || !sessionB) {
     throw new Error(
-      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir data] [--data-dir-b <dir>] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>] [--imu off]',
+      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir data] [--data-dir-b <dir>] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>] [--imu off] [--remove-body on]',
     );
   }
   const dataDir = values.get('--data-dir') ?? 'data';
@@ -670,6 +696,7 @@ function parseArgs(argv: string[]): MergedReplayOptions {
     maxSeconds: values.get('--max-seconds') ? Number(values.get('--max-seconds')) : undefined,
     trajectoryOut: values.get('--trajectory-out'),
     ...(values.get('--imu') === 'off' ? { useImu: false } : {}),
+    ...(values.get('--remove-body') === 'on' ? { removeBody: DEFAULT_BODY_CYLINDER } : {}),
     imuJournalPath: values.get('--imu-journal'),
     ...(values.get('--deskew-offset-a-us') ? { deskewOffsetAUs: Number(values.get('--deskew-offset-a-us')) } : {}),
     ...(values.get('--deskew-offset-b-us') ? { deskewOffsetBUs: Number(values.get('--deskew-offset-b-us')) } : {}),

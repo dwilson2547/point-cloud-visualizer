@@ -62,3 +62,8 @@ test('takes a near cut in metres, with the walk name in either place', () => {
   assert.throws(() => parseRequest(['--min-range']), /metres/);
   assert.throws(() => parseRequest(['--min-range', 'far']), /metres/);
 });
+
+test('takes --remove-body with the other options', () => {
+  assert.deepEqual(parseRequest(['--again', '--remove-body', '2217']), { list: false, again: true, match: '2217', removeBody: true });
+  assert.equal(parseRequest([]).removeBody, undefined);
+});
