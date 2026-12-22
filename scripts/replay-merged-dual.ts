@@ -486,6 +486,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   let bodyPointsRemoved = 0;
   let bodySpinsUncut = 0;
   let imuFeedIndex = 0;
+  let gravityIndex = 0;
   let prev: { xyz: [number, number, number]; q: [number, number, number, number] } | null = null;
   let pathLengthM = 0;
   let totalRotationDeg = 0;
@@ -505,7 +506,6 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
         ) {
           deskewWorker.sendImu(deskewImuFrames[imuFeedIndex].payload);
           worker.sendImu(deskewImuFrames[imuFeedIndex].payload);
-          gravity?.add(deskewImuFrames[imuFeedIndex].payload);
           imuFeedIndex += 1;
         }
       }
@@ -523,6 +523,11 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
         aOnly += 1;
       }
       if (options.removeBody) {
+        // Its own cursor: up as of this spin, not 5 s ahead like the deskew feed above.
+        while (gravityIndex < deskewImuFrames.length && deskewImuFrames[gravityIndex].wallUs <= pair.a.arrivalUs) {
+          gravity!.add(deskewImuFrames[gravityIndex].payload);
+          gravityIndex += 1;
+        }
         const up = gravity!.up();
         if (up) {
           const cut = removeBody(mergedSpin.points, mergedSpin.timestamps, up, options.removeBody);

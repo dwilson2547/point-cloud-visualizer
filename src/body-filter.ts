@@ -12,6 +12,7 @@
 import { IMU_RECORD_BYTES } from './protocol.js';
 
 const ACCEL_KIND = 1;
+const GYRO_KIND = 2;
 const TS_MODULUS = 2 ** 32;
 // A gap longer than this restarts the low-pass instead of blending across it.
 const MAX_GAP_US = 1_000_000;
@@ -37,40 +38,79 @@ export const DEFAULT_BODY_CYLINDER: BodyCylinder = {
   topM: 0.6,
 };
 
-// Accelerometer low-pass: the mean specific force over the last ~tau is "up" (at rest an
-// accelerometer reads +1 g away from the ground; walking accelerations average out).
+// Time from `last` to `ts` on the IMU's wrapping 32-bit µs clock: negative when `ts` is
+// behind (a repeated or reordered record), not a near-2^32 jump forward.
+function stepUs(last: number, ts: number): number {
+  const d = (ts - last + TS_MODULUS) % TS_MODULUS;
+  return d >= TS_MODULUS / 2 ? d - TS_MODULUS : d;
+}
+
+// Complementary filter, the same as clients/kiss-icp/pcv_kiss_icp/gravity.py: the
+// accelerometer low-passed over ~tau is "up" (at rest it reads +1 g away from the ground;
+// walking accelerations average out), and between its samples the estimate is turned by
+// the gyro, so a quick tilt is followed at once instead of a second later.
 export class GravityEstimate {
   private g: [number, number, number] | null = null;
-  private lastTsUs: number | null = null;
+  private lastAccelUs: number | null = null;
+  private lastGyroUs: number | null = null;
   private seenUs = 0;
 
   constructor(private readonly tauUs = 1_000_000) {}
 
   // records: whole BNO085 wire records (kind, flags, seq, ts_us, x, y, z), as framed by
-  // ImuRecordFramer. Other kinds (the gyro) are skipped.
+  // ImuRecordFramer. Accelerometer (m/s²) and gyro (rad/s) are used; other kinds skipped.
   add(records: Buffer): void {
     for (let o = 0; o + IMU_RECORD_BYTES <= records.byteLength; o += IMU_RECORD_BYTES) {
-      if (records[o] !== ACCEL_KIND) continue;
+      const kind = records[o];
+      if (kind !== ACCEL_KIND && kind !== GYRO_KIND) continue;
       const ts = records.readUInt32LE(o + 4);
-      const a: [number, number, number] = [
-        records.readFloatLE(o + 8),
-        records.readFloatLE(o + 12),
-        records.readFloatLE(o + 16),
-      ];
-      if (!a.every(Number.isFinite)) continue;
-      const dt = this.lastTsUs === null ? 0 : (ts - this.lastTsUs + TS_MODULUS) % TS_MODULUS;
-      this.lastTsUs = ts;
-      if (this.g === null || dt <= 0 || dt > MAX_GAP_US) {
-        if (this.g === null || dt > MAX_GAP_US) {
-          this.g = a;
-          this.seenUs = 0;
-        }
-        continue;
-      }
-      const alpha = Math.min(1, dt / this.tauUs);
-      for (let i = 0; i < 3; i += 1) this.g[i] += alpha * (a[i] - this.g[i]);
-      this.seenUs += dt;
+      const v: [number, number, number] = [records.readFloatLE(o + 8), records.readFloatLE(o + 12), records.readFloatLE(o + 16)];
+      if (!v.every(Number.isFinite)) continue;
+      if (kind === ACCEL_KIND) this.addAccel(ts, v);
+      else this.addGyro(ts, v);
     }
+  }
+
+  private addAccel(ts: number, a: [number, number, number]): void {
+    if (this.g === null || this.lastAccelUs === null) {
+      this.g = a;
+      this.lastAccelUs = ts;
+      return;
+    }
+    const dt = stepUs(this.lastAccelUs, ts);
+    if (dt <= 0) return; // repeated or behind: skip it, keep the estimate
+    this.lastAccelUs = ts;
+    if (dt > MAX_GAP_US) {
+      // A real gap: start again rather than blend across it.
+      this.g = a;
+      this.seenUs = 0;
+      this.lastGyroUs = null;
+      return;
+    }
+    const alpha = Math.min(1, dt / this.tauUs);
+    for (let i = 0; i < 3; i += 1) this.g[i] += alpha * (a[i] - this.g[i]);
+    this.seenUs += dt;
+  }
+
+  private addGyro(ts: number, w: [number, number, number]): void {
+    if (this.g === null) return;
+    if (this.lastGyroUs === null) {
+      this.lastGyroUs = ts;
+      return;
+    }
+    const dt = stepUs(this.lastGyroUs, ts);
+    if (dt <= 0) return;
+    this.lastGyroUs = ts;
+    if (dt > MAX_GAP_US) return;
+    // The body turned by w·dt, so a fixed vector turns the other way in body axes:
+    // g' = g - (w·dt) × g, length kept.
+    const s = dt / 1e6;
+    const [wx, wy, wz] = [w[0] * s, w[1] * s, w[2] * s];
+    const [gx, gy, gz] = this.g;
+    const n0 = Math.hypot(gx, gy, gz);
+    const r: [number, number, number] = [gx - (wy * gz - wz * gy), gy - (wz * gx - wx * gz), gz - (wx * gy - wy * gx)];
+    const n1 = Math.hypot(...r);
+    if (n0 > 1e-6 && n1 > 1e-6) this.g = [(r[0] * n0) / n1, (r[1] * n0) / n1, (r[2] * n0) / n1];
   }
 
   // Unit up vector, or null until a time constant's worth of samples has been folded in,

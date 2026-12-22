@@ -31,10 +31,10 @@ test('gravity is unknown until a time constant of accelerometer data has arrived
   close(g.up()!, [0, 0, -1]);
 });
 
-test('gyro records in the same stream are not taken for gravity', () => {
+test('gyro records are not averaged in as accelerometer readings', () => {
   const g = new GravityEstimate(100_000);
   const mixed = records(
-    Array.from({ length: 40 }, (_, i) => (i % 2 ? [2, i * 10_000, 5, 5, 5] : [1, i * 10_000, 9.81, 0, 0]) as [number, number, number, number, number]),
+    Array.from({ length: 40 }, (_, i) => (i % 2 ? [2, i * 10_000, 0, 0, 0] : [1, i * 10_000, 9.81, 0, 0]) as [number, number, number, number, number]),
   );
   g.add(mixed);
   close(g.up()!, [1, 0, 0]);
@@ -114,4 +114,21 @@ test('an empty cloud passes through', () => {
   const r = removeBody(new Float64Array(0), new Float64Array(0), [0, 0, 1], DEFAULT_BODY_CYLINDER);
   assert.equal(r.removed, 0);
   assert.equal(r.points.length, 0);
+});
+
+test('a repeated or reordered record is skipped, not taken for a 71-minute gap', () => {
+  const g = new GravityEstimate(100_000);
+  g.add(accel(1_000_000, 30, [0, 0, 9.81]));
+  const before = g.up()!;
+  g.add(records([[1, 1_150_000, 9.81, 0, 0]])); // behind the last (1,290,000)
+  assert.deepEqual(g.up(), before);
+});
+
+test('the gyro turns the estimate between accelerometer samples', () => {
+  const g = new GravityEstimate(1_000_000);
+  g.add(accel(0, 200, [0, 0, 9.81])); // 2 s level
+  // Roll at 1 rad/s about x for 0.3 s, with no accelerometer samples in between.
+  g.add(records(Array.from({ length: 31 }, (_, i) => [2, 2_000_000 + i * 10_000, 1, 0, 0] as [number, number, number, number, number])));
+  // A fixed up turns by -0.3 rad about x in body axes: (0, sin 0.3, cos 0.3).
+  close(g.up()!, [0, Math.sin(0.3), Math.cos(0.3)], 0.01);
 });
