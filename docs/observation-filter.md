@@ -121,12 +121,29 @@ shadows its own trail (⚠ unverified). Tried, on the 5070, results looked at in
 | World voxels never hit from beyond X m | 4.5 % at 1.2 m, 24 % at 2 m, 56 % at 3 m | **does not work for this rig**: the tilted ±15° bands see most surfaces only from close by, so it eats real structure long before it reaches the feet |
 | **Per-spin body cylinder** (below), plus the rig-frame cells | 8.1 % | **best so far**: trail, foot and head gone; some wall and ceiling removed, coverage of the kept map still good |
 
-**Body cylinder.** Up = the smallest-spread axis of the walk's path (it stays on one floor). In a level frame
-that turns with the rig, the head is a dense column at (0.46, −0.43) m, 0.64 m beside the rig, 0.12–0.58 m
-above it; the floor is 1.07–1.23 m below (operator 1.75 m tall, rig held a bit below shoulder height). Each
-spin drops points within 0.45 m of the vertical line through the head, from 1.6 m below to 0.75 m above the
-rig. Radius 0.35 / 0.45 / 0.55 m removes 5.9 / 8.1 / 10.7 %. Static geometry survives because it is cut
-only in the spins where the operator stood next to it. Caveat: the rig's height along that up axis varies
-by 0.35 m (sd) over the walk, so the map is a few degrees off level or the poses drift; the cylinder's ends
-are the parts this affects. Not yet tried: applying it before odometry, so the poses improve too.
-Scripts were run by hand (`selfcheck.py`, `bodyframe.py`, `selfcheck3.py`), not committed.
+**Body cylinder.** In a level frame that turns with the rig, the body is a dense column centred 0.62 m beside
+the rig. Each spin drops points within 0.45 m of the vertical line through it. Radius 0.35 / 0.45 / 0.55 m
+removed 5.9 / 8.1 / 10.7 % (on the finished map). Static geometry survives because it is cut only in the spins
+where the operator stood next to it.
+
+**Up must come from the accelerometer.** The hand-run check took up from the walk's path (its smallest-spread
+axis) and picked the sign by which side had more points: wrong. In the IMU's axes the accelerometer reads up
+≈ +z, and the column around the operator confirms it: densest 0.1–0.6 m *below* the rig (chest, the arm
+holding it), a flat ceiling 1.1–1.2 m above. So the `selfcheck3` cylinder stood upside down, reaching 1.6 m up
+(the ceiling the user saw cut) and only 0.75 m down. Rig ≈ 1.3 m off the floor; top of the head ≈ 0.45 m
+above the rig.
+
+**Built in: `join-walk --remove-body`** (`src/body-filter.ts`, 2026-12-22). Applied to each joined cloud
+before odometry; up = accelerometer low-passed over 1 s and turned by the gyro between samples
+(as `gravity.py`), read only up to the spin's arrival. Cylinder 0.45 m, from 1.45 m below to 0.6 m above the
+rig. On the 5070, walk `221715`, the same code with and without it:
+
+| | end from start | path | removed |
+|---|---|---|---|
+| `-joined-3`, without | 0.22 m | 53.2 m | — |
+| `-joined-4`, `--remove-body` | 0.20 m | 54.2 m | 7.86M points, 6.7 % (14 spins at the start uncut while gravity settled) |
+
+The poses barely moved: 2 cm on one walk is within what a rerun could change, so this shows no harm rather
+than a gain. ⚠ The cylinder's place and size fit one operator and one way of holding the rig; it is not
+learned per walk. Not yet in the live join.
+
