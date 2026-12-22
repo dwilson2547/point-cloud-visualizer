@@ -137,6 +137,9 @@ def main() -> None:
     )
     parser.add_argument("--ray-stride", type=int, default=2, help="Subsample rays by N for speed (default: 2)")
     parser.add_argument("--max-ray-range", type=float, default=15.0, help="Max ray length in meters (default: 15.0)")
+    parser.add_argument(
+        "--max-batches", type=int, default=None, help="Use only the first N batches (for timing a long session)"
+    )
     parser.add_argument("--out-ply", help="Optional output ASCII/binary PLY path")
     parser.add_argument("--out-log", help="Optional cleaned .log path (filters original batches)")
     parser.add_argument(
@@ -164,10 +167,36 @@ def main() -> None:
 
     # Pass 1: accumulate hits and mean world points per voxel.
     print(f"Pass 1: accumulating hits from {args.session_id} (trim={min_seq}..{max_seq}, voxel={vsz}m)...")
+    # Memory: world points are kept as float32 for pass 2 (12 B/point), and hits are
+    # reduced to per-voxel counts every PARTIAL_BATCHES batches instead of holding
+    # every point's key and float64 position at once. The old all-at-once version
+    # needed roughly 10 GB for the 116M-point joined walk walk-2026-12-20-221715,
+    # more than the Wyse 5070 has.
+    PARTIAL_BATCHES = 200
+    want_centroids = bool(args.out_ply)
     batches = []
-    hit_keys_list = []
-    world_pts_list = []
+    pending_keys: list[np.ndarray] = []
+    pending_pts: list[np.ndarray] = []
+    part_keys: list[np.ndarray] = []
+    part_counts: list[np.ndarray] = []
+    part_sums: list[np.ndarray] = []
+
+    def flush_pending() -> None:
+        if not pending_keys:
+            return
+        keys = np.concatenate(pending_keys)
+        uk, inv, cnt = np.unique(keys, return_inverse=True, return_counts=True)
+        part_keys.append(uk)
+        part_counts.append(cnt.astype(np.int64))
+        if want_centroids:
+            pts = np.concatenate(pending_pts).astype(np.float64)
+            part_sums.append(np.stack([np.bincount(inv, weights=pts[:, a], minlength=len(uk)) for a in range(3)], axis=1))
+        pending_keys.clear()
+        pending_pts.clear()
+
     for hdr, payload in iter_log_batches(log_path, min_seq, max_seq):
+        if args.max_batches is not None and len(batches) >= args.max_batches:
+            break
         pose = fused_poses.get(hdr["sequence"], hdr["pose"])
         pts, _ = decode_batch_points(payload, hdr.get("point_format", "xyz_rgb_i_v1"))
         if len(pts) == 0:
@@ -176,25 +205,29 @@ def main() -> None:
         t = np.asarray(pose["translation_m"], dtype=np.float64)
         wpts = pts @ R.T + t
         ijk = np.floor(wpts / vsz).astype(np.int64)
-        keys = pack_voxels(ijk)
-        hit_keys_list.append(keys)
-        world_pts_list.append(wpts)
-        batches.append((t, wpts))
+        pending_keys.append(pack_voxels(ijk))
+        wpts32 = wpts.astype(np.float32)
+        if want_centroids:
+            pending_pts.append(wpts32)
+        batches.append((t, wpts32))
+        if len(pending_keys) >= PARTIAL_BATCHES:
+            flush_pending()
+    flush_pending()
 
     if not batches:
         raise SystemExit("No batches matched.")
 
-    all_keys = np.concatenate(hit_keys_list)
-    all_wpts = np.concatenate(world_pts_list)
-    del hit_keys_list, world_pts_list
-
-    uniq_keys, inv, hit_counts = np.unique(all_keys, return_inverse=True, return_counts=True)
-    # Compute voxel centroids for export / reporting.
-    sums = np.zeros((len(uniq_keys), 3), dtype=np.float64)
-    np.add.at(sums, inv, all_wpts)
-    centroids = sums / hit_counts[:, None]
-    del all_keys, all_wpts, inv, sums
-    print(f"  {len(batches)} batches -> {len(uniq_keys):,} occupied voxels ({time.time() - t_start:.1f}s)")
+    all_keys = np.concatenate(part_keys)
+    uniq_keys, inv = np.unique(all_keys, return_inverse=True)
+    hit_counts = np.bincount(inv, weights=np.concatenate(part_counts), minlength=len(uniq_keys)).astype(np.int64)
+    centroids = None
+    if want_centroids:
+        sums = np.concatenate(part_sums)
+        centroids = np.stack([np.bincount(inv, weights=sums[:, a], minlength=len(uniq_keys)) for a in range(3)], axis=1)
+        centroids /= hit_counts[:, None]
+        del sums
+    del all_keys, inv, part_keys, part_counts, part_sums
+    print(f"  {len(batches)} batches -> {len(uniq_keys):,} occupied voxels ({time.time() - t_start:.1f}s)", flush=True)
 
     # Pass 2: march rays from sensor origin to (endpoint - 2*vsz) and count pass-throughs on occupied voxels.
     print(f"Pass 2: ray-traversal pass-throughs (stride={args.ray_stride}, max_range={args.max_ray_range}m)...")
@@ -202,8 +235,10 @@ def main() -> None:
     margin = max(2.0 * vsz, 0.12)
     step = vsz * 0.9
 
-    for origin, wpts in batches:
-        sub = wpts[:: args.ray_stride]
+    for bi, (origin, wpts) in enumerate(batches):
+        if bi and bi % 100 == 0:
+            print(f"  {bi}/{len(batches)} batches ({time.time() - t_start:.0f}s)", flush=True)
+        sub = wpts[:: args.ray_stride].astype(np.float64)
         vec = sub - origin
         dists = np.linalg.norm(vec, axis=1)
         valid = (dists > margin + vsz) & (dists <= args.max_ray_range)
