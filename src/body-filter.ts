@@ -26,15 +26,15 @@ export interface BodyCylinder {
   topM: number;
 }
 
-// Measured on walk-2026-12-20-221715 (1.75 m operator, rig a bit below shoulder height):
-// head column 0.64 m beside the rig, top of the head 0.58 m above it, floor 1.07-1.23 m
-// below. Radius 0.45 m removed 8.1 % of the points, and in the viewer left the floor and
-// walls well covered.
+// From walk-2026-12-20-221715 (1.75 m operator, rig held at chest height), in the IMU's
+// axes with up from the accelerometer (+z): the body is a column centred 0.62 m beside the
+// rig, densest 0.1-0.6 m below it; the ceiling over the head is 1.1-1.2 m above, which puts
+// the rig about 1.3 m off the floor and the top of the head about 0.45 m above the rig.
 export const DEFAULT_BODY_CYLINDER: BodyCylinder = {
   axisPointM: [-0.42, 0.46, 0],
   radiusM: 0.45,
-  bottomM: -1.6,
-  topM: 0.65,
+  bottomM: -1.45,
+  topM: 0.6,
 };
 
 // Accelerometer low-pass: the mean specific force over the last ~tau is "up" (at rest an
