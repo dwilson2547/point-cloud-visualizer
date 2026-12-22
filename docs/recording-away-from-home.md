@@ -104,6 +104,7 @@ the map at the end, and finishes by itself if the connection drops. The map appe
 | `join-walk --list` | all walks, and which are joined |
 | `join-walk 2217` | the walk with `2217` in its name |
 | `join-walk --again` | join the newest walk once more, as `...-joined-2` |
+| `join-walk --again --min-range 0.8` | the same, leaving out returns nearer than 0.8 m to either lidar (default 0.5 m). The person carrying the rig shows up 0.54–0.68 m from the lidar in walk `221715` |
 
 Allow twice the length of the walk. On the 5070 the 262 s walk `walk-2026-12-20-221715` took 7 min 49 s, 1.8 times
 its length, with all 2,618 spins joined and at most 1.0 GB of memory in use (measured 2026-12-20). Before spins were

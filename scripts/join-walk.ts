@@ -5,6 +5,8 @@
 //   join-walk 2217            the walk whose name contains "2217"
 //   join-walk --list          every walk, and which are joined
 //   join-walk --again [walk]  join it once more, under a new name
+//   join-walk --min-range 0.8 cut returns nearer than 0.8 m to a lidar (default: the
+//                             capture's, 0.5 m), to keep the person carrying the rig out
 //
 // The work is done by scripts/replay-merged-dual.ts; this picks the recordings, refuses
 // while something is recording, and shows progress. Installed as a command by linking
@@ -41,16 +43,22 @@ export interface Request {
   list: boolean;
   again: boolean;
   match?: string;
+  minRange?: number;
 }
 
 export type Plan = { walk: Walk; outputId: string } | { refuse: string };
 
 export function parseRequest(argv: string[]): Request {
   const request: Request = { list: false, again: false };
-  for (const arg of argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
     if (arg === '--list' || arg === '-l') request.list = true;
     else if (arg === '--again') request.again = true;
-    else if (arg.startsWith('-')) throw new Error('usage: join-walk [--list] [--again] [part of the walk name]');
+    else if (arg === '--min-range') {
+      const metres = Number(argv[(i += 1)]);
+      if (!Number.isFinite(metres) || metres < 0 || metres > 5) throw new Error('--min-range takes metres, e.g. --min-range 0.8');
+      request.minRange = metres;
+    } else if (arg.startsWith('-')) throw new Error('usage: join-walk [--list] [--again] [--min-range <m>] [part of the walk name]');
     else if (request.match !== undefined) throw new Error('give one walk at a time');
     else request.match = arg;
   }
@@ -150,7 +158,8 @@ async function main(): Promise<void> {
   process.stderr.on('error', () => {});
 
   const total = walk.spins > 0 ? ` of about ${walk.spins}` : '';
-  console.log(`Joining ${walk.name}. Reading both recordings first.`);
+  const cut = request.minRange !== undefined ? `, cutting returns nearer than ${request.minRange} m` : '';
+  console.log(`Joining ${walk.name}${cut}. Reading both recordings first.`);
   const started = Date.now();
   const progress = setInterval(() => {
     void fetchSessions(PORT_A)
@@ -166,6 +175,7 @@ async function main(): Promise<void> {
       journalBPath: path.join(dirB, 'log', `${walk.name}-b.raw`),
       serverUrl: `ws://localhost:${PORT_A}/ws/ingest`,
       replaySessionId: outputId,
+      ...(request.minRange !== undefined ? { minRange: request.minRange } : {}),
     });
     console.log(
       `Done in ${minutes((Date.now() - started) / 1000)}: ${result.mergedSpins} spins from both lidars, ` +

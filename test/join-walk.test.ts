@@ -54,3 +54,11 @@ test('says so when the name fits no walk or several', () => {
   assert.match(refusal(['walk-2026'], []), /more than one walk/);
   assert.throws(() => parseRequest(['--nope']), /usage/);
 });
+
+test('takes a near cut in metres, with the walk name in either place', () => {
+  assert.deepEqual(parseRequest(['--again', '--min-range', '0.8', '2217']), { list: false, again: true, match: '2217', minRange: 0.8 });
+  assert.equal(parseRequest(['2217', '--min-range', '1']).minRange, 1);
+  assert.equal(parseRequest([]).minRange, undefined);
+  assert.throws(() => parseRequest(['--min-range']), /metres/);
+  assert.throws(() => parseRequest(['--min-range', 'far']), /metres/);
+});
