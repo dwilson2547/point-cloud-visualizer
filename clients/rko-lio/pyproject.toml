@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pcv-rko-lio"
+version = "0.1.0"
+description = "RKO-LIO lidar-inertial odometry for dual-head walks, next to the KISS-ICP pipeline"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=2.2,<3",
+  # The wrapper uses the package's LIO class and its config names, which are not a stable API yet.
+  "rko-lio==0.4.3",
+  "scipy>=1.14,<2",  # compare.py only
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<9"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pcv_rko_lio*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

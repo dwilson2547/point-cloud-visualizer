@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Runs scripts/rko-walk.ts from anywhere, also over a plain `ssh host`, where nvm's node is not on the PATH.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
+if ! command -v node >/dev/null; then
+  newest=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)
+  [ -n "$newest" ] || { echo "rko-walk: node not found" >&2; exit 1; }
+  export PATH="$newest:$PATH"
+fi
+exec node --import tsx scripts/rko-walk.ts "$@"
