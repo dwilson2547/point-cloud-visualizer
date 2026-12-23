@@ -22,14 +22,9 @@ no default has changed.
 
 ## Recordings that can lose data (`docs/phone-control.md`, `docs/recording-away-from-home.md`)
 
-- [ ] Stop and shutdown while the server is out of reach drop what is not sent: the forwarder deletes its spool on close. A
-      dropout is also held in memory until the connection is reported closed, not on the SSD. Send new frames to the spool
-      once the socket backs up, keep the spool on Stop, and deliver it later. Then test a dropout of several minutes.
-- [ ] ⚠ From reading the code, not tried: when a connection ends, frames the forwarder had already handed to it are lost,
-      because only frames that come in after that go to the SSD. And a replayed segment counts as arrived after 300 ms without
-      an ack, also when the link has only stalled. A ping that the server answers after the frames would tell for certain.
-- [ ] Packets that were sent twice after a broken replay look like a lidar restart to `join-walk` and the live join. Drop the
-      ones the recording already has.
+- [ ] **Before the next walk:** install the new forwarder on the Wyse 3040 (`git pull`, then `edge/pcv-edge-ctl/install.sh` for
+      the longer stop time and the UDP buffer). Until then it can still shuffle or lose packets when the link breaks.
+- [ ] Then a real dropout of several minutes, and a Stop out of range followed by `--deliver`.
 
 ## Live map on the 5070 (`docs/wyse-5070-server-node.md`)
 
@@ -38,7 +33,7 @@ no default has changed.
       steps in `docs/dual-vlp16-head.md`.
 - [ ] It falls behind after about 3 minutes with a viewer open (not without one, since `61f6ee7`): the viewer's map tile refresh
       (`refreshLiveBases`) grows with the map. Replay the same walk for its full 262 s with a viewer on each server.
-- [ ] Gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
+- [ ] The live maps of each lidar fall behind by up to a minute on a fast walk (`docs/issues/2026_12_23_data_dropped_when_behind.md`).
 
 ## Storage
 

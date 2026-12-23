@@ -186,8 +186,8 @@ The chunk store is configurable by environment variables:
 - `CHUNK_SIZE_METERS` — world chunk edge length (default: `2`)
 - `FLUSH_POINT_THRESHOLD` — flush a dirty chunk after this many buffered points (default: `50000`)
 - `MAX_DIRTY_CHUNKS` — flush oldest dirty chunks when this cache size is exceeded (default: `128`)
-- `MAX_CHUNKS_PER_BATCH` — reject a batch spanning more spatial chunks than this (default: `128`;
-  cannot exceed the effective `MAX_DIRTY_CHUNKS` resident budget)
+- `MAX_CHUNKS_PER_BATCH` — reject a batch spanning more spatial chunks than this (default: `65536`, which no
+  real spin reaches; a batch larger than `MAX_DIRTY_CHUNKS` is stored all the same)
 - `MAX_POINTS_PER_BATCH` — hard ingest batch limit (default: `1000000`)
 - `MAX_RETAINED_POSES` — recent poses retained per active session (default: `64`)
 - `MAX_VIEWER_BUFFERED_BYTES` — disconnect viewers that stop consuming before their outbound queue

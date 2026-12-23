@@ -203,8 +203,8 @@ good all the same.
   itself when the opened recording has no map of its own, which is what the phone's link opens.
 - For the first 3 s only A is in it, until B's clock is matched. The same after B restarts, or when B
   is silent for 1.5 s.
-- When it falls a second behind it leaves out every second pair, at three seconds two of three. Its log says
-  how many: `journalctl -u pcv-live-join`.
+- It leaves no pair out: when it falls behind, the map comes later. The two tables below are from before 2026-12-23, when it
+  skipped pairs to catch up.
 - It needs the IMU in A's recording. Without it, or once A restarts, there is no live map for that walk.
 
 Replayed `walk-2026-12-20-221715` (262 s, 2,618 spins), compared with the full join afterwards:

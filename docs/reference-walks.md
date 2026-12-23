@@ -29,6 +29,11 @@ clients/rko-lio/setup.sh     # also scores the maps; clients/kiss-icp/setup.sh f
 | `walk1` (`test-walk1`) | `dual-room-walk-2026-12-14`, 137-302 s of A | parked, a walk, and parked again 2 cm from the start |
 | `house` | `walk-2026-12-20-221715`, all 262 s | two full turns through the house; ends 0.23 m from the start. Only in `e2e:full` |
 
+**`walk1` has poor IMU data** (checked 2026-12-23). Its blocks were cut in the middle of records, which the reader repairs, but by
+their numbers 27,000 of about 85,000 records are not in it. ⚠ Not known whether they were lost or the firmware of that day skipped
+numbers. Use it to see whether a change breaks something, not to choose between engines. The recordings from 2026-12-20 on
+miss 0 to 4 records each.
+
 To add one, begin and end parked for at least 2 s in the same place, and cut both lidars by A's clock:
 
 ```bash

@@ -1,7 +1,7 @@
 # The forwarder exits when the link breaks while it resends
 
 **Date:** 2026-12-21
-**Component:** `src/forwarder-spool.ts` (`replayOldest`), `src/vlp16-forwarder.ts`
+**Component:** `src/forwarder-spool.ts` (`replayOldest`; replaced 2026-12-23 by `src/forwarder-outbox.ts`), `src/vlp16-forwarder.ts`
 **Severity:** High. That lidar's recording ends for the rest of the walk.
 **Status:** Fixed, on the Wyse 3040 since 2026-12-21. Not tried on a real walk yet.
 

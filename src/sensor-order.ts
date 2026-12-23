@@ -5,6 +5,7 @@
 // Those recordings are complete, only shuffled. Every packet carries its sensor's clock, so
 // the order can be had back. The file on disk is never changed.
 
+import { IMU_KIND_ACCEL, IMU_KIND_STATUS } from './imu-log.js';
 import { IMU_RECORD_BYTES, RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET } from './protocol.js';
 
 const PACKET_BYTES = 1206;
@@ -72,6 +73,13 @@ function sorted<T extends Frame>(
   return { frames: done, moved, repeated };
 }
 
+function startsWithRecords(payload: Buffer): boolean {
+  for (let at = 1; at < payload.byteLength; at += IMU_RECORD_BYTES) {
+    if (payload[at] < IMU_KIND_ACCEL || payload[at] > IMU_KIND_STATUS || payload[at + 1] !== 0) return false;
+  }
+  return true;
+}
+
 const imuSeq = (payload: Buffer, record: number): number => payload.readUInt16LE(1 + record * IMU_RECORD_BYTES + IMU_SEQ_AT);
 const lastRecord = (payload: Buffer): number => (payload.byteLength - 1) / IMU_RECORD_BYTES - 1;
 
@@ -93,8 +101,11 @@ export function inSensorOrder<T extends Frame>(frames: T[], tagged: boolean): Re
     (before, frame, after) =>
       before !== undefined && after.us - before.us > 1.5 * PACKET_US && frame.us - before.us > PACKET_US / 2,
   );
-  const imu = sorted(
-    frames.filter(isImu),
+  // The forwarder of 2026-12-14 lost track of where records start (docs/issues/2026_12_15_*), so one
+  // can start anywhere in its blocks. src/imu-framer.ts finds them; there is no order to read here.
+  const imuFrames = frames.filter(isImu);
+  const imu = !imuFrames.every(({ payload }) => startsWithRecords(payload)) ? { frames: imuFrames, moved: 0, repeated: 0 } : sorted(
+    imuFrames,
     ({ payload }) => payload.readUInt32LE(1 + IMU_TS_AT),
     IMU_CLOCK,
     (before, frame, after) => {

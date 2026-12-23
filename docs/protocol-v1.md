@@ -232,6 +232,11 @@ Sent by the server in response to `create_session` or `resume_session`.
 
 If the session cannot be created or resumed, the server should send `error`.
 
+For a raw capture it also has `received_frames`: how many frames of this session are in the recording. A forwarder that comes
+back sends the next one (they count from 0). A `resume_session` replaces a connection of the same publisher that is still
+open. The server answers a WebSocket ping only after it has recorded every frame sent before it. On `close_session` it sends
+`close_ack` with the same count; the map may still be catching up.
+
 ### `pose_update`
 
 Sent by the client when pose changes independently of a point batch, or to establish the current

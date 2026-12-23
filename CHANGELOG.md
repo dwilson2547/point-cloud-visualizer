@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### No data is left out
+
+- A server that is behind reads on from the recording; the map is late instead of incomplete. A new connection continues the
+  same odometry, and a far-seeing spin no longer breaks the capture.
+- The forwarder keeps every frame until the server has recorded it, also across Stop. `--spool-max-gb` is gone.
+- Recordings that the old forwarder shuffled are put in order when they are read.
+
+Details: `docs/issues/2026_12_23_data_dropped_when_behind.md`.
+
 ### A second odometry to compare with
 
 - `rko-walk` maps a recorded walk with RKO-LIO, next to `join-walk`, which is unchanged.

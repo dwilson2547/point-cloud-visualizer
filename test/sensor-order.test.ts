@@ -74,3 +74,12 @@ test('IMU records are put back too, and by their numbers when their clock and co
   assert.equal(result.frames.length, 600);
   assert.equal(result.repeated, 40);
 });
+
+test('IMU blocks in which records start anywhere are left as they came', () => {
+  const stream = Buffer.alloc(400 * 20);
+  for (let n = 0; n < 400; n += 1) encodeImuRecord({ kind: 1 + (n % 2), flags: 0, seq: n, tsUs: 1e6 + n * 2_200, x: n, y: 1, z: 9.8 }, stream, n * 20);
+  const frames = arrive(
+    Array.from({ length: 199 }, (_, i) => ({ payload: Buffer.concat([Buffer.from([2]), stream.subarray(7 + i * 40, 7 + (i + 1) * 40)]), wallUs: 0 })),
+  );
+  assert.equal(inSensorOrder(frames, true).frames, frames);
+});

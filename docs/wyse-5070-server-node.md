@@ -146,5 +146,6 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
 - **Real capture into the two services (2026-12-20):** `walk-2026-12-20-212141-a` / `-b`, from the 3040 over
   its Wi-Fi, 68.6 s, with the rig's Wi-Fi down for 12 s in the middle. By the lidars' own packet times, 0 of
   51,657 and 0 of 51,693 packets are missing from the `.raw` files. The live map took 442 and 460 spins and
-  dropped 467, about a third: the backlog after the dropout is longer than the 100-spin queue.
+  dropped 467, about a third. Since 2026-12-23 none are dropped
+  ([why](issues/2026_12_23_data_dropped_when_behind.md)).
 - ⬜ Not measured: the NUC as the server.

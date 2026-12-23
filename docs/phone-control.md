@@ -38,11 +38,10 @@ checkout. It writes `/etc/pcv/edge.conf` once (NetworkManager, the WiFi interfac
 **What Start does** (`edge/pcv-edge-ctl/pcv-capture.sh`), about 15 s: finds the server, measures the IMU
 offset, then runs one forwarder per lidar as `walk-<date>-<time>-a` and `-b`.
 
-- **Stop or Shutdown out of range loses what has not been sent yet.** Go back into range and wait about
-  half a minute first. After the 12 s dropout above, data arrived again 27 s after it had stopped.
-- **A dropout is held in memory, not on the SSD, for as long as the connection counts as open.** The spool
-  stayed empty during that dropout. It starts only when the connection is reported closed, which Linux can
-  take about 15 minutes to do. ⚠ Longer dropouts are untested on the 3040 (1.9 GB RAM).
+- **Stop delivers first.** The forwarders send what the server does not have yet, for up to 10 minutes. What is left then
+  stays on the SSD; the log gives the `--deliver` command that sends it. Shutdown waits for the same.
+- **A dropout is held in memory for about 8 s of data, then on the SSD.** After 20 s without an answer the forwarder opens a
+  new connection. ⚠ Tested on the laptop, not on the 3040 yet.
 - `pcv-edge-ctl` owns `/dev/ttyACM0`. Anything else that opens the port steals bytes from it: use
   `--imu-port 8765` / `--imu-tcp 127.0.0.1:8765` for manual captures, and stop the service to flash.
 - Status lines are limited to 199 bytes by the firmware, which drops longer ones whole. `fit_status`
