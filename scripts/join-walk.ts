@@ -9,6 +9,9 @@
 //                             capture's, 0.5 m), to keep the person carrying the rig out
 //   join-walk --remove-body   drop the person carrying the rig from every spin before odometry
 //                             (src/body-filter.ts; sized for the 1.75 m operator of Dec 2026)
+//   join-walk --voxel-size 0.1 match each spin against a finer map (default 0.25 m). This is
+//                             KISS-ICP's own map for finding the pose; what the server stores
+//                             and shows stays at its 4 cm
 //
 // The work is done by scripts/replay-merged-dual.ts; this picks the recordings, refuses
 // while something is recording, and shows progress. Installed as a command by linking
@@ -48,6 +51,7 @@ export interface Request {
   match?: string;
   minRange?: number;
   removeBody?: boolean;
+  voxelSize?: number;
 }
 
 export type Plan = { walk: Walk; outputId: string } | { refuse: string };
@@ -63,7 +67,11 @@ export function parseRequest(argv: string[]): Request {
       const metres = Number(argv[(i += 1)]);
       if (!Number.isFinite(metres) || metres < 0 || metres > 5) throw new Error('--min-range takes metres, e.g. --min-range 0.8');
       request.minRange = metres;
-    } else if (arg.startsWith('-')) throw new Error('usage: join-walk [--list] [--again] [--min-range <m>] [--remove-body] [part of the walk name]');
+    } else if (arg === '--voxel-size') {
+      const metres = Number(argv[(i += 1)]);
+      if (!(metres >= 0.05 && metres <= 2)) throw new Error('--voxel-size takes metres from 0.05 to 2, e.g. --voxel-size 0.1');
+      request.voxelSize = metres;
+    } else if (arg.startsWith('-')) throw new Error('usage: join-walk [--list] [--again] [--min-range <m>] [--voxel-size <m>] [--remove-body] [part of the walk name]');
     else if (request.match !== undefined) throw new Error('give one walk at a time');
     else request.match = arg;
   }
@@ -165,6 +173,7 @@ async function main(): Promise<void> {
   const total = walk.spins > 0 ? ` of about ${walk.spins}` : '';
   const cut =
     (request.minRange !== undefined ? `, cutting returns nearer than ${request.minRange} m` : '') +
+    (request.voxelSize !== undefined ? `, matching with ${request.voxelSize} m voxels` : '') +
     (request.removeBody ? ', removing the person carrying the rig' : '');
   console.log(`Joining ${walk.name}${cut}. Reading both recordings first.`);
   const started = Date.now();
@@ -183,6 +192,7 @@ async function main(): Promise<void> {
       serverUrl: `ws://localhost:${PORT_A}/ws/ingest`,
       replaySessionId: outputId,
       ...(request.minRange !== undefined ? { minRange: request.minRange } : {}),
+      ...(request.voxelSize !== undefined ? { voxelSize: request.voxelSize } : {}),
       ...(request.removeBody ? { removeBody: DEFAULT_BODY_CYLINDER } : {}),
     });
     console.log(

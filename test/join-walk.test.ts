@@ -67,3 +67,13 @@ test('takes --remove-body with the other options', () => {
   assert.deepEqual(parseRequest(['--again', '--remove-body', '2217']), { list: false, again: true, match: '2217', removeBody: true });
   assert.equal(parseRequest([]).removeBody, undefined);
 });
+
+test('takes --voxel-size, and leaves it to the pipeline when it is not given', () => {
+  assert.deepEqual(parseRequest(['--again', '--voxel-size', '0.1', '--remove-body', '2217']), {
+    list: false, again: true, voxelSize: 0.1, removeBody: true, match: '2217',
+  });
+  assert.equal(parseRequest([]).voxelSize, undefined);
+  for (const bad of [['--voxel-size'], ['--voxel-size', '0'], ['--voxel-size', 'fine'], ['--voxel-size', '10']]) {
+    assert.throws(() => parseRequest(bad), /metres/);
+  }
+});
