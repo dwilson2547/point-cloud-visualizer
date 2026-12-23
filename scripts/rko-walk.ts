@@ -35,6 +35,7 @@ import { OdomWorker } from '../src/odom-worker.js';
 import { POINT_FORMAT, POINT_STRIDE_BYTES, PROTOCOL_VERSION, RAW_FRAME_KIND_IMU } from '../src/protocol.js';
 import { encodeDeskewed } from '../src/raw-capture.js';
 import { readRawJournal, type Journal } from '../src/raw-journal.js';
+import { listRecordings, recordingFile } from '../src/recordings.js';
 import { SpinAssembler } from '../src/spin-assembler.js';
 import type { LaserCalibration } from '../src/vlp32-calibration.js';
 import { findWalks, plan, type SessionInfo } from './join-walk.js';
@@ -433,15 +434,11 @@ async function sessionsOn(port: number): Promise<SessionInfo[]> {
 
 async function main(): Promise<void> {
   const request = parseRequest(process.argv.slice(2));
-  const live = process.env.PCV_LIVE ?? path.join(os.homedir(), 'pcv-live');
-  const logs = (port: number): string => path.join(live, String(port), 'log');
-  const rawIds = (port: number): string[] =>
-    fs.existsSync(logs(port)) ? fs.readdirSync(logs(port)).filter((f) => f.endsWith('.raw')).map((f) => f.slice(0, -4)) : [];
   const sessions = request.dryRun ? [] : [...(await sessionsOn(PORT_A)), ...(await sessionsOn(PORT_B))];
   // join-walk's choice of walk, and its refusal while something is recording.
   const chosen = plan(
     { list: false, again: true, match: request.match },
-    findWalks(rawIds(PORT_A), rawIds(PORT_B), sessions),
+    findWalks(listRecordings(), sessions),
     sessions,
     Date.now(),
   );
@@ -462,8 +459,8 @@ async function main(): Promise<void> {
   };
   let shown = Date.now();
   const result = await rkoWalk({
-    journalA: path.join(logs(PORT_A), `${walk}-a.raw`),
-    journalB: path.join(logs(PORT_B), `${walk}-b.raw`),
+    journalA: recordingFile(walk, 'a'),
+    journalB: recordingFile(walk, 'b'),
     ...(request.dryRun ? {} : { output: { serverUrl: `ws://localhost:${PORT_A}/ws/ingest`, sessionId } }),
     ...(request.keepBody ? {} : { removeBody: DEFAULT_BODY_CYLINDER }),
     params: request.params,

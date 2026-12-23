@@ -6,19 +6,20 @@
 // A missing recording is a failure here, never a skip.
 
 import assert from 'node:assert/strict';
-import path from 'node:path';
 import test from 'node:test';
 
-import { REFERENCE_DIR, skipWithout } from '../test/recordings.js';
+import { recordingFile } from '../src/recordings.js';
+import { skipWithout } from '../test/recordings.js';
 import { BASELINES, faults, type Baseline } from './limits.js';
-import { PYTHON_KISS, PYTHON_RKO, runWalk, type Score } from './run-walk.js';
+import { PYTHON_KISS, PYTHON_RKO, recordingFor, runWalk, type Score } from './run-walk.js';
 
 const FULL = process.env.PCV_E2E_FULL === '1';
 const isDefault = (b: Baseline): boolean => b.voxel === (b.engine === 'kiss' ? 0.25 : 0.1);
 
 for (const base of BASELINES.filter((b) => FULL || (b.walk !== 'house' && isDefault(b)))) {
   test(`${base.walk}, ${base.engine === 'kiss' ? 'join-walk' : 'rko-walk'}, ${base.voxel} m`, async (t) => {
-    skipWithout(...['a', 'b'].map((lidar) => path.join(REFERENCE_DIR, `${base.walk}-${lidar}.raw`)), PYTHON_KISS, PYTHON_RKO);
+    const recording = recordingFor(base.walk);
+    skipWithout(recordingFile(recording, 'a'), recordingFile(recording, 'b'), PYTHON_KISS, PYTHON_RKO);
     const score = await runWalk(base.walk, base.engine, base.voxel);
     t.diagnostic(JSON.stringify(score));
     assert.deepEqual(faults(score, base), []);

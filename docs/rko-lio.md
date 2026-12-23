@@ -115,4 +115,4 @@ simulated ⚠ unverified. It may be behind the slips above ⚠ unverified. Tilti
 
 Where the IMU sits relative to lidar A. RKO-LIO wants it, to tell turning from accelerating; it is taken as zero.
 10 cm to any side changed the return error by at most 0.01 m on this walk (run with 0.15 m voxels). It will matter more in
-fast turns. To set it, measure from A's origin (37.7 mm above its base, on the axis) to the IMU chip, in the IMU's axes, in metres.
+fast turns. To set it: x forward, y left, z up, in metres, from A (the right-hand sensor). Measure from A's origin (37.7 mm above its base, on the axis) to the IMU chip.

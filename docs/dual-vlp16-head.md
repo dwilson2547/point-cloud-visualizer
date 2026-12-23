@@ -12,6 +12,10 @@ journaling that makes calibration replayable).
 
 ## Head geometry (from the CAD construction)
 
+**A is the right-hand sensor, B the left**, as seen by the person carrying the rig (stated by the user 2026-12-23; the
+recordings agree: on `walk-2026-12-20-221715` the rig moves along the IMU's +x, and B is on its +y side of A). In the IMU's
+axes x is forward, y left, z up. A records on port 8080.
+
 Construction as described (ⓘ per the user's CAD, 2026-12-xx — dimensions are the user's measured
 values, not the sensor datasheet): a vertical center line rises from the origin; from its top,
 lines descend at 45° on either side — a 2 mm clearance segment, then a 104.5 mm segment (measured

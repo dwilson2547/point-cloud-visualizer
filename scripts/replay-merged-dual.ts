@@ -11,7 +11,7 @@
 //
 // Usage:
 //   npx tsx scripts/replay-merged-dual.ts --session-a <walk-a> --session-b <walk-b> \
-//     [--data-dir data] [--replay-session-id <id>] [--server-url ws://localhost:8080/ws/ingest] \
+//     [--data-dir <server data folder>] [--replay-session-id <id>] [--server-url ws://localhost:8080/ws/ingest] \
 //     [--data-dir-b <data dir of B, when it is not A's>] [--extrinsic-json <file>] \
 //     [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file.json>] [--imu off] [--remove-body on]
 //
@@ -34,6 +34,7 @@ import process from 'node:process';
 import { WebSocket } from 'ws';
 
 import { readRawJournal } from '../src/raw-journal.js';
+import { journalOf } from '../src/recordings.js';
 import { SpinAssembler, TOP_OF_HOUR_US, VLP16_PACKET_BYTES, type Spin } from '../src/spin-assembler.js';
 import {
   HeadJoiner,
@@ -688,13 +689,13 @@ function parseArgs(argv: string[]): MergedReplayOptions {
   const sessionB = values.get('--session-b');
   if (!sessionA || !sessionB) {
     throw new Error(
-      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir data] [--data-dir-b <dir>] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>] [--imu off] [--remove-body on]',
+      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir <server data folder>] [--data-dir-b <dir>] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>] [--imu off] [--remove-body on]',
     );
   }
-  const dataDir = values.get('--data-dir') ?? 'data';
+  const dataDir = values.get('--data-dir'); // without: the recordings folder
   return {
-    journalAPath: path.join(dataDir, 'log', `${sessionA}.raw`),
-    journalBPath: path.join(values.get('--data-dir-b') ?? dataDir, 'log', `${sessionB}.raw`),
+    journalAPath: journalOf(sessionA, dataDir),
+    journalBPath: journalOf(sessionB, values.get('--data-dir-b') ?? dataDir),
     serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
     replaySessionId: values.get('--replay-session-id') ?? `${sessionA}-merged`,
     skipSeconds: values.get('--skip-seconds') ? Number(values.get('--skip-seconds')) : undefined,

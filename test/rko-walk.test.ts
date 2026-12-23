@@ -13,7 +13,8 @@ import { HeadJoiner, type TimedSpin } from '../src/dual-head-join.js';
 import { MEASURED_DUAL_HEAD_AB, NOMINAL_A_FROM_IMU_XYZW, extrinsicMatrix } from '../src/dual-head-extrinsics.js';
 import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
 import { reservePort, startServer, stopServer } from './helpers.js';
-import { REFERENCE_DIR, skipWithout } from './recordings.js';
+import { recordingFile } from '../src/recordings.js';
+import { skipWithout } from './recordings.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -145,8 +146,8 @@ test('MapWriter: no server is an error', async () => {
 });
 
 // The real thing: a real recording, the real worker and a real server.
-const journalA = path.join(REFERENCE_DIR, 'house-a.raw');
-const journalB = path.join(REFERENCE_DIR, 'house-b.raw');
+const journalA = recordingFile('walk-2026-12-20-221715', 'a');
+const journalB = recordingFile('walk-2026-12-20-221715', 'b');
 const skip = skipWithout(journalA, journalB, path.join(ROOT, 'clients/rko-lio/.venv/bin/python'));
 
 test('a stretch of a real walk comes out whole, plausible and stored', { skip }, async () => {

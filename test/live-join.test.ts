@@ -24,7 +24,8 @@ import {
 import { MapPublisher, type PlacedCloud } from '../src/map-publisher.js';
 import { IMU_RECORD_BYTES, type Pose } from '../src/protocol.js';
 import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
-import { REFERENCE_DIR, skipWithout } from './recordings.js';
+import { recordingFile } from '../src/recordings.js';
+import { skipWithout } from './recordings.js';
 
 const PACKETS_PER_SPIN = 30;
 const PACKET_US = 100_000 / PACKETS_PER_SPIN;
@@ -405,11 +406,11 @@ test('stops at once when told to while it is asking the server for the walk', as
 });
 
 // The whole of it with a real walk and the real workers, as the services run it.
-const walk = path.join(REFERENCE_DIR, 'house');
+const walk = 'walk-2026-12-20-221715';
 const python = 'clients/kiss-icp/.venv/bin/python';
 test(
   'two recording servers and the live join make one map of a real walk',
-  { skip: skipWithout(`${walk}-a.raw`, `${walk}-b.raw`, python) },
+  { skip: skipWithout(recordingFile(walk, 'a'), recordingFile(walk, 'b'), python) },
   async (t) => {
     const [dataA, dataB] = [tempDir(t), tempDir(t)];
     const [portA, portB] = [await reservePort(), await reservePort()];
@@ -428,7 +429,7 @@ test(
     });
     const replay = (lidar: 'a' | 'b', port: number): Promise<unknown> =>
       replayRawCapture({
-        journalPath: `${walk}-${lidar}.raw`,
+        journalPath: recordingFile(walk, lidar),
         serverUrl: `ws://127.0.0.1:${port}/ws/ingest`,
         replaySessionId: `walk-2026-01-01-000000-${lidar}`,
         speed: 1,

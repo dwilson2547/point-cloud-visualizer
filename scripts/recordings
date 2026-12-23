@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Runs scripts/recordings.ts from anywhere, also over a plain `ssh host`, where nvm's node is not on the PATH.
+set -euo pipefail
+export INIT_CWD="${INIT_CWD:-$PWD}"  # where relative file names on the command line belong
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
+if ! command -v node >/dev/null; then
+  newest=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort -V | tail -1)
+  [ -n "$newest" ] || { echo "recordings: node not found" >&2; exit 1; }
+  export PATH="$newest:$PATH"
+fi
+exec node --import tsx scripts/recordings.ts "$@"

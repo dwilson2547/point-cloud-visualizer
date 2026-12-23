@@ -81,6 +81,7 @@ The rig:
 - [`docs/wyse-5070-server-node.md`](docs/wyse-5070-server-node.md) — the server, and how much it can keep up with
 - [`docs/phone-control.md`](docs/phone-control.md) — starting and stopping from a phone
 - [`docs/nuc-capture-relay.md`](docs/nuc-capture-relay.md) — the Skull Canyon NUC, the capture host before the 3040
+- [`docs/recordings.md`](docs/recordings.md) — where recordings go, on every machine, and copying them
 - [`docs/reference-walks.md`](docs/reference-walks.md) — end-to-end tests on recorded walks: `npm run e2e`
 - [`docs/rko-lio.md`](docs/rko-lio.md) — RKO-LIO as a second way to map a recorded walk, and how it compares
 - [`docs/vlp16-moving-odometry.md`](docs/vlp16-moving-odometry.md) — odometry on the server with the BNO085 IMU: deskew, clocks, range gate

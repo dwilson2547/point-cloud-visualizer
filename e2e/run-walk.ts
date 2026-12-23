@@ -10,13 +10,17 @@ import { rkoWalk } from '../scripts/rko-walk.js';
 import { replayMergedDual } from '../scripts/replay-merged-dual.js';
 import { DEFAULT_BODY_CYLINDER } from '../src/body-filter.js';
 import { reservePort, startServer, stopServer } from '../test/helpers.js';
-import { REFERENCE_DIR } from '../test/recordings.js';
+import { recordingFile } from '../src/recordings.js';
 
 export const ROOT = path.resolve(import.meta.dirname, '..');
 export const PYTHON_KISS = process.env.ODOM_WORKER_PYTHON ?? path.join(ROOT, 'clients/kiss-icp/.venv/bin/python');
 export const PYTHON_RKO = process.env.RKO_WORKER_PYTHON ?? path.join(ROOT, 'clients/rko-lio/.venv/bin/python');
 
 export type Engine = 'kiss' | 'rko';
+
+// Short names for the reference walks; any other name is a recording's own.
+const REFERENCE: Record<string, string> = { room: 'test-room', walk1: 'test-walk1', house: 'walk-2026-12-20-221715' };
+export const recordingFor = (walk: string): string => REFERENCE[walk] ?? walk;
 
 // What compare.py measures; null where a walk does not end in sight of its start.
 export interface Score {
@@ -37,7 +41,7 @@ export interface Score {
 }
 
 export async function runWalk(walk: string, engine: Engine, voxelSize: number): Promise<Score> {
-  const [journalA, journalB] = ['a', 'b'].map((lidar) => path.join(REFERENCE_DIR, `${walk}-${lidar}.raw`));
+  const [journalA, journalB] = [recordingFile(recordingFor(walk), 'a'), recordingFile(recordingFor(walk), 'b')];
   const dataDir = fs.mkdtempSync(path.join(process.env.PCV_E2E_KEEP ?? os.tmpdir(), `pcv-e2e-${walk}-${engine}-${voxelSize}-`));
   const started = Date.now();
   try {

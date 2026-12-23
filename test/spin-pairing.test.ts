@@ -7,6 +7,7 @@ import { collectSpins, lidarClockOffset, pairSpins } from '../scripts/replay-mer
 import { mergePair, type SpinPair, type TimedSpin } from '../src/dual-head-join.js';
 import { NOMINAL_DUAL_HEAD_AB, extrinsicMatrix } from '../src/dual-head-extrinsics.js';
 import { readRawJournal } from '../src/raw-journal.js';
+import { recordingFile } from '../src/recordings.js';
 import { skipWithout } from './recordings.js';
 
 // Pairing the two lidars' spins (scripts/replay-merged-dual.ts). Their data reaches
@@ -197,8 +198,7 @@ test('merged timestamps span both spins and put B where its clock says', () => {
   assert.equal(alone.hasB, false);
 });
 
-const LOG_DIR = path.resolve(import.meta.dirname, '..', 'data', 'log');
-const WALK = (sensor: string): string => path.join(LOG_DIR, `dual-room-walk-2026-12-14-${sensor}.raw`);
+const WALK = (sensor: 'a' | 'b'): string => recordingFile('dual-room-walk-2026-12-14', sensor);
 const NO_WALK = process.env.SKIP_DUAL === '1' || skipWithout(WALK('a'), WALK('b'));
 
 test('on a real walk the offset matches the one measured with the gyro, and every spin pairs', { skip: NO_WALK }, () => {

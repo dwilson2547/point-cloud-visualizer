@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { findWalks, parseRequest, plan, type SessionInfo } from '../scripts/join-walk.js';
+import type { Lidar } from '../src/recordings.js';
 
 const NOW = Date.parse('2026-12-21T12:00:00Z');
 const session = (sessionId: string, closed = true, ageS = 3600, pointBatches = 100): SessionInfo => ({
@@ -10,10 +11,14 @@ const session = (sessionId: string, closed = true, ageS = 3600, pointBatches = 1
   lastSeenAt: new Date(NOW - ageS * 1000).toISOString(),
   pointBatches,
 });
-const rawA = ['walk-2026-12-21-1000-a', 'walk-2026-12-20-0900-a', 'walk-2026-12-22-1100-a'];
-const rawB = ['walk-2026-12-20-0900-b', 'walk-2026-12-21-1000-b']; // the 22nd has no B
+const recordings = new Map<string, Lidar[]>([
+  ['walk-2026-12-21-1000', ['a', 'b']],
+  ['walk-2026-12-20-0900', ['a', 'b']],
+  ['walk-2026-12-22-1100', ['a']], // no B
+  ['walk1-test', ['a', 'b']], // sorts after the real walks
+]);
 const run = (argv: string[], sessions: SessionInfo[]) =>
-  plan(parseRequest(argv), findWalks(rawA, rawB, sessions), sessions, NOW);
+  plan(parseRequest(argv), findWalks(recordings, sessions), sessions, NOW);
 const refusal = (argv: string[], sessions: SessionInfo[]) => {
   const result = run(argv, sessions);
   assert.ok('refuse' in result, JSON.stringify(result));
@@ -28,11 +33,12 @@ const output = (argv: string[], sessions: SessionInfo[]) => {
 test('takes the newest walk that both lidars recorded', () => {
   assert.equal(output([], []), 'walk-2026-12-21-1000-joined');
   assert.equal(output(['0900'], []), 'walk-2026-12-20-0900-joined');
+  assert.equal(output(['walk1'], []), 'walk1-test-joined'); // others only by name
 });
 
 test('expects as many spins as the lidar that kept more of them', () => {
   const sessions = [session('walk-2026-12-21-1000-a', true, 60, 2520), session('walk-2026-12-21-1000-b', true, 60, 2619)];
-  assert.equal(findWalks(rawA, rawB, sessions).at(-1)?.spins, 2619);
+  assert.equal(findWalks(recordings, sessions).find((w) => w.name === 'walk-2026-12-21-1000')?.spins, 2619);
 });
 
 test('refuses while a capture or another join is writing, but not for one that broke off long ago', () => {

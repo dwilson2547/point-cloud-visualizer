@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { reservePort, startServer, stopServer } from './helpers.js';
 import { replayMergedDual } from '../scripts/replay-merged-dual.js';
+import { recordingFile } from '../src/recordings.js';
 import { skipWithout } from './recordings.js';
 
 // Merged-dual replay: the end-to-end regression for the dual-head pre-pipeline
@@ -23,8 +24,8 @@ import { skipWithout } from './recordings.js';
 // Runtime ~40 s.
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const JOURNAL_A = path.join(ROOT, 'data', 'log', 'dual-room-walk4-2026-12-14-a.raw');
-const JOURNAL_B = path.join(ROOT, 'data', 'log', 'dual-room-walk4-2026-12-14-b.raw');
+const JOURNAL_A = recordingFile('dual-room-walk4-2026-12-14', 'a');
+const JOURNAL_B = recordingFile('dual-room-walk4-2026-12-14', 'b');
 const SKIP =
   process.env.SKIP_DUAL === '1' || skipWithout(JOURNAL_A, JOURNAL_B);
 

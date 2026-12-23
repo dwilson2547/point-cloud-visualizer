@@ -86,7 +86,8 @@ path and a larger map, the worker used 43–48 % of a core on the same walk (bel
 | Data | `~/pcv-live/8080` and `~/pcv-live/8081`, one folder per process |
 | Name | `5070n1.local` through `avahi-daemon`, announced on the cable and the Wi-Fi; resolved from Windows with both up |
 | Joined map | `join-walk`, a link in `/usr/local/bin` to `scripts/join-walk` in the clone; use in [`recording-away-from-home.md`](recording-away-from-home.md) |
-| Recordings to date | `~/pcv-data/data` (78,310 files, checksums verified) and `~/pcv-data/data.zip`; not served by the two processes |
+| Recordings | `~/pcv-recordings`, new and old ([`recordings.md`](recordings.md)) |
+| Desktop's data folder, copied 2026-12-21 | `~/pcv-data/data` (78,310 files, checksums verified) and `~/pcv-data/data.zip`; not served by the two processes |
 
 Reboot test: both ports answered 40 s after the restart command, no failed units.
 

@@ -12,6 +12,14 @@
 
 Details: `docs/rko-lio.md`.
 
+### One place for recordings
+
+- `~/pcv-recordings/<recording>/a.raw` and `b.raw`, on every machine. `join-walk`, `rko-walk`, the replays and the tests
+  look there. A server with `RECORDINGS_DIR` set puts every new capture there by itself.
+- `scripts/recordings` copies between machines and compares checksums.
+
+Details: `docs/recordings.md`.
+
 ### End-to-end tests
 
 - `npm run e2e` maps recorded walks with both pipelines and fails when a map gets worse. A missing recording is a

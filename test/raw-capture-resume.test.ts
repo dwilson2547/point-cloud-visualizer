@@ -52,7 +52,8 @@ function rawCaptureBlock(minimumPoints: number): Record<string, unknown> {
 test('a raw capture resumes after a disconnect, appending to the same journal', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-resume-'));
   const port = await reservePort();
-  const server = await startServer(port, dataDir);
+  // A recordings folder that cannot be used must not cost a capture.
+  const server = await startServer(port, dataDir, { RECORDINGS_DIR: '/dev/null/unusable' });
   t.after(async () => {
     await stopServer(server);
     fs.rmSync(dataDir, { recursive: true, force: true });

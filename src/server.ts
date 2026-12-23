@@ -34,6 +34,7 @@ import { replayLog, type LogRecord } from './batch-log.js';
 import type { CreateSessionMessage } from './protocol.js';
 import { RAW_IMU_FORMAT } from './protocol.js';
 import { RawJournalWriter } from './raw-journal.js';
+import { linkRecording } from './recordings.js';
 import { RawCapture, RAW_CAPTURE_DEFAULTS } from './raw-capture.js';
 import { OdomWorker } from './odom-worker.js';
 import { isUnitQuaternion } from './dual-head-extrinsics.js';
@@ -904,6 +905,15 @@ function createRawCapture(
     create_raw_capture: config as unknown as Record<string, unknown>,
     tagged: Boolean(config.imu),
   });
+  // Its name in the recordings folder (docs/recordings.md), unless it is an old one being replayed. The capture
+  // goes on without one.
+  if (process.env.RECORDINGS_DIR && session.publisherId !== 'raw-replay') {
+    try {
+      linkRecording(chunkStore.sessionRawJournalPath(session.sessionId), session.sessionId, process.env.RECORDINGS_DIR);
+    } catch (error) {
+      console.error(`recordings folder: ${session.sessionId} is not in it: ${(error as Error).message}`);
+    }
+  }
   const command =
     odometry.worker_command ??
     [process.env.ODOM_WORKER_PYTHON ?? 'clients/kiss-icp/.venv/bin/python', '-m', 'pcv_kiss_icp.odom_worker'];

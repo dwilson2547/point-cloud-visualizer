@@ -5,7 +5,7 @@
 // validated against the same bytes repeatedly.
 //
 // Usage:
-//   npx tsx scripts/replay-raw-capture.ts --session-id <id> [--data-dir data] \
+//   npx tsx scripts/replay-raw-capture.ts --session-id <id> [--data-dir <server data folder>] \
 //     [--replay-session-id <id>] [--server-url ws://localhost:8080/ws/ingest] \
 //     [--speed 1] [--worker-command <path>] [--no-imu-deskew]
 //
@@ -22,6 +22,7 @@ import process from 'node:process';
 import { WebSocket } from 'ws';
 
 import { readRawJournal } from '../src/raw-journal.js';
+import { journalOf } from '../src/recordings.js';
 
 export interface ReplayOptions {
   journalPath: string;
@@ -215,13 +216,12 @@ function parseArgs(argv: string[]): ReplayOptions & { done?: boolean } {
   const sessionId = values.get('--session-id');
   if (!sessionId) {
     throw new Error(
-      'usage: replay-raw-capture.ts --session-id <id> [--data-dir data] [--replay-session-id <id>] [--server-url <url>] [--speed 1] [--max-seconds <s>] [--worker-command <path>]',
+      'usage: replay-raw-capture.ts --session-id <id> [--data-dir <server data folder>] [--replay-session-id <id>] [--server-url <url>] [--speed 1] [--max-seconds <s>] [--worker-command <path>]',
     );
   }
-  const dataDir = values.get('--data-dir') ?? 'data';
   const workerCommand = values.get('--worker-command');
   return {
-    journalPath: path.join(dataDir, 'log', `${sessionId}.raw`),
+    journalPath: journalOf(sessionId, values.get('--data-dir')),
     serverUrl: values.get('--server-url') ?? 'ws://localhost:8080/ws/ingest',
     replaySessionId: values.get('--replay-session-id') ?? `${sessionId}-replay`,
     speed: values.get('--speed') ? Number(values.get('--speed')) : 1,

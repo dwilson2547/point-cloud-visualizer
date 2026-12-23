@@ -57,12 +57,12 @@ IMU) and `-b` (sensor B).
 ## Check a recording
 
 ```bash
-ssh daniel@5070n1.local 'ls -lh ~/pcv-live/*/log'
+ssh daniel@5070n1.local 'ls -lh ~/pcv-recordings/walk-*'
 ```
 
-Each walk has `<session>-a.raw` in `8080/log` and `<session>-b.raw` in `8081/log`, about 55 MB per minute
-each. If B is in `8080/log` too, the rig did not find the second server: the recording is still good, but
-the live map falls far behind.
+Each walk has an `a.raw` and a `b.raw` there ([`recordings.md`](recordings.md)), about 55 MB per minute each. If both
+are in `~/pcv-live/8080/log` too, the rig did not find the second server: the recording is still good, but the live map
+falls far behind.
 
 If the servers do not answer: `systemctl status pcv-server@8080 pcv-server@8081`, and
 `journalctl -u pcv-server@8080 -n 50`.
@@ -71,7 +71,7 @@ If the servers do not answer: `systemctl status pcv-server@8080 pcv-server@8081`
 
 356 GB was free on 2026-12-20. Raw data, batch log and map together take roughly 5 MB/s per lidar
 (estimate from a 20 s replay), so about 10 hours with both. `~/pcv-data/data.zip` is a spare copy of the older
-recordings (31 GB); the unpacked ones are in `~/pcv-data/data`.
+recordings (31 GB); the unpacked ones are in `~/pcv-data/data`, and the raw ones have their names in `~/pcv-recordings` as well.
 
 ## Make the map again from a recording
 
@@ -80,10 +80,10 @@ On the 5070, in `~/workspace/tools/point-cloud-visualizer`, at half speed so the
 ```bash
 export PATH=~/.nvm/versions/node/v24.24.0/bin:$PATH
 npx tsx scripts/replay-raw-capture.ts --session-id walk-<date>-<time>-a \
-  --data-dir ~/pcv-live/8080 --server-url ws://localhost:8080/ws/ingest --speed 0.5
+  --server-url ws://localhost:8080/ws/ingest --speed 0.5
 ```
 
-It appears as `walk-<date>-<time>-a-replay`. For B use `~/pcv-live/8081` and port 8081.
+It appears as `walk-<date>-<time>-a-replay`. For B use `-b` and port 8081.
 
 ## One joined map from both lidars
 
@@ -121,9 +121,13 @@ new one next to it. The command is `scripts/join-walk`, linked into `/usr/local/
 
 ## Copy the recordings home
 
+On the machine they should go to, in the clone:
+
 ```bash
-rsync -av --partial daniel@5070n1.local:pcv-live/ <folder>/
+scripts/recordings pull daniel@5070n1.local
 ```
+
+They land in `~/pcv-recordings` there, with their checksums compared. The maps are not copied: they can be made again.
 
 ## More detail
 

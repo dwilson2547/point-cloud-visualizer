@@ -13,34 +13,33 @@ names the file it missed.
 
 ## The recordings
 
-They show the inside of homes and this repository is public, so they are **not in git**, only their checksums
-(`e2e/recordings.sha256`). They belong in `data/reference/` and `data/log/`. Copies are on the laptop and on the 5070
-(`~/pcv-reference`, `~/pcv-data/data/log`, linked into its clone). For another machine:
+They are ordinary recordings in `~/pcv-recordings` ([`recordings.md`](recordings.md)), not in git, with their checksums in
+`e2e/recordings.sha256`. On a machine without them:
 
 ```bash
-mkdir -p data/reference data/log
-rsync -a daniel@5070n1.local:pcv-reference/ data/reference/
-rsync -a "daniel@5070n1.local:pcv-data/data/log/dual-room-walk-2026-12-14-[ab].raw" \
-  "daniel@5070n1.local:pcv-data/data/log/dual-room-walk4-2026-12-14-[ab].raw" \
-  daniel@5070n1.local:pcv-data/data/log/vlp16-batterywalk3-2026-12-13.raw data/log/
-clients/rko-lio/setup.sh     # also scores the maps; clients/kiss-icp needs its .venv too
+for r in test- dual-room-walk-2026-12-14 dual-room-walk4 vlp16-batterywalk3 walk-2026-12-20-221715; do
+  scripts/recordings pull daniel@5070n1.local $r
+done
+clients/rko-lio/setup.sh     # also scores the maps; clients/kiss-icp/setup.sh for the other engine
 ```
 
 | | from | what it is for |
 |---|---|---|
-| `room` | `walk-2026-12-20-221715`, first 75 s | parked, then turning through a room; does not come back |
-| `walk1` | `dual-room-walk-2026-12-14`, 137-302 s of A | parked, a walk, and parked again 2 cm from the start |
+| `room` (`test-room`) | `walk-2026-12-20-221715`, first 75 s | parked, then turning through a room; does not come back |
+| `walk1` (`test-walk1`) | `dual-room-walk-2026-12-14`, 137-302 s of A | parked, a walk, and parked again 2 cm from the start |
 | `house` | `walk-2026-12-20-221715`, all 262 s | two full turns through the house; ends 0.23 m from the start. Only in `e2e:full` |
 
 To add one, begin and end parked for at least 2 s in the same place, and cut both lidars by A's clock:
 
 ```bash
-npx tsx scripts/cut-recording.ts <walk>-a.raw data/reference/<name>-a.raw 0 90
-npx tsx scripts/cut-recording.ts <walk>-b.raw data/reference/<name>-b.raw 0 90 <walk>-a.raw
-npx tsx e2e/measure.ts <name>       # both engines at 0.10 and 0.25 m, without judging
+cd ~/pcv-recordings && mkdir test-<name> && cd -
+R=~/pcv-recordings
+npx tsx scripts/cut-recording.ts $R/<walk>/a.raw $R/test-<name>/a.raw 0 90
+npx tsx scripts/cut-recording.ts $R/<walk>/b.raw $R/test-<name>/b.raw 0 90 $R/<walk>/a.raw
+npx tsx e2e/measure.ts test-<name>       # both engines at 0.10 and 0.25 m, without judging
 ```
 
-Then add its rows to `e2e/limits.ts`, its checksums, and copy it to the other machine.
+Then add its rows to `e2e/limits.ts`, its checksums, and `scripts/recordings push` it to the other machines.
 
 ## The limits
 

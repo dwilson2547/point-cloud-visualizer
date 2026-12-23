@@ -6,6 +6,7 @@ import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 
 import { batchHeadersFromLogBuffer, reservePort, startServer, stopServer } from './helpers.js';
+import { recordingFile } from '../src/recordings.js';
 import { skipWithout } from './recordings.js';
 
 // Golden replay: the real end-to-end regression test.
@@ -25,7 +26,7 @@ import { skipWithout } from './recordings.js';
 // which would break the comparison by construction).
 
 const ROOT = path.resolve(import.meta.dirname, '..');
-const JOURNAL = path.join(ROOT, 'data', 'log', 'vlp16-batterywalk3-2026-12-13.raw');
+const JOURNAL = recordingFile('vlp16-batterywalk3-2026-12-13', 'a');
 const FIXTURE = path.join(ROOT, 'test', 'fixtures', 'golden-batterywalk-180-240.json');
 const SKIP = process.env.SKIP_GOLDEN === '1' || skipWithout(JOURNAL, FIXTURE);
 
@@ -96,7 +97,6 @@ test('golden replay reproduces the verified odometry trajectory', { skip: SKIP }
     [
       'tsx', 'scripts/replay-raw-capture.ts',
       '--session-id', golden.journal_session,
-      '--data-dir', 'data',
       '--replay-session-id', replaySession,
       '--server-url', `ws://127.0.0.1:${port}/ws/ingest`,
       '--skip-seconds', String(golden.skip_seconds),

@@ -13,6 +13,8 @@ Type=simple
 User=daniel
 WorkingDirectory=/home/daniel/workspace/tools/point-cloud-visualizer
 Environment=PORT=%i DATA_DIR=/home/daniel/pcv-live/%i
+# Every capture gets its name here too: docs/recordings.md
+Environment=RECORDINGS_DIR=/home/daniel/pcv-recordings
 # Less map saving and fewer viewer refreshes than the defaults, so the live map lags less on this
 # CPU (measured in the doc). Nothing is lost: every packet and batch is on disk before this.
 Environment=MAX_DIRTY_CHUNKS=2048 FLUSH_POINT_THRESHOLD=100000000

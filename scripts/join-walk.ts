@@ -17,14 +17,14 @@
 // while something is recording, and shows progress. Installed as a command by linking
 // scripts/join-walk into /usr/local/bin.
 //
-// PCV_LIVE (default ~/pcv-live) holds one data folder per port: 8080 = A, 8081 = B.
+// The recordings are in ~/pcv-recordings (docs/recordings.md; PCV_RECORDINGS for another folder).
 
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 
 import { DEFAULT_BODY_CYLINDER } from '../src/body-filter.js';
+import { listRecordings, recordingFile, recordingsDir, type Lidar } from '../src/recordings.js';
 import { replayMergedDual } from './replay-merged-dual.js';
 
 const PORT_A = 8080;
@@ -80,13 +80,11 @@ export function parseRequest(argv: string[]): Request {
 
 // Walks with a raw recording from both lidars, oldest first. Names start with the date
 // and time, so they sort by age.
-export function findWalks(rawA: string[], rawB: string[], sessions: SessionInfo[]): Walk[] {
-  const inB = new Set(rawB);
+export function findWalks(recordings: Map<string, Lidar[]>, sessions: SessionInfo[]): Walk[] {
   const spins = new Map(sessions.map((s) => [s.sessionId, s.pointBatches]));
-  return rawA
-    .filter((id) => id.endsWith('-a'))
-    .map((id) => id.slice(0, -2))
-    .filter((name) => inB.has(`${name}-b`))
+  return [...recordings]
+    .filter(([, lidars]) => lidars.includes('a') && lidars.includes('b'))
+    .map(([name]) => name)
     .sort()
     .map((name) => ({
       name,
@@ -108,11 +106,12 @@ export function plan(request: Request, walks: Walk[], sessions: SessionInfo[], n
       : { refuse: `Still recording: ${names}. Stop the capture first, then run this again.` };
   }
   const { match } = request;
-  const candidates = match === undefined ? walks : walks.filter((w) => w.name.includes(match));
+  // Only the rig's own names sort by age. Older recordings and the test walks have to be asked for.
+  const candidates = walks.filter((w) => (match === undefined ? /^walk-\d{4}-/.test(w.name) : w.name.includes(match)));
   const walk = candidates.at(-1);
   if (!walk) {
     return {
-      refuse: match === undefined ? 'No walk with recordings from both lidars.' : `No walk with "${match}" in its name. See: join-walk --list`,
+      refuse: match === undefined ? `No walk with recordings from both lidars in ${recordingsDir()}.` : `No walk with "${match}" in its name in ${recordingsDir()}. See: join-walk --list`,
     };
   }
   if (match !== undefined && candidates.length > 1) {
@@ -126,12 +125,6 @@ export function plan(request: Request, walks: Walk[], sessions: SessionInfo[], n
   let outputId = `${walk.name}-joined`;
   for (let n = 2; taken.has(outputId); n += 1) outputId = `${walk.name}-joined-${n}`;
   return { walk, outputId };
-}
-
-function rawIds(dataDir: string): string[] {
-  const logDir = path.join(dataDir, 'log');
-  if (!fs.existsSync(logDir)) return [];
-  return fs.readdirSync(logDir).filter((f) => f.endsWith('.raw')).map((f) => f.slice(0, -'.raw'.length));
 }
 
 async function fetchSessions(port: number): Promise<SessionInfo[]> {
@@ -151,14 +144,11 @@ function minutes(seconds: number): string {
 
 async function main(): Promise<void> {
   const request = parseRequest(process.argv.slice(2));
-  const live = process.env.PCV_LIVE ?? path.join(os.homedir(), 'pcv-live');
-  const dirA = path.join(live, String(PORT_A));
-  const dirB = path.join(live, String(PORT_B));
   const sessions = [...(await fetchSessions(PORT_A)), ...(await fetchSessions(PORT_B))];
-  const walks = findWalks(rawIds(dirA), rawIds(dirB), sessions);
+  const walks = findWalks(listRecordings(), sessions);
   if (request.list) {
     for (const w of walks) console.log(`${w.name}  ${w.joined.length > 0 ? `joined: ${w.joined.join(', ')}` : 'not joined'}`);
-    if (walks.length === 0) console.log('No walk with recordings from both lidars.');
+    if (walks.length === 0) console.log(`No walk with recordings from both lidars in ${recordingsDir()}.`);
     return;
   }
   const next = plan(request, walks, sessions, Date.now());
@@ -187,8 +177,8 @@ async function main(): Promise<void> {
   }, 15_000);
   try {
     const result = await replayMergedDual({
-      journalAPath: path.join(dirA, 'log', `${walk.name}-a.raw`),
-      journalBPath: path.join(dirB, 'log', `${walk.name}-b.raw`),
+      journalAPath: recordingFile(walk.name, 'a'),
+      journalBPath: recordingFile(walk.name, 'b'),
       serverUrl: `ws://localhost:${PORT_A}/ws/ingest`,
       replaySessionId: outputId,
       ...(request.minRange !== undefined ? { minRange: request.minRange } : {}),

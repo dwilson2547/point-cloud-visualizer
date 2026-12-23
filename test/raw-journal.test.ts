@@ -51,7 +51,7 @@ async function sessionsOf(port: number, sessionId: string): Promise<SessionSumma
 test('a raw capture journals every frame and replays to an equivalent session', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-journal-'));
   const port = await reservePort();
-  const server = await startServer(port, dataDir);
+  const server = await startServer(port, dataDir, { RECORDINGS_DIR: path.join(dataDir, 'recordings') });
   t.after(async () => {
     await stopServer(server);
     fs.rmSync(dataDir, { recursive: true, force: true });
@@ -126,6 +126,10 @@ test('a raw capture journals every frame and replays to an equivalent session', 
   assert.equal(journal.frames[0].payload[0], RAW_FRAME_KIND_PACKET);
   assert.equal(journal.frames[1].payload[0], RAW_FRAME_KIND_IMU);
 
+  // The recordings folder has the same file, and not the replay below.
+  const recordings = path.join(dataDir, 'recordings');
+  assert.equal(fs.statSync(path.join(recordings, 'journaled', 'a.raw')).ino, fs.statSync(journalPath).ino);
+
   // Replay through the same server: same bytes, new session, same result.
   const result = await replayRawCapture({
     journalPath,
@@ -142,6 +146,7 @@ test('a raw capture journals every frame and replays to an equivalent session', 
 
   // The replayed session carries its own journal and IMU sidecar.
   assert.ok(fs.existsSync(path.join(dataDir, 'log', 'journaled-replay.raw')));
+  assert.deepEqual(fs.readdirSync(recordings), ['journaled']);
   assert.ok(fs.existsSync(path.join(dataDir, 'log', 'journaled-replay.imu')));
 });
 
