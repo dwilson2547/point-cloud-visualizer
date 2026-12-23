@@ -12,7 +12,7 @@
 //
 // Usage (deploy/pcv-live-join.service):
 //   node dist/src/live-join.js [--data-a ~/pcv-live/8080] [--data-b ~/pcv-live/8081] \
-//     [--server http://localhost:8080] [--keep-one-in 5] [--extrinsic-json <file>]
+//     [--server http://localhost:8080] [--keep-one-in 5] [--calibration plain] [--extrinsic-json <file>]
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -20,8 +20,9 @@ import path from 'node:path';
 import process from 'node:process';
 
 import { DeskewWorker } from './deskew-worker.js';
-import { MEASURED_DUAL_HEAD_AB, loadExtrinsics, type DualHeadExtrinsics } from './dual-head-extrinsics.js';
+import { loadExtrinsics, type DualHeadExtrinsics } from './dual-head-extrinsics.js';
 import { HeadJoiner, headCapture, joinedOdometryOptions, type HeadCapture, type SpinPair } from './dual-head-join.js';
+import { DEFAULT_CALIBRATION, calibrationNamed, lasersFor, type HeadCalibration } from './head-calibration.js';
 import { ImuRecordFramer } from './imu-framer.js';
 import { IMU_KIND_GYRO, decodeImuRecord } from './imu-log.js';
 import { CatchUp, LidarClocks, LivePairer } from './live-pairing.js';
@@ -67,7 +68,8 @@ export interface LiveJoinOptions {
   journalA: string;
   journalB: string; // may not exist yet, or ever
   map: LiveMap;
-  extrinsic?: DualHeadExtrinsics;
+  calibration?: HeadCalibration;
+  extrinsic?: DualHeadExtrinsics; // instead of the calibration's own
   keepOneIn?: number; // of the points, for the map
   startWorkers?: (capture: HeadCapture) => Promise<JoinWorkers>;
   // Asked now and then while nothing new comes in: is the walk over?
@@ -110,7 +112,7 @@ export class LiveJoin {
   // Throws when A's recording is not there yet, or has no gyro.
   constructor(private readonly options: LiveJoinOptions) {
     this.tailA = openTail(options.journalA);
-    this.assemblerA = assemblerFor(this.tailA);
+    this.assemblerA = assemblerFor(this.tailA, this.options.calibration);
     this.capture = headCapture(this.tailA.header.create_raw_capture);
     if (this.capture.imu?.offsetUs === undefined || !this.tailA.header.tagged) {
       this.tailA.close();
@@ -123,7 +125,7 @@ export class LiveJoin {
     this.workers = await (this.options.startWorkers ?? startPythonWorkers)(this.capture);
     const { workers } = this;
     const joiner = new HeadJoiner({
-      extrinsic: this.options.extrinsic ?? MEASURED_DUAL_HEAD_AB,
+      extrinsic: this.options.extrinsic ?? (this.options.calibration ?? DEFAULT_CALIBRATION).extrinsic,
       aFromImuXyzw: this.capture.aFromImuXyzw,
       deskewA: workers.deskewA,
       deskewB: workers.deskewB,
@@ -201,7 +203,7 @@ export class LiveJoin {
     if (this.tailB || !fs.existsSync(this.options.journalB)) return;
     try {
       this.tailB = openTail(this.options.journalB);
-      this.assemblerB = assemblerFor(this.tailB);
+      this.assemblerB = assemblerFor(this.tailB, this.options.calibration);
     } catch {
       // Its header is not written yet.
     }
@@ -229,7 +231,7 @@ export class LiveJoin {
     if (this.clocks.add('b', wallUs, packet.readUInt32LE(1200)) === 'restarted') {
       console.log(`${this.options.name}: lidar B restarted; matching its clock again`);
       this.pairer.forgetB();
-      this.assemblerB = assemblerFor(this.tailB!);
+      this.assemblerB = assemblerFor(this.tailB!, this.options.calibration);
     }
     this.pairer.heardB(Date.now());
     for (const spin of spinsOf(this.assemblerB!, packet)) this.pairer.addB({ spin, arrivalUs: wallUs });
@@ -360,12 +362,12 @@ function openTail(filePath: string): JournalTail {
   return new JournalTail(filePath, { fromEnd: fs.statSync(filePath).size > FROM_START_BYTES });
 }
 
-function assemblerFor(tail: JournalTail): SpinAssembler {
-  const { calibration, odometry } = tail.header.create_raw_capture as {
+function assemblerFor(tail: JournalTail, calibration = DEFAULT_CALIBRATION): SpinAssembler {
+  const { calibration: recorded, odometry } = tail.header.create_raw_capture as {
     calibration: { lasers: LaserCalibration[] };
     odometry?: { minimum_points?: number };
   };
-  return new SpinAssembler(calibration.lasers, odometry?.minimum_points ?? RAW_CAPTURE_DEFAULTS.minimumPoints);
+  return new SpinAssembler(lasersFor(recorded.lasers, calibration), odometry?.minimum_points ?? RAW_CAPTURE_DEFAULTS.minimumPoints);
 }
 
 function spinsOf(assembler: SpinAssembler, packet: Buffer): ReturnType<SpinAssembler['addPacket']> {
@@ -423,11 +425,12 @@ interface ServiceOptions {
   dataB: string;
   server: string;
   keepOneIn?: number;
+  calibration?: HeadCalibration;
   extrinsic?: DualHeadExtrinsics;
 }
 
 function parseArgs(argv: string[]): ServiceOptions {
-  const known = ['--data-a', '--data-b', '--server', '--keep-one-in', '--extrinsic-json'];
+  const known = ['--data-a', '--data-b', '--server', '--keep-one-in', '--calibration', '--extrinsic-json'];
   const values = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 2) {
     if (!known.includes(argv[i]) || argv[i + 1] === undefined) {
@@ -446,6 +449,7 @@ function parseArgs(argv: string[]): ServiceOptions {
     dataB: values.get('--data-b') ?? path.join(live, '8081'),
     server: (values.get('--server') ?? 'http://localhost:8080').replace(/\/$/, ''),
     ...(keep !== undefined ? { keepOneIn: Number(keep) } : {}),
+    ...(values.has('--calibration') ? { calibration: calibrationNamed(values.get('--calibration')) } : {}),
     ...(extrinsic !== undefined ? { extrinsic: loadExtrinsics(extrinsic) } : {}),
   };
 }
@@ -489,6 +493,7 @@ async function main(): Promise<void> {
         journalB: path.join(options.dataB, 'log', `${walk}-b.raw`),
         map,
         keepOneIn: options.keepOneIn,
+        calibration: options.calibration,
         extrinsic: options.extrinsic,
         isOver: async (silentMs) => {
           if (silentMs > GIVE_UP_MS) return true;
@@ -499,7 +504,7 @@ async function main(): Promise<void> {
           }
         },
       });
-      console.log(`${name}: following ${walk}`);
+      console.log(`${name}: following ${walk}, calibration ${(options.calibration ?? DEFAULT_CALIBRATION).name}`);
       await current.run();
       done.add(walk);
     } catch (error) {

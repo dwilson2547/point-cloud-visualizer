@@ -36,8 +36,8 @@ export const NOMINAL_DUAL_HEAD_AB: DualHeadExtrinsics = {
 };
 
 // The v1 printed head as measured: mean of 7 fits (parked and moving stretches of
-// the four 2026-12-14 room walks), which agree to 0.35° and 3.4 mm. Refit after
-// anything on the head is unbolted.
+// the four 2026-12-14 room walks), which agree to 0.35° and 3.4 mm. The position is less
+// sure than that sounds: docs/dual-vlp16-head.md, "Two calibrations".
 export const MEASURED_DUAL_HEAD_AB: DualHeadExtrinsics = {
   rotation_xyzw: [-0.70529, -0.01009, -0.00072, 0.70884],
   translation_m: [-0.0022, 0.1139, -0.1039],

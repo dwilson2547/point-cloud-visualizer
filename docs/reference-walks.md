@@ -43,6 +43,8 @@ Then add its rows to `e2e/limits.ts`, its checksums, and `scripts/recordings pus
 
 ## The limits
 
+Rows with `calibration: 'heights'` are the same walks with Velodyne's laser heights; `npm run e2e` runs them on `walk1`, `e2e:full` on all.
+
 `e2e/limits.ts` has what each walk scored on 2026-12-22 and how far a change may take it. Runs with the same code gave the
 same score (KISS-ICP on `walk1` differed once, by under 1 % in wall thickness and 0.2° in heading), so the limits are
 close: spins and operator points exact, walls and cells within 3 %, heading 1.5°, return error 1.5 cm and 0.75°.

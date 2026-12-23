@@ -23,7 +23,6 @@ import { WebSocket } from 'ws';
 import { DEFAULT_BODY_CYLINDER, GravityEstimate, removeBody, type BodyCylinder } from '../src/body-filter.js';
 import { headCapture, lidarPacket, mergePair, type SpinPair, type TimedSpin } from '../src/dual-head-join.js';
 import {
-  MEASURED_DUAL_HEAD_AB,
   extrinsicMatrix,
   quaternionToMatrix,
   transformInto,
@@ -37,6 +36,7 @@ import { encodeDeskewed } from '../src/raw-capture.js';
 import { readRawJournal, type Journal } from '../src/raw-journal.js';
 import { listRecordings, recordingFile } from '../src/recordings.js';
 import { SpinAssembler } from '../src/spin-assembler.js';
+import { CALIBRATION_NAMES, DEFAULT_CALIBRATION, calibrationNamed, lasersFor, mapSuffix, type HeadCalibration } from '../src/head-calibration.js';
 import type { LaserCalibration } from '../src/vlp32-calibration.js';
 import { findWalks, plan, type SessionInfo } from './join-walk.js';
 import { lidarClockOffset, pairSpins } from './replay-merged-dual.js';
@@ -59,6 +59,7 @@ export interface Request {
   params: string[];
   imuPosition?: string;
   minRange?: number;
+  calibration?: HeadCalibration;
   skipSeconds: number;
   seconds?: number;
   trajectory?: string;
@@ -66,6 +67,7 @@ export interface Request {
 
 const USAGE =
   'usage: rko-walk [part of the walk name] [--keep-body] [--param name=value]... [--imu-position x,y,z] ' +
+  `[--calibration ${CALIBRATION_NAMES}] ` +
   '[--min-range <m>] [--skip <s>] [--seconds <s>] [--trajectory <file>] [--dry-run]';
 
 export function parseRequest(argv: string[]): Request {
@@ -96,7 +98,8 @@ export function parseRequest(argv: string[]): Request {
         throw new Error(`--imu-position takes x,y,z in metres, got "${position}"`);
       }
       request.imuPosition = position;
-    } else if (arg === '--min-range') request.minRange = number(0, 5);
+    } else if (arg === '--calibration') request.calibration = calibrationNamed(text());
+    else if (arg === '--min-range') request.minRange = number(0, 5);
     else if (arg === '--skip') request.skipSeconds = number(0, 1e6);
     else if (arg === '--seconds') request.seconds = number(1, 1e6);
     else if (arg === '--trajectory') request.trajectory = path.resolve(process.env.INIT_CWD ?? '.', text());
@@ -107,9 +110,10 @@ export function parseRequest(argv: string[]): Request {
 }
 
 // <walk>-rko, or the next free <walk>-rko-2, -3, ...
-export function outputName(walk: string, taken: Set<string>): string {
-  let name = `${walk}-rko`;
-  for (let n = 2; taken.has(name); n += 1) name = `${walk}-rko-${n}`;
+export function outputName(walk: string, taken: Set<string>, calibration = DEFAULT_CALIBRATION): string {
+  const base = `${walk}-rko${mapSuffix(calibration)}`;
+  let name = base;
+  for (let n = 2; taken.has(name); n += 1) name = `${base}-${n}`;
   return name;
 }
 
@@ -123,9 +127,9 @@ export function mergeUncorrected(pair: SpinPair, aFromB: ExtrinsicMatrix, aFromI
   return { ...merged, points };
 }
 
-function* spinsOf(journal: Journal, startUs: number, endUs: number): Generator<TimedSpin> {
-  const calibration = (journal.header.create_raw_capture.calibration as { lasers: LaserCalibration[] }).lasers;
-  const assembler = new SpinAssembler(calibration, MINIMUM_POINTS);
+function* spinsOf(journal: Journal, startUs: number, endUs: number, calibration: HeadCalibration): Generator<TimedSpin> {
+  const recorded = (journal.header.create_raw_capture.calibration as { lasers: LaserCalibration[] }).lasers;
+  const assembler = new SpinAssembler(lasersFor(recorded, calibration), MINIMUM_POINTS);
   // From the very beginning also when the start is skipped: the assembler counts the times the
   // lidar's clock starts over at the top of the hour, and the IMU offset is for the first hour.
   for (const frame of journal.frames) {
@@ -145,17 +149,17 @@ function* spinsOf(journal: Journal, startUs: number, endUs: number): Generator<T
 
 // Every pair of the walk, one at a time. Pairing needs all the times at once, but the points of a
 // whole walk do not fit in memory, so the recordings are gone through twice.
-function* pairsOf(a: Journal, b: Journal, startUs: number, endUs: number): Generator<SpinPair> {
+export function* pairsOf(a: Journal, b: Journal, startUs: number, endUs: number, calibration: HeadCalibration): Generator<SpinPair> {
   const none = { points: new Float64Array(0), intensities: new Uint8Array(0), timestamps: new Float64Array(0) };
   const timesOf = (journal: Journal): TimedSpin[] => {
     const times: TimedSpin[] = [];
-    for (const { spin, arrivalUs } of spinsOf(journal, startUs, endUs)) times.push({ spin: { ...spin, ...none }, arrivalUs });
+    for (const { spin, arrivalUs } of spinsOf(journal, startUs, endUs, calibration)) times.push({ spin: { ...spin, ...none }, arrivalUs });
     return times;
   };
   const [timesA, timesB] = [timesOf(a), timesOf(b)];
   if (timesA.length === 0 || timesB.length === 0) throw new Error(`no spins from lidar ${timesA.length === 0 ? 'A' : 'B'} in that part of the walk`);
   const pairs = pairSpins(timesA, timesB, lidarClockOffset(a, b, startUs, endUs));
-  const [readA, readB] = [spinsOf(a, startUs, endUs), spinsOf(b, startUs, endUs)];
+  const [readA, readB] = [spinsOf(a, startUs, endUs, calibration), spinsOf(b, startUs, endUs, calibration)];
   const next = (spins: Generator<TimedSpin>, wanted: TimedSpin): TimedSpin => {
     for (let s = spins.next(); !s.done; s = spins.next()) {
       if (s.value.spin.timestampUs === wanted.spin.timestampUs) return s.value;
@@ -167,7 +171,7 @@ function* pairsOf(a: Journal, b: Journal, startUs: number, endUs: number): Gener
   }
 }
 
-function imuOf(journal: Journal): { wallUs: number; records: Buffer }[] {
+export function imuOf(journal: Journal): { wallUs: number; records: Buffer }[] {
   const framer = new ImuRecordFramer();
   const blocks: { wallUs: number; records: Buffer }[] = [];
   for (const { payload, wallUs } of journal.frames) {
@@ -311,6 +315,7 @@ export interface RkoOptions {
   params?: string[];
   imuPosition?: string;
   minRange?: number;
+  calibration?: HeadCalibration;
   skipSeconds?: number;
   seconds?: number;
   onProgress?: (spins: number) => void;
@@ -346,7 +351,8 @@ export async function rkoWalk(options: RkoOptions): Promise<RkoResult> {
 
   const startUs = a.frames[0].wallUs + (options.skipSeconds ?? 0) * 1e6;
   const endUs = options.seconds === undefined ? Infinity : startUs + options.seconds * 1e6;
-  const aFromB = extrinsicMatrix(MEASURED_DUAL_HEAD_AB);
+  const calibration = options.calibration ?? DEFAULT_CALIBRATION;
+  const aFromB = extrinsicMatrix(calibration.extrinsic);
   const gravity = new GravityEstimate();
   const result: RkoResult = {
     spins: 0, bothLidars: 0, beforeImu: 0, refused: 0, imuMissing: 0, points: 0, bodyPointsRemoved: 0, pathM: 0, endToStartM: 0, samples: [],
@@ -372,7 +378,7 @@ export async function rkoWalk(options: RkoOptions): Promise<RkoResult> {
     let firstUs: number | null = null;
     let fed = 0;
     let felt = 0;
-    for (const pair of pairsOf(a, b, startUs, endUs)) {
+    for (const pair of pairsOf(a, b, startUs, endUs, calibration)) {
       for (; fed < imu.length && imu[fed].wallUs <= pair.a.arrivalUs + IMU_LEAD_US; fed += 1) {
         // Nothing from long before a skipped start.
         if (imu[fed].wallUs >= startUs - IMU_LEAD_US) worker.sendImu(imu[fed].records);
@@ -444,14 +450,14 @@ async function main(): Promise<void> {
   );
   if ('refuse' in chosen) throw new Error(chosen.refuse);
   const walk = chosen.walk.name;
-  const sessionId = outputName(walk, new Set(sessions.map((s) => s.sessionId)));
+  const sessionId = outputName(walk, new Set(sessions.map((s) => s.sessionId)), request.calibration);
 
   // A lost ssh connection must not end the run.
   process.on('SIGHUP', () => {});
   process.stdout.on('error', () => {});
   process.stderr.on('error', () => {});
 
-  console.log(`RKO-LIO on ${walk}. Reading both recordings first.`);
+  console.log(`RKO-LIO on ${walk}${request.calibration ? `, with the calibration "${request.calibration.name}"` : ''}. Reading both recordings first.`);
   const started = Date.now();
   const elapsed = (): string => {
     const s = Math.round((Date.now() - started) / 1000);
@@ -466,6 +472,7 @@ async function main(): Promise<void> {
     params: request.params,
     imuPosition: request.imuPosition,
     minRange: request.minRange,
+    calibration: request.calibration,
     skipSeconds: request.skipSeconds,
     seconds: request.seconds,
     onProgress: (spins) => {

@@ -51,7 +51,6 @@ import {
 import { OdomWorker } from '../src/odom-worker.js';
 import { encodeDeskewed } from '../src/raw-capture.js';
 import {
-  MEASURED_DUAL_HEAD_AB,
   extrinsicMatrix,
   loadExtrinsics,
   type DualHeadExtrinsics,
@@ -59,6 +58,7 @@ import {
 } from '../src/dual-head-extrinsics.js';
 import type { LaserCalibration } from '../src/vlp32-calibration.js';
 import { RAW_FRAME_KIND_IMU } from '../src/protocol.js';
+import { DEFAULT_CALIBRATION, calibrationNamed, lasersFor, type HeadCalibration } from '../src/head-calibration.js';
 import { ImuRecordFramer } from '../src/imu-framer.js';
 import { DeskewWorker } from '../src/deskew-worker.js';
 import { DEFAULT_BODY_CYLINDER, GravityEstimate, removeBody, type BodyCylinder } from '../src/body-filter.js';
@@ -68,6 +68,8 @@ export interface MergedReplayOptions {
   journalBPath: string;
   serverUrl: string;
   replaySessionId: string;
+  // Laser table and alignment (default: src/head-calibration.ts's). `extrinsic` replaces its alignment.
+  calibration?: HeadCalibration;
   extrinsic?: DualHeadExtrinsics;
   skipSeconds?: number;
   maxSeconds?: number;
@@ -171,8 +173,9 @@ function* assembleSpins(
   startUs: number,
   endUs: number,
   minimumPoints: number,
+  calibration: HeadCalibration = DEFAULT_CALIBRATION,
 ): Generator<TimedSpin> {
-  const assembler = new SpinAssembler(captureSettings(journal).calibration, minimumPoints);
+  const assembler = new SpinAssembler(lasersFor(captureSettings(journal).calibration, calibration), minimumPoints);
   const tagged = journal.header.tagged;
   for (const frame of journal.frames) {
     if (frame.wallUs > endUs) break;
@@ -360,7 +363,8 @@ export function pairSpins(a: TimedSpin[], b: TimedSpin[], clockOffsetUs: number)
 
 export async function replayMergedDual(options: MergedReplayOptions): Promise<MergedReplayResult> {
   const started = Date.now();
-  const extrinsic = options.extrinsic ?? MEASURED_DUAL_HEAD_AB;
+  const calibration = options.calibration ?? DEFAULT_CALIBRATION;
+  const extrinsic = options.extrinsic ?? calibration.extrinsic;
   const x = extrinsicMatrix(extrinsic);
   const minimumPoints = options.minimumPoints ?? 1000;
   const skip = options.skipSeconds ?? 0;
@@ -379,7 +383,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
   for (const [label, journal] of [['A', journalA], ['B', journalB]] as const) {
     if (journal.truncatedBytes > 0) console.warn(`${label}: ${journal.truncatedBytes} discarded tail/corrupt bytes`);
   }
-  const spinsOf = (journal: RawJournal) => assembleSpins(journal, windowStartUs, windowEndUs, minimumPoints);
+  const spinsOf = (journal: RawJournal) => assembleSpins(journal, windowStartUs, windowEndUs, minimumPoints, calibration);
   const timingsA = spinTimings(spinsOf(journalA));
   const timingsB = spinTimings(spinsOf(journalB));
   if (timingsA.length === 0) throw new Error('sensor A: no spins in window');
@@ -651,6 +655,7 @@ export async function replayMergedDual(options: MergedReplayOptions): Promise<Me
       options.trajectoryOut,
       JSON.stringify(
         {
+          calibration: calibration.name,
           extrinsic,
           session: options.replaySessionId,
           samples: trajectory,
@@ -689,7 +694,7 @@ function parseArgs(argv: string[]): MergedReplayOptions {
   const sessionB = values.get('--session-b');
   if (!sessionA || !sessionB) {
     throw new Error(
-      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir <server data folder>] [--data-dir-b <dir>] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>] [--imu off] [--remove-body on]',
+      'usage: replay-merged-dual.ts --session-a <id> --session-b <id> [--data-dir <server data folder>] [--data-dir-b <dir>] [--calibration <name>] [--extrinsic-json <file>] [--skip-seconds 0] [--max-seconds <s>] [--trajectory-out <file>] [--imu off] [--remove-body on]',
     );
   }
   const dataDir = values.get('--data-dir'); // without: the recordings folder
@@ -706,6 +711,7 @@ function parseArgs(argv: string[]): MergedReplayOptions {
     imuJournalPath: values.get('--imu-journal'),
     ...(values.get('--deskew-offset-a-us') ? { deskewOffsetAUs: Number(values.get('--deskew-offset-a-us')) } : {}),
     ...(values.get('--deskew-offset-b-us') ? { deskewOffsetBUs: Number(values.get('--deskew-offset-b-us')) } : {}),
+    ...(values.has('--calibration') ? { calibration: calibrationNamed(values.get('--calibration')) } : {}),
     ...(values.get('--extrinsic-json')
       ? { extrinsic: loadExtrinsics(values.get('--extrinsic-json')!) }
       : {}),

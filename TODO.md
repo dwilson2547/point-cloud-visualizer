@@ -15,8 +15,10 @@ no default has changed.
       took about 1.5 times as long on the 5070.
 - [ ] The IMU's position is known from CAD and roughly confirmed, but using it made one map worse (`docs/rko-lio.md`, "Where the
       IMU sits"). Take the angular acceleration over more gyro readings, and test on a walk with fast turns.
-- [ ] A few missing spins can move KISS-ICP's end by 20 to 35 cm on the house walk. Compare both engines with spins left out,
-      not only by one run each.
+- [ ] RKO-LIO at 0.10 m was the only setting that never slipped with a few spins missing (`docs/rko-lio.md`, "Spins left out"). See
+      whether that holds on the next walks.
+- [ ] Choose between the calibrations `plain` and `heights` on the next walks. `heights` gave slightly thinner walls on three
+      (`docs/dual-vlp16-head.md`).
 
 ## Recordings that can lose data (`docs/phone-control.md`, `docs/recording-away-from-home.md`)
 

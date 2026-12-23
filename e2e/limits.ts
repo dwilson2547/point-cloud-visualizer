@@ -7,6 +7,7 @@ export interface Baseline {
   walk: string;
   engine: Engine;
   voxel: number;
+  calibration?: string; // src/head-calibration.ts; without: the default one
   spins: number; // exact: a lost spin is a bug
   bodyPointsRemoved: number;
   heading_deg: number;
@@ -32,6 +33,12 @@ export const BASELINES: Baseline[] = [
   { walk: 'house', engine: 'rko', voxel: 0.25, spins: 2613, bodyPointsRemoved: 7881109, heading_deg: -722.8, path_m: 42.1, wall_mm: 14.3, cells_per_1000: 5.41, return_error_m: 0.025, return_error_deg: 0.8, end_m: 0.227 },
   { walk: 'house', engine: 'kiss', voxel: 0.1, spins: 2618, bodyPointsRemoved: 7861446, heading_deg: -723.5, path_m: 41.9, wall_mm: 12.2, cells_per_1000: 4.69, return_error_m: 0.03, return_error_deg: 1.82, end_m: 0.227 },
   { walk: 'house', engine: 'rko', voxel: 0.1, spins: 2613, bodyPointsRemoved: 7881109, heading_deg: -723.2, path_m: 42.0, wall_mm: 11.3, cells_per_1000: 4.44, return_error_m: 0.014, return_error_deg: 1.45, end_m: 0.227 },
+  // With Velodyne's laser heights, 2026-12-23.
+  { walk: 'room', engine: 'kiss', voxel: 0.25, calibration: 'heights', spins: 749, bodyPointsRemoved: 2200206, heading_deg: -282.4, path_m: 4.6, wall_mm: 11.7, cells_per_1000: 3.39 },
+  { walk: 'room', engine: 'rko', voxel: 0.1, calibration: 'heights', spins: 744, bodyPointsRemoved: 2205577, heading_deg: -285.8, path_m: 4.5, wall_mm: 11.8, cells_per_1000: 3.16 },
+  { walk: 'walk1', engine: 'kiss', voxel: 0.25, calibration: 'heights', spins: 1634, bodyPointsRemoved: 4987546, heading_deg: 21.5, path_m: 7.7, wall_mm: 11.1, cells_per_1000: 2.43, return_error_m: 0.067, return_error_deg: 2.22, end_m: 0.021 },
+  { walk: 'walk1', engine: 'rko', voxel: 0.1, calibration: 'heights', spins: 1634, bodyPointsRemoved: 4988300, heading_deg: 19.8, path_m: 7.1, wall_mm: 11.3, cells_per_1000: 2.45, return_error_m: 0.003, return_error_deg: 0.32, end_m: 0.021 },
+  { walk: 'house', engine: 'rko', voxel: 0.1, calibration: 'heights', spins: 2613, bodyPointsRemoved: 7899233, heading_deg: -723.5, path_m: 42.0, wall_mm: 10.8, cells_per_1000: 4.38, return_error_m: 0.013, return_error_deg: 1.42, end_m: 0.227 },
 ];
 
 /** Everything that is wrong with a score; empty when the walk still comes out as it did. */

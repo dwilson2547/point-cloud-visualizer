@@ -12,6 +12,8 @@
 //   join-walk --voxel-size 0.1 match each spin against a finer map (default 0.25 m). This is
 //                             KISS-ICP's own map for finding the pose; what the server stores
 //                             and shows stays at its 4 cm
+//   join-walk --calibration heights  with Velodyne's height for each laser, into
+//                             <walk>-joined-heights (default: plain; src/head-calibration.ts)
 //
 // The work is done by scripts/replay-merged-dual.ts; this picks the recordings, refuses
 // while something is recording, and shows progress. Installed as a command by linking
@@ -24,6 +26,7 @@ import path from 'node:path';
 import process from 'node:process';
 
 import { DEFAULT_BODY_CYLINDER } from '../src/body-filter.js';
+import { CALIBRATION_NAMES, DEFAULT_CALIBRATION, calibrationNamed, mapSuffix, type HeadCalibration } from '../src/head-calibration.js';
 import { listRecordings, recordingFile, recordingsDir, type Lidar } from '../src/recordings.js';
 import { replayMergedDual } from './replay-merged-dual.js';
 
@@ -52,6 +55,7 @@ export interface Request {
   minRange?: number;
   removeBody?: boolean;
   voxelSize?: number;
+  calibration?: HeadCalibration;
 }
 
 export type Plan = { walk: Walk; outputId: string } | { refuse: string };
@@ -71,7 +75,12 @@ export function parseRequest(argv: string[]): Request {
       const metres = Number(argv[(i += 1)]);
       if (!(metres >= 0.05 && metres <= 2)) throw new Error('--voxel-size takes metres from 0.05 to 2, e.g. --voxel-size 0.1');
       request.voxelSize = metres;
-    } else if (arg.startsWith('-')) throw new Error('usage: join-walk [--list] [--again] [--min-range <m>] [--voxel-size <m>] [--remove-body] [part of the walk name]');
+    } else if (arg === '--calibration') request.calibration = calibrationNamed(argv[(i += 1)]);
+    else if (arg.startsWith('-')) {
+      throw new Error(
+        `usage: join-walk [--list] [--again] [--min-range <m>] [--voxel-size <m>] [--remove-body] [--calibration ${CALIBRATION_NAMES}] [part of the walk name]`,
+      );
+    }
     else if (request.match !== undefined) throw new Error('give one walk at a time');
     else request.match = arg;
   }
@@ -94,14 +103,14 @@ export function findWalks(recordings: Map<string, Lidar[]>, sessions: SessionInf
 }
 
 function isJoinOf(sessionId: string, walk: string): boolean {
-  return new RegExp('^-joined(-\\d+)?$').test(sessionId.startsWith(walk) ? sessionId.slice(walk.length) : '');
+  return /^-joined(-heights)?(-\d+)?$/.test(sessionId.startsWith(walk) ? sessionId.slice(walk.length) : '');
 }
 
 export function plan(request: Request, walks: Walk[], sessions: SessionInfo[], nowMs: number): Plan {
   const active = sessions.filter((s) => !s.closed && nowMs - Date.parse(s.lastSeenAt) < ACTIVE_MS);
   if (active.length > 0) {
     const names = active.map((s) => s.sessionId).join(', ');
-    return active.some((s) => /-joined(-\d+)?$/.test(s.sessionId))
+    return active.some((s) => /-joined(-heights)?(-\d+)?$/.test(s.sessionId))
       ? { refuse: `A join is already running: ${names}` }
       : { refuse: `Still recording: ${names}. Stop the capture first, then run this again.` };
   }
@@ -117,13 +126,16 @@ export function plan(request: Request, walks: Walk[], sessions: SessionInfo[], n
   if (match !== undefined && candidates.length > 1) {
     return { refuse: `"${match}" fits more than one walk:\n${candidates.map((w) => `  ${w.name}`).join('\n')}` };
   }
-  if (walk.joined.length > 0 && !request.again) {
-    return { refuse: `${walk.name} is already joined: ${walk.joined.join(', ')}\nTo do it once more: join-walk --again ${walk.name}` };
+  const base = `${walk.name}-joined${mapSuffix(request.calibration ?? DEFAULT_CALIBRATION)}`;
+  // A map made with the other calibration is not in the way of this one.
+  const done = walk.joined.filter((name) => name.replace(/-\d+$/, '') === base);
+  if (done.length > 0 && !request.again) {
+    return { refuse: `${walk.name} is already joined: ${done.join(', ')}\nTo do it once more, add --again` };
   }
   // A join that was stopped half way leaves its name behind, so take the next free one.
   const taken = new Set(sessions.map((s) => s.sessionId));
-  let outputId = `${walk.name}-joined`;
-  for (let n = 2; taken.has(outputId); n += 1) outputId = `${walk.name}-joined-${n}`;
+  let outputId = base;
+  for (let n = 2; taken.has(outputId); n += 1) outputId = `${base}-${n}`;
   return { walk, outputId };
 }
 
@@ -164,7 +176,8 @@ async function main(): Promise<void> {
   const cut =
     (request.minRange !== undefined ? `, cutting returns nearer than ${request.minRange} m` : '') +
     (request.voxelSize !== undefined ? `, matching with ${request.voxelSize} m voxels` : '') +
-    (request.removeBody ? ', removing the person carrying the rig' : '');
+    (request.removeBody ? ', removing the person carrying the rig' : '') +
+    (request.calibration ? `, with the calibration "${request.calibration.name}"` : '');
   console.log(`Joining ${walk.name}${cut}. Reading both recordings first.`);
   const started = Date.now();
   const progress = setInterval(() => {
@@ -184,6 +197,7 @@ async function main(): Promise<void> {
       ...(request.minRange !== undefined ? { minRange: request.minRange } : {}),
       ...(request.voxelSize !== undefined ? { voxelSize: request.voxelSize } : {}),
       ...(request.removeBody ? { removeBody: DEFAULT_BODY_CYLINDER } : {}),
+      ...(request.calibration ? { calibration: request.calibration } : {}),
     });
     console.log(
       `Done in ${minutes((Date.now() - started) / 1000)}: ${result.mergedSpins} spins from both lidars, ` +

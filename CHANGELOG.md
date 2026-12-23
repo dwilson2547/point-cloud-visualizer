@@ -12,6 +12,14 @@
 
 Details: `docs/rko-lio.md`.
 
+### Velodyne's laser heights, as a second calibration
+
+- `--calibration heights` on `join-walk`, `rko-walk`, `live-join` and `replay-merged-dual` puts each laser at the height the manual
+  gives. The default, `plain`, is unchanged. Maps made with it end in `-heights`.
+- `scripts/fit-head.ts` measures how the second lidar is turned on the head.
+
+Details: `docs/dual-vlp16-head.md`, "Two calibrations".
+
 ### One place for recordings
 
 - `~/pcv-recordings/<recording>/a.raw` and `b.raw`, on every machine. `join-walk`, `rko-walk`, the replays and the tests

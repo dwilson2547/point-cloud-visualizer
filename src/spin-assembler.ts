@@ -95,7 +95,7 @@ export function parseVlp16Firings(
         // VLP-16 azimuth sweeps clockwise from above; negate Y so the frame stays right-handed.
         points[count * 3] = xy * Math.cos(azimuth);
         points[count * 3 + 1] = -xy * Math.sin(azimuth);
-        points[count * 3 + 2] = distance * Math.sin(vertical);
+        points[count * 3 + 2] = distance * Math.sin(vertical) + (laser.heightOffsetMeters ?? 0);
         intensities[count] = packet[channelOffset + 2];
         timestamps[count] =
           packetTimeUs +

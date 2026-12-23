@@ -9,6 +9,7 @@ import path from 'node:path';
 import { rkoWalk } from '../scripts/rko-walk.js';
 import { replayMergedDual } from '../scripts/replay-merged-dual.js';
 import { DEFAULT_BODY_CYLINDER } from '../src/body-filter.js';
+import { DEFAULT_CALIBRATION } from '../src/head-calibration.js';
 import { reservePort, startServer, stopServer } from '../test/helpers.js';
 import { recordingFile } from '../src/recordings.js';
 
@@ -40,7 +41,7 @@ export interface Score {
   wall_mm: number;
 }
 
-export async function runWalk(walk: string, engine: Engine, voxelSize: number): Promise<Score> {
+export async function runWalk(walk: string, engine: Engine, voxelSize: number, calibration = DEFAULT_CALIBRATION): Promise<Score> {
   const [journalA, journalB] = [recordingFile(recordingFor(walk), 'a'), recordingFile(recordingFor(walk), 'b')];
   const dataDir = fs.mkdtempSync(path.join(process.env.PCV_E2E_KEEP ?? os.tmpdir(), `pcv-e2e-${walk}-${engine}-${voxelSize}-`));
   const started = Date.now();
@@ -55,10 +56,10 @@ export async function runWalk(walk: string, engine: Engine, voxelSize: number): 
       ({ bodyPointsRemoved } =
         engine === 'kiss'
           ? await replayMergedDual({
-              journalAPath: journalA, journalBPath: journalB, serverUrl, replaySessionId: 'map', voxelSize, removeBody: DEFAULT_BODY_CYLINDER,
+              journalAPath: journalA, journalBPath: journalB, serverUrl, replaySessionId: 'map', voxelSize, calibration, removeBody: DEFAULT_BODY_CYLINDER,
             })
           : await rkoWalk({
-              journalA, journalB, output: { serverUrl, sessionId: 'map' }, params: [`voxel_size=${voxelSize}`], removeBody: DEFAULT_BODY_CYLINDER,
+              journalA, journalB, output: { serverUrl, sessionId: 'map' }, params: [`voxel_size=${voxelSize}`], calibration, removeBody: DEFAULT_BODY_CYLINDER,
             }));
       const sessions = (await (await fetch(`http://127.0.0.1:${port}/sessions`)).json()) as { sessionId: string; closed: boolean; pointBatches: number }[];
       stored = sessions.find((s) => s.sessionId === 'map');

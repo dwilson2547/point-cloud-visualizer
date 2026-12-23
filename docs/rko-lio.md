@@ -111,6 +111,20 @@ simulated ⚠ unverified. It may be behind the slips above ⚠ unverified. Tilti
   takes the tilt and biases from one second there. The accelerometer reads 9.70 m/s² at rest; uncorrected, RKO-LIO
   takes the 0.11 for motion. **Leave the rig parked for the first two seconds.** Otherwise it only takes the tilt.
 
+## Spins left out
+
+The house walk with 5 of its 2,618 spins left out, six different sets (2026-12-23). Return error, cm:
+
+| | | sets that went wrong |
+|---|---|---|
+| KISS-ICP, 0.25 m | 2.0, 1.2, 1.5, 1.0, **27.3**, **35.5** | 2 of 6 |
+| KISS-ICP, 0.10 m | 2.7, 2.6, 2.9, 2.7, **19.3**, **19.3** | 2 of 6 |
+| RKO-LIO, 0.25 m | 2.4, 1.9, 1.1, 1.7, **29.2**, **35.0** | 2 of 6 |
+| RKO-LIO, 0.10 m | 1.6, 1.3, 1.6, 1.3, 1.4, 1.4 | 0 of 6 |
+
+One run says little about a setting: a change that looks better or worse by 20 cm may only have tipped the walk over the same
+edge. RKO-LIO at 0.10 m is the only one that held, on this one walk.
+
 ## Where the IMU sits
 
 From the user's CAD (2026-12-23), measured from sensor A, x forward, y left, z up in A's own tilted axes:

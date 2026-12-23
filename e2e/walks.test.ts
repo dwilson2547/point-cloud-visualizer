@@ -8,19 +8,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { DEFAULT_CALIBRATION, calibrationNamed } from '../src/head-calibration.js';
 import { recordingFile } from '../src/recordings.js';
 import { skipWithout } from '../test/recordings.js';
 import { BASELINES, faults, type Baseline } from './limits.js';
 import { PYTHON_KISS, PYTHON_RKO, recordingFor, runWalk, type Score } from './run-walk.js';
 
 const FULL = process.env.PCV_E2E_FULL === '1';
+// The other calibration gets one walk here; all of it is in the full run.
+const inShortRun = (b: Baseline): boolean => b.walk !== 'house' && isDefault(b) && (b.calibration === undefined || b.walk === 'walk1');
 const isDefault = (b: Baseline): boolean => b.voxel === (b.engine === 'kiss' ? 0.25 : 0.1);
 
-for (const base of BASELINES.filter((b) => FULL || (b.walk !== 'house' && isDefault(b)))) {
-  test(`${base.walk}, ${base.engine === 'kiss' ? 'join-walk' : 'rko-walk'}, ${base.voxel} m`, async (t) => {
+for (const base of BASELINES.filter((b) => FULL || inShortRun(b))) {
+  test(`${base.walk}, ${base.engine === 'kiss' ? 'join-walk' : 'rko-walk'}, ${base.voxel} m${base.calibration ? `, ${base.calibration}` : ''}`, async (t) => {
     const recording = recordingFor(base.walk);
     skipWithout(recordingFile(recording, 'a'), recordingFile(recording, 'b'), PYTHON_KISS, PYTHON_RKO);
-    const score = await runWalk(base.walk, base.engine, base.voxel);
+    const score = await runWalk(base.walk, base.engine, base.voxel, base.calibration ? calibrationNamed(base.calibration) : DEFAULT_CALIBRATION);
     t.diagnostic(JSON.stringify(score));
     assert.deepEqual(faults(score, base), []);
   });

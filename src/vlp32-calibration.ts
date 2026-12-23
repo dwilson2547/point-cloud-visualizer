@@ -5,6 +5,7 @@ export interface LaserCalibration {
   verticalDegrees: number;
   rotationalDegrees?: number;
   distanceOffsetMeters?: number;
+  heightOffsetMeters?: number; // along the spin axis; only SpinAssembler uses it (src/head-calibration.ts)
 }
 
 interface CalibrationDocument {

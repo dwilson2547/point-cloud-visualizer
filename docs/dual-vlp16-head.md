@@ -53,19 +53,56 @@ measured transform, 72% with the nominal, 8% with a y hinge). The code had the y
 Both sensors are Puck LITEs (user, 2026-12-23). The VLP-16 manual gives them the same origin height, beam angles and height
 corrections as the standard VLP-16.
 
-**The measured position is still longer than the CAD's** and nobody knows why. Refits on 2026-12-23 from parked stretches of
-five recordings: about 105 to 116 mm sideways and 101 to 108 mm down on the well-conditioned ones, against 99.98. ⚠ hypotheses, not told
-apart: the sensors sit further out than drawn, or they read slightly long. The base-plane centre separation measured on the
-real head settles it: 88.0 mm in the CAD.
+**The measured position is longer than the CAD's, and the CAD is probably right** ("Two calibrations", below). Refits on 2026-12-23 from parked stretches of
+five recordings: about 105 to 116 mm sideways and 101 to 108 mm down on the well-conditioned ones, against 99.98. The base-plane centre separation
+measured on the real head would settle it: 88.0 mm in the CAD.
 
-**The decoder leaves out Velodyne's height corrections** (manual, table 9-1: +11.2 mm for the −15° laser to −11.2 mm for the +15° one,
-"apply for greatest accuracy"). Tried in a scratch copy on 2026-12-23: walls thinner in 5 of 6 maps (by 2 to 13 %; one 4 %
-thicker), and the angle between the sensors came out at 90.3 to 90.7° instead of 91.0 to 91.5° in the best window. It does not explain the position.
-Applying it means refitting this transform and the baselines in `e2e/limits.ts`.
 
 The measured transform is the mean of 7 fits over the four 2026-12-14 room walks, which agree to
 0.35° and 3.4 mm. Both live in `src/dual-head-extrinsics.ts`; the replay uses the measured one. Refit
 after anything on the head is unbolted.
+
+## Two calibrations
+
+`src/head-calibration.ts` has them by name. The recordings are the same for both, so any walk can be mapped with either:
+
+| | lasers | alignment | maps |
+|---|---|---|---|
+| `plain` (default) | all fire from the sensor's origin | measured, above | `<walk>-joined`, `<walk>-rko` |
+| `heights` | Velodyne's height for each: +11.2 mm for the −15° laser to −11.2 mm for the +15° one (manual, table 9-1: "apply for greatest accuracy") | the same | `<walk>-joined-heights`, `<walk>-rko-heights` |
+
+```bash
+join-walk --calibration heights 2217
+rko-walk --calibration heights 2217
+```
+
+`live-join` takes it too (its map keeps the name; the log says which). To change the default: `DEFAULT_CALIBRATION`. Not covered: the maps a
+server makes by itself from one lidar are always plain.
+
+Wall thickness, mm, matched at 0.10 m (2026-12-23):
+
+| | house, RKO | room, KISS | room, RKO | walk1, KISS | walk1, RKO | mean |
+|---|---|---|---|---|---|---|
+| `plain` | 11.3 | 11.6 | 11.4 | 11.3 | 11.6 | 11.4 |
+| **`heights`** | 10.8 | 11.4 | 11.8 | 9.8 | 11.3 | **11.0** |
+| heights, CAD position, fitted rotation | 10.9 | 10.5 | 11.6 | 11.4 | 12.4 | 11.4 |
+| heights, CAD position, hinge at 90°, fitted tilts | 10.6 | 11.1 | 11.6 | 11.4 | 12.7 | 11.5 |
+| plain, CAD position, hinge at 90°, fitted tilts | 11.1 | 11.5 | 11.4 | 11.1 | 11.5 | 11.3 |
+
+Half a millimetre between best and worst: the alignment cannot be chosen by this, so `heights` changes one thing only.
+
+**What a walk can tell about the alignment** (`scripts/fit-head.ts`, on the house walk and `dual-room-walk`; the other
+walks of 14 December have no IMU, and the two short ones of 20 December hardly move):
+
+- B's turn about A's y and z: −0.8 to −1.0° and +0.9 to +1.2° from the CAD, the same in both walks and with both laser tables. So
+  the sensors really sit about a degree askew.
+- The hinge angle: loose. Quarters of one walk differ by 0.8 to 2.8°. On average 90.1° with `plain`, 91.0° with `heights`.
+- B's position along y and z: not at all. The lidars share the walls ahead and behind, and hardly any floor, ceiling or side
+  wall. Fitted anyway, the height between them slid by 50 mm or more from the first quarter of the house walk to the last. The 3.4 mm the 7
+  original fits agreed to says they saw the same room, not that they are right. The tool therefore takes the position from the CAD.
+
+After changing the mounts, record a walk with the IMU and run the tool; a tilt that moved shows there. To see the position, both
+lidars need floor and ceiling in common: tip the rig well forward and back while standing still. ⚠ not tried.
 
 ## IMU mount
 
