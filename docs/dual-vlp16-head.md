@@ -335,6 +335,9 @@ both lidars (verified):
 | + gyro between spins, each spin levelled | -723° | 0.23 m | 53.3 |
 | **+ gyro between spins, not levelled (now)** | -723° | 0.22 m | **31.1** |
 
+The rig was really put down 0.22 m from where it started, measured on 2026-12-22 by matching the last spins
+straight onto the first ([`rko-lio.md`](rko-lio.md)). So "start to end" is best near 0.22 m, not near zero.
+
 Fewer cells is a sharper map. The joined map is only slightly sharper than a complete A alone; what it gains is
 the shape: it closes on the room it started in, where A alone still draws that room at more than one angle. Without the gyro between spins the first room is drawn twice at an angle.
 Levelling every spin gives the right shape with blurred walls, so the merged run does not do it. A's live map

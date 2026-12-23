@@ -1,0 +1,97 @@
+# RKO-LIO: a second way to map a recorded walk
+
+`rko-walk` makes a map from the same two recordings as `join-walk`, with
+[RKO-LIO](https://github.com/PRBonn/rko_lio) (MIT, version 0.4.3) in place of KISS-ICP. It is there to compare
+the two. It is a separate piece: it imports code from the KISS-ICP join, and nothing there knows about it.
+
+RKO-LIO also matches each spin to the map by ICP, but it takes the accelerometer in as well as the gyro: for the
+starting guess, for the deskew (with the rig's speed, where ours corrects rotation only), and to keep the map level.
+
+## Use
+
+```bash
+ssh daniel@5070n1.local rko-walk          # the newest walk; the map is <walk>-rko on port 8080
+```
+
+| | |
+|---|---|
+| `rko-walk 2217` | the walk with `2217` in its name |
+| `rko-walk --keep-body` | leave the person carrying the rig in (removed by default, as `join-walk --remove-body`) |
+| `rko-walk --param voxel_size=0.15` | any RKO-LIO setting, more than once if needed |
+| `rko-walk --skip 90 --seconds 20 --dry-run` | part of a walk, without storing it |
+| `rko-walk --trajectory path.json` | the path as well; times are from the end of the first spin |
+| `rko-walk --imu-position x,y,z` | see "Not measured" |
+
+Stop the capture first. The 262 s walk `walk-2026-12-20-221715` took 7 min 3 s and 1.1 GB at most on the 5070 (one
+process of the two, the larger; measured 2026-12-22). A new machine needs `clients/rko-lio/setup.sh` once (Python 3.11 or newer).
+
+Compare maps, on the machine that has them:
+
+```bash
+cd ~/workspace/tools/point-cloud-visualizer/clients/rko-lio
+.venv/bin/python -m pcv_rko_lio.compare <walk>-joined-4 <walk>-rko
+```
+
+Only compare maps with the same points in them: `join-walk --remove-body` with `rko-walk`, the same `--min-range`.
+
+## What came out (2026-12-22, verified)
+
+One walk, `walk-2026-12-20-221715`: 262 s through a house, the rig parked at both ends.
+
+**The end of that walk really is 0.22 m from its start.** Matching the last parked spins straight onto the first gives
+0.22 m whichever of 7 starting guesses it gets. So the "0.22 m end to start" in
+[`dual-vlp16-head.md`](dual-vlp16-head.md) is where the rig was put down, not drift; the join's own error was about
+0.02 m. Score a walk by the *return error* of `compare.py`, not by the distance from the start. It is good to about
+0.01 m and 1°.
+
+| on the 5070 | KISS-ICP (`-joined-4`) | RKO-LIO (`-rko`) |
+|---|---|---|
+| voxels | 0.25 m | 0.10 m |
+| return error | 0.016 m, 1.1° | 0.015 m, 1.7° |
+| wall thickness (one standard deviation) | 15.1 mm | 11.0 mm |
+| 5 cm cells per 1,000 points | 5.8 | 4.5 |
+
+**One good run says little.** Either engine now and then slips 6-10° in heading on this walk and comes back 0.2-0.4 m
+off. So each setting was run from up to five starts (all while parked), and with only every 2nd or 3rd spin of the moving
+part, which is like moving two or three times as fast between spins:
+
+| | all spins: runs without a slip | every 2nd or 3rd spin | wall thickness |
+|---|---|---|---|
+| KISS-ICP, 0.25 m (what `join-walk` uses) | 4 of 5 | 4 of 4 | 14-15 mm |
+| KISS-ICP, 0.15 m | 0 of 4 | 2 of 4 | 12-13 mm |
+| **KISS-ICP, 0.10 m** | 5 of 5 (0.03 m off) | 4 of 4 | 12 mm |
+| RKO-LIO, 0.25 m | 5 of 5 | not run | 14-15 mm |
+| RKO-LIO, 0.20 m | 1 of 5 | not run | 13 mm |
+| RKO-LIO, 0.15 m | 5 of 5 | 2 of 4 | 12 mm |
+| **RKO-LIO, 0.10 m** (the default here) | 4 of 4 (0.01 m off) | 4 of 4 | 11 mm |
+| RKO-LIO's own defaults (1 m, thinned twice) | 0 of 1, lost completely | | |
+
+- Most of the gain is the finer voxels, not the engine. KISS-ICP with 0.10 m does nearly as well.
+  `join-walk` still uses 0.25 m.
+- At 0.10 m RKO-LIO took about half of KISS-ICP's time in the same test on the laptop.
+- This is one calm walk. RKO-LIO should gain most in fast turns and plain hallways, and there is no recording of that yet.
+- With 0.20 m voxels, RKO-LIO drifts between 155 and 175 s, on the straight 8 m through the house, and the heading
+  goes on the way back into the first room, at about 240 s.
+
+## A weak spot of both engines
+
+Both match points to points. On bare walls a ring of the lidar lies on the map's ring wherever the lidar is, and that
+holds the match back. In a simulated empty room with 24 fixed rings and perfect data RKO-LIO was up to 0.26 m and 7° off;
+with the beams in random directions, 0.01 m and 0.3° (`clients/rko-lio/tests/test_worker.py`). KISS-ICP was not
+simulated ⚠ unverified. It may be behind the slips above ⚠ unverified. Tilting the rig a little while walking moves the rings.
+
+## How it is put together
+
+- `scripts/rko-walk.ts` pairs the spins as `join-walk` does and puts both clouds into the IMU's axes, **not deskewed** and
+  with the time of every point: RKO-LIO deskews itself, and doing it first would correct twice.
+- `clients/rko-lio/pcv_rko_lio/worker.py` speaks the KISS-ICP worker's protocol, so `src/odom-worker.ts` drives it
+  unchanged. Poses are for the end of a spin. RKO-LIO logs to stdout, which is the protocol; the worker moves that to stderr.
+- `imu.py` puts the gyro (200 Hz) and accelerometer (250 Hz) at the same times. When the rig is parked at the start it
+  takes the tilt and biases from one second there. The accelerometer reads 9.70 m/s² at rest; uncorrected, RKO-LIO
+  takes the 0.11 for motion. **Leave the rig parked for the first two seconds.** Otherwise it only takes the tilt.
+
+## Not measured
+
+Where the IMU sits relative to lidar A. RKO-LIO wants it, to tell turning from accelerating; it is taken as zero.
+10 cm to any side changed the return error by at most 0.01 m on this walk (run with 0.15 m voxels). It will matter more in
+fast turns. To set it, measure from A's origin (37.7 mm above its base, on the axis) to the IMU chip, in the IMU's axes, in metres.

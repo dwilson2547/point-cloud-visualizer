@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### A second odometry to compare with
+
+- `rko-walk` maps a recorded walk with RKO-LIO, next to `join-walk`, which is unchanged.
+- `pcv_rko_lio.compare` scores maps of the same walk. It measures where the walk really ended, so the distance
+  from the start no longer passes for drift.
+
+Details: `docs/rko-lio.md`.
+
 ## [0.9.23] — 2026-12-21
 
 ### One live map from both lidars

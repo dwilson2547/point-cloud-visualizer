@@ -112,6 +112,9 @@ its length, with all 2,618 spins joined and at most 1.0 GB of memory in use (mea
 assembled one at a time it took 6 min 30 s and 5.2 GB. Both raw recordings are still read into memory, about
 1.9 MB per second of walk; walks longer than that one have not been joined on the 5070 ⚠ unverified.
 
+`rko-walk` makes a second map of the same walk with another odometry, as `...-rko`
+([details](rko-lio.md)). It does best when the rig stays parked for the first two seconds of the recording.
+
 A join that was stopped half way leaves an unfinished map in the session list; running `join-walk` again makes a
 new one next to it. The command is `scripts/join-walk`, linked into `/usr/local/bin` on the 5070.
 
