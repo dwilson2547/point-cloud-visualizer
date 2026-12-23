@@ -49,6 +49,7 @@ const MINIMUM_POINTS = 1000;
 const IMU_LEAD_US = 5_000_000;
 const MAX_UNSTORED = 50;
 const STORE_TIMEOUT_MS = 120_000;
+const CLOSE_TIMEOUT_MS = 60_000;
 
 export interface Request {
   match?: string;
@@ -124,9 +125,10 @@ export function mergeUncorrected(pair: SpinPair, aFromB: ExtrinsicMatrix, aFromI
 function* spinsOf(journal: Journal, startUs: number, endUs: number): Generator<TimedSpin> {
   const calibration = (journal.header.create_raw_capture.calibration as { lasers: LaserCalibration[] }).lasers;
   const assembler = new SpinAssembler(calibration, MINIMUM_POINTS);
+  // From the very beginning also when the start is skipped: the assembler counts the times the
+  // lidar's clock starts over at the top of the hour, and the IMU offset is for the first hour.
   for (const frame of journal.frames) {
     if (frame.wallUs > endUs) return;
-    if (frame.wallUs < startUs) continue;
     const packet = lidarPacket(frame.payload, journal.header.tagged);
     if (!packet) continue;
     let done: ReturnType<SpinAssembler['addPacket']>;
@@ -135,6 +137,7 @@ function* spinsOf(journal: Journal, startUs: number, endUs: number): Generator<T
     } catch {
       continue; // a malformed packet, as in the live inlet
     }
+    if (frame.wallUs < startUs) continue;
     for (const spin of done) yield { spin, arrivalUs: frame.wallUs };
   }
 }
@@ -189,12 +192,13 @@ export class MapWriter {
 
   private constructor(
     private readonly ws: WebSocket,
+    private readonly url: string,
     private readonly sessionId: string,
   ) {}
 
   static async open(url: string, sessionId: string): Promise<MapWriter> {
     const ws = new WebSocket(url, { perMessageDeflate: false });
-    const writer = new MapWriter(ws, sessionId);
+    const writer = new MapWriter(ws, url, sessionId);
     await new Promise<void>((resolve, reject) => {
       const fail = (message: string): void => {
         writer.problem ??= new Error(message);
@@ -263,7 +267,6 @@ export class MapWriter {
   // Marks the map finished, once the server has all of it.
   async finish(): Promise<void> {
     await this.drainTo(0);
-    const closed = new Promise<void>((resolve) => this.ws.once('close', () => resolve()));
     this.ws.send(
       JSON.stringify({
         type: 'close_session',
@@ -272,8 +275,16 @@ export class MapWriter {
         sequence: ++this.sequence,
       }),
     );
-    this.ws.close(); // goes out behind the message
-    await closed;
+    // The server says nothing when it has closed a session, only when it could not.
+    const sessions = new URL('/sessions', this.url.replace(/^ws/, 'http'));
+    for (const deadline = Date.now() + CLOSE_TIMEOUT_MS; ; ) {
+      if (this.problem) throw this.problem;
+      const list = (await (await fetch(sessions)).json()) as SessionInfo[];
+      if (list.find((s) => s.sessionId === this.sessionId)?.closed) break;
+      if (Date.now() > deadline) throw new Error('the map server did not mark the map as finished');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    this.ws.close();
   }
 
   abandon(): void {
@@ -389,8 +400,9 @@ export async function rkoWalk(options: RkoOptions): Promise<RkoResult> {
       const xyz = placed.translationM;
       const last = result.samples.at(-1)?.xyz;
       if (last) result.pathM += Math.hypot(xyz[0] - last[0], xyz[1] - last[1], xyz[2] - last[2]);
-      firstUs ??= cloud.t0Us;
-      result.samples.push({ t: (cloud.t0Us - firstUs) / 1e6, xyz, q: placed.rotationXyzw });
+      const atUs = cloud.t0Us + cloud.durationUs; // the pose is for the end of the spin
+      firstUs ??= atUs;
+      result.samples.push({ t: (atUs - firstUs) / 1e6, xyz, q: placed.rotationXyzw });
       result.points += placed.deskewed.length / 3;
       if (options.output) {
         // Only now, so that a walk that cannot be done leaves no empty map behind.
@@ -401,7 +413,9 @@ export async function rkoWalk(options: RkoOptions): Promise<RkoResult> {
     await map?.finish();
   } catch (error) {
     map?.abandon();
-    throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    // The server keeps what it has, and it looks like any other map in the list.
+    throw new Error(map ? `${reason}\nThe map ${options.output?.sessionId} on the server is INCOMPLETE; do not use or compare it.` : reason);
   } finally {
     worker.close();
   }

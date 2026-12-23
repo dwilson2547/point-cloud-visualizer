@@ -19,6 +19,9 @@ ACCEL_KIND = 1
 GYRO_KIND = 2
 TS_MODULUS = 2**32
 STANDARD_GRAVITY = 9.8107  # what RKO-LIO uses (rko_lio/core/util.hpp)
+# Records of a kind come every 4-5 ms, 13 ms apart at most on the walks so far. A longer hole than
+# this is a dropout, and is not to be filled in.
+MAX_IMU_GAP_US = 50_000
 # RKO-LIO reads a time of 0 as "nothing yet", so the first record is put at 1000 s.
 CLOCK_START_US = 1_000_000_000
 
@@ -104,10 +107,14 @@ class ImuBuffer:
         gyro_t, gyro = self._sorted(self._gyro_t, self._gyro)
         if accel_t.size == 0:
             return np.empty(0, dtype=np.int64), np.empty((0, 3)), np.empty((0, 3))
-        # Only between accelerometer readings: no holding the last one through a gap at the end.
-        chosen = (
-            (gyro_t > after_us) & (gyro_t <= until_us) & (gyro_t >= accel_t[0]) & (gyro_t <= accel_t[-1])
-        )
+        # Only between two accelerometer readings that are close together: a straight line through
+        # a dropout would pass for measurements.
+        after = np.searchsorted(accel_t, gyro_t)
+        between = (gyro_t >= accel_t[0]) & (gyro_t <= accel_t[-1])
+        after = np.clip(after, 1, max(1, len(accel_t) - 1))
+        if len(accel_t) > 1:
+            between &= accel_t[after] - accel_t[after - 1] < MAX_IMU_GAP_US
+        chosen = (gyro_t > after_us) & (gyro_t <= until_us) & between
         t = gyro_t[chosen]
         accel_at = np.stack([np.interp(t, accel_t, accel[:, i]) for i in range(3)], axis=1)
         keep = max(0, int(np.searchsorted(accel_t, until_us)) - 1)

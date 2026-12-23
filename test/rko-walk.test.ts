@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -9,6 +11,7 @@ import { MapWriter, mergeUncorrected, outputName, parseRequest, rkoWalk } from '
 import { DEFAULT_BODY_CYLINDER } from '../src/body-filter.js';
 import { HeadJoiner, type TimedSpin } from '../src/dual-head-join.js';
 import { MEASURED_DUAL_HEAD_AB, NOMINAL_A_FROM_IMU_XYZW, extrinsicMatrix } from '../src/dual-head-extrinsics.js';
+import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
 import { reservePort, startServer, stopServer } from './helpers.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -78,13 +81,24 @@ test('mergeUncorrected: a B spin that began first starts the clock; a missing on
 const cloud = { translation: [0, 0, 0] as [number, number, number], rotation: [0, 0, 0, 1] as [number, number, number, number], points: new Float32Array([1, 2, 3]) };
 
 // A map server that does as told with every message.
-async function fakeServer(onMessage: (message: { type: string } | null, socket: import('ws').WebSocket) => void) {
-  const server = new WebSocketServer({ port: 0 });
+async function fakeServer(
+  onMessage: (message: { type: string } | null, socket: import('ws').WebSocket) => void,
+  sessions: object[] = [],
+) {
+  const web = http.createServer((_, response) => response.end(JSON.stringify(sessions)));
+  const server = new WebSocketServer({ server: web });
   server.on('connection', (socket) =>
     socket.on('message', (data, isBinary) => onMessage(isBinary ? null : JSON.parse(data.toString()), socket)),
   );
-  await new Promise((resolve) => server.once('listening', resolve));
-  return { url: `ws://127.0.0.1:${(server.address() as { port: number }).port}`, close: () => server.close() };
+  await new Promise<void>((resolve) => web.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `ws://127.0.0.1:${(web.address() as { port: number }).port}/ws/ingest`,
+    close: () => {
+      for (const client of server.clients) client.terminate();
+      web.closeAllConnections();
+      web.close();
+    },
+  };
 }
 
 test('MapWriter: a server that refuses the session is an error with its reason', async () => {
@@ -105,6 +119,21 @@ test('MapWriter: a server that goes away half way fails the run instead of leavi
     const map = await MapWriter.open(server.url, 's');
     await map.write(cloud);
     await assert.rejects(map.finish(), /incomplete/);
+  } finally {
+    server.close();
+  }
+});
+
+test('MapWriter: a map the server will not finish is not reported as done', async () => {
+  const server = await fakeServer((message, socket) => {
+    if (message?.type === 'create_session') socket.send(JSON.stringify({ type: 'session_ack', server_sequence: 0 }));
+    if (message === null) socket.send(JSON.stringify({ type: 'point_batch_ack' }));
+    if (message?.type === 'close_session') socket.send(JSON.stringify({ type: 'error', message: 'disk full' }));
+  }, [{ sessionId: 's', closed: false }]);
+  try {
+    const map = await MapWriter.open(server.url, 's');
+    await map.write(cloud);
+    await assert.rejects(map.finish(), /disk full/);
   } finally {
     server.close();
   }
@@ -143,6 +172,51 @@ test('a stretch of a real walk comes out whole, plausible and stored', { skip: !
   } finally {
     await stopServer(server);
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('--skip past the top of the hour stays on the IMU clock', { skip: !ready }, async () => {
+  // The same recording with the lidars' clocks moved so that they start over 15 s in.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-rko-hour-'));
+  const HOUR_US = 3_600_000_000;
+  try {
+    let shiftUs = 0;
+    const moved = [journalA, journalB].map((source) => {
+      const { header, frames } = readRawJournal(source);
+      const packets = frames.filter((f) => f.wallUs < frames[0].wallUs + 45e6);
+      const at = (f: { payload: Buffer }): number => (header.tagged ? (f.payload[0] === 1 ? 1201 : -1) : 1200);
+      const first = packets.find((f) => at(f) >= 0)!;
+      if (source === journalA) shiftUs = HOUR_US - 15e6 - first.payload.readUInt32LE(at(first));
+      const capture = structuredClone(header) as { create_raw_capture: { odometry: { imu_deskew?: { offset_us: number } } }; tagged: boolean };
+      const deskew = capture.create_raw_capture.odometry?.imu_deskew;
+      if (deskew) deskew.offset_us -= shiftUs;
+      const file = path.join(dir, path.basename(source));
+      const writer = new RawJournalWriter(file, capture as never);
+      for (const f of packets) {
+        const payload = Buffer.from(f.payload);
+        if (at(f) >= 0) payload.writeUInt32LE((((payload.readUInt32LE(at(f)) + shiftUs) % HOUR_US) + HOUR_US) % HOUR_US, at(f));
+        writer.writeFrame(payload, f.wallUs);
+      }
+      writer.close();
+      return file;
+    });
+    const result = await rkoWalk({ journalA: moved[0], journalB: moved[1], skipSeconds: 25, seconds: 12 });
+    assert.ok(result.spins > 100);
+    assert.equal(result.imuMissing + result.beforeImu + result.refused, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the command takes relative names from where it is run', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-rko-cwd-'));
+  try {
+    const env = { ...process.env };
+    delete env.INIT_CWD;
+    const script = `cd ${ROOT}/scripts; sed 's/^exec .*/echo "$INIT_CWD"/' rko-walk > ${dir}/probe; cd ${dir}; bash ./probe`;
+    assert.equal(execFileSync('bash', ['-c', script], { env, encoding: 'utf8' }).trim(), fs.realpathSync(dir));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

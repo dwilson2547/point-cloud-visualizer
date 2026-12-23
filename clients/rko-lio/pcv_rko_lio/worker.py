@@ -21,6 +21,7 @@ import argparse
 from dataclasses import fields
 import json
 import os
+import signal
 import sys
 
 import numpy as np
@@ -28,7 +29,7 @@ from rko_lio.config import LIOConfig
 from rko_lio.lio import LIO
 from rko_lio.rko_lio_pybind import InputError, RegistrationError
 
-from .imu import IMU_RECORD_BYTES, ImuBuffer, Start
+from .imu import IMU_RECORD_BYTES, MAX_IMU_GAP_US, ImuBuffer, Start
 
 # For two VLP-16s indoors. RKO-LIO's own defaults (1 m voxels, thinned twice) lose the way
 # in a house; docs/rko-lio.md has the sweep behind these.
@@ -72,7 +73,7 @@ class Odometry:
         if self.began is None:
             clock = self.imu.to_clock(t0_us + self.offset_us)
             if clock is None:
-                raise RuntimeError("a spin came before any IMU record; RKO-LIO cannot run without the IMU")
+                return np.eye(4), np.empty((0, 3)), False, True
             # From here on by the lidar's own clock, which does not wrap.
             self._first_t0_us, self._first_clock_us = t0_us, clock
         start_us = self._first_clock_us + (t0_us - self._first_t0_us)
@@ -85,7 +86,7 @@ class Odometry:
             self._lidar_to_base[:3, :3] = self.began.level_from_imu
             self._imu_to_base = self._lidar_to_base.copy()
             self._imu_to_base[:3, 3] = self.began.level_from_imu @ self.imu_position_m
-            self._fed_us = start_us - 100_000  # RKO-LIO wants one record before the first spin
+            self._fed_us = start_us
             print(
                 f"start: {'at rest' if self.began.at_rest else 'already moving, biases taken as zero'}, tilt "
                 f"{np.degrees(np.arccos(np.clip(self.began.level_from_imu[2, 2], -1, 1))):.1f} deg, "
@@ -102,8 +103,8 @@ class Odometry:
                 int(t[i]) * 1000,
                 self._imu_to_base,
             )
-        # Its records are 5 ms apart, so a hole of 50 ms at either end is a real one.
-        covered = len(t) >= 2 and t[0] - self._fed_us < 50_000 + 100_000 and end_us - t[-1] < 50_000
+        # Its records are 5 ms apart, so 50 ms without one is a real hole.
+        covered = bool(np.max(np.diff(np.concatenate([[self._fed_us], t, [end_us]]))) < MAX_IMU_GAP_US)
         self._fed_us = max(self._fed_us, end_us)
 
         point_ns = np.rint((start_us + times * duration_us) * 1000).astype(np.int64)
@@ -203,6 +204,9 @@ def main() -> None:
     position = np.array([float(v) for v in args.imu_position_m.split(",")])
     if position.shape != (3,):
         parser.error("--imu-position-m takes x,y,z")
+
+    # A lost ssh connection hangs up the whole process group; the run is to go on.
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     # RKO-LIO's C++ side logs to stdout, which is the protocol here. Keep the real one for
     # ourselves and send everything else that is printed to stderr.

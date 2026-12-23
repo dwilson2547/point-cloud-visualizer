@@ -87,6 +87,8 @@ def test_reading_both_point_formats_and_a_cut_off_end(tmp_path):
     np.testing.assert_allclose(spins[0][1], [[1, 2, 3], [4, 5, 6]])
     np.testing.assert_allclose(spins[1][1], [[1, -2, 0]])
     np.testing.assert_allclose(spins[0][0][:3, 3], [1, 2, 3])
+    path.write_bytes(a + a[:40])  # cut off inside the header
+    assert len(list(read_log(path))) == 1
     path.write_bytes(a + b"\0" * 20)
     with pytest.raises(ValueError, match="damaged"):
         list(read_log(path))

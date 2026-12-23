@@ -1,6 +1,7 @@
 """RKO-LIO itself, on a made-up room: a box with two pillars, seen by a lidar that moves."""
 
 import json
+import signal
 import subprocess
 import sys
 
@@ -8,7 +9,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from pcv_rko_lio.imu import ACCEL_KIND, GYRO_KIND
+from pcv_rko_lio.imu import ACCEL_KIND, GYRO_KIND, RECORD_DTYPE
 from pcv_rko_lio.worker import Odometry, parse_params, quaternion_xyzw
 from test_imu import records
 
@@ -158,10 +159,27 @@ def test_an_imu_that_stops_is_reported():
     assert not odometry.register(points, times, 9 * SPIN_US - OFFSET_US, SPIN_US)[2]
 
 
-def test_no_imu_at_all_is_an_error():
+def test_spins_that_come_before_any_record_was_sent_are_left_out():
+    odometry = Odometry({"min_range": 0.3}, OFFSET_US, np.zeros(3))
     points, times = spin(0)
-    with pytest.raises(RuntimeError, match="IMU"):
-        Odometry({}, 0.0, np.zeros(3)).register(points, times, 0, SPIN_US)
+    assert odometry.register(points, times, -OFFSET_US, SPIN_US)[2:] == (False, True)
+    odometry.imu.add(imu_records(0.1, 0.6))
+    points, times = spin(0.2)
+    assert odometry.register(points, times, 2 * SPIN_US - OFFSET_US, SPIN_US)[2:] == (True, False)
+
+
+def test_a_dropout_inside_a_spin_is_reported():
+    # 80 ms without records at the start of the last spin, in one kind or in both.
+    for kinds in ((ACCEL_KIND,), (GYRO_KIND,), (ACCEL_KIND, GYRO_KIND)):
+        odometry = Odometry({"min_range": 0.3}, OFFSET_US, np.zeros(3))
+        both = np.frombuffer(imu_records(0, 0.8), dtype=RECORD_DTYPE)
+        lost = np.isin(both["kind"], kinds) & (both["ts_us"] > 400_000) & (both["ts_us"] < 480_000)
+        odometry.imu.add(both[~lost].tobytes())
+        covered = []
+        for i in range(1, 6):
+            points, times = spin(i / 10)
+            covered.append(odometry.register(points, times, i * SPIN_US - OFFSET_US, SPIN_US)[2])
+        assert covered == [True, True, True, False, True], kinds
 
 
 def test_params():
@@ -185,6 +203,18 @@ def run_worker(messages: bytes, *args):
     return subprocess.run(
         [sys.executable, "-m", "pcv_rko_lio.worker", *args], input=messages, capture_output=True, timeout=60
     )
+
+
+def test_a_hangup_does_not_end_the_worker():
+    worker = subprocess.Popen(
+        [sys.executable, "-m", "pcv_rko_lio.worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    worker.stdin.write(line({"type": "init", "imu": {"offset_us": 0}}))
+    worker.stdin.flush()
+    assert json.loads(worker.stdout.readline()) == {"type": "ready"}
+    worker.send_signal(signal.SIGHUP)
+    worker.communicate(timeout=20)  # closes its input, which is how it is to end
+    assert worker.returncode == 0
 
 
 def line(message):

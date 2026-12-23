@@ -44,10 +44,10 @@ def read_log(path: Path) -> Iterator[Spin]:
             magic, header_bytes, payload_bytes, _ = struct.unpack("<IIII", head)
             if magic != LOG_MAGIC:
                 raise ValueError(f"{path}: damaged at byte {file.tell() - 16}")
-            header = json.loads(file.read(header_bytes))
-            payload = file.read(payload_bytes)
-            if len(payload) < payload_bytes:
+            head, payload = file.read(header_bytes), file.read(payload_bytes)
+            if len(head) < header_bytes or len(payload) < payload_bytes:
                 return  # the last record was cut off
+            header = json.loads(head)
             if header.get("point_format") == "xyzi_q4_v2":
                 raw = np.frombuffer(payload, dtype=np.dtype([("xyz", "<i2", 3), ("i", "u1")]))
                 points = raw["xyz"].astype(np.float64) * Q4_METERS
