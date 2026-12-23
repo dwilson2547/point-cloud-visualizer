@@ -1,61 +1,67 @@
 # TODO
 
-## Capture host (Wyse 3040, `ssh 3040tc`)
+Open work only. What is done is in `CHANGELOG.md` and the docs. Checked against the code on 2026-12-22.
 
-- [x] **No continuous writes to the eMMC; logs go to the buffer SSD when it is present.** Done
-      2026-12-18: journal in RAM and copied to the SSD while mounted, swap off, `noatime`,
-      apt/man-db/dpkg-db-backup timers off. eMMC writes 888 → 16 KiB per 90 s idle. Setup and
-      verification: `docs/wyse-3040-capture-host.md`, "No continuous writes to the eMMC".
-- [x] **The buffer SSD mounts when plugged in after boot** and unmounts when unplugged; the empty
-      mountpoint is immutable, so nothing lands on the eMMC while the drive is absent. Done
-      2026-12-18 (same doc section).
-- [x] Reboot test with the SSD plugged in (2026-12-18): passed once swap auto-discovery was turned off
-      (`systemd.gpt_auto=0`); the first reboot had brought swap back.
-- [ ] Boot without the SSD: no failed units, nothing written under `/mnt/pcv-buffer`, the SSD mounts
-      when plugged in afterwards.
-- [ ] Pull the SSD while it is mounted (not only after a clean unmount) and check the mount stops
-      and the copy restarts on replug.
+## Next: which odometry (`docs/rko-lio.md`, `docs/reference-walks.md`)
 
-## Phone control (`docs/phone-control.md`)
+RKO-LIO at 0.10 m came out ahead on both walks so far. Neither has fast turns or a plain hallway, so nothing is decided and
+no default has changed.
 
-- [ ] Join a second network from the page, and open the page with the phone offline.
-- [ ] Keep a capture safe when the server is out of reach. Stop and shutdown drop what is not sent (the
-      forwarder deletes its spool on close), and a dropout is held in memory until the connection is
-      reported closed, not on the SSD. Send new frames to the spool once the socket backs up, keep the spool
-      on Stop, and deliver it later. Then test a dropout of several minutes.
+- [ ] Record two or three more walks, one of them rough: fast turns, a plain hallway. Park the rig for at least 2 s at the
+      start and at the end, in the same place.
+- [ ] Run each through both engines at 0.10 and 0.25 m (`e2e/measure.ts`), and add a short cut of the rough one to
+      `npm run e2e`.
+- [ ] Then decide the engine and the voxel size. `join-walk` still matches with 0.25 m; 0.10 m gave walls 10-20 % thinner and
+      took about 1.5 times as long on the 5070.
+- [ ] Measure where the IMU sits relative to lidar A. RKO-LIO takes it as zero. 10 cm made at most 0.01 m of difference on a calm
+      walk; it will matter more in fast turns.
+
+## Recordings that can lose data (`docs/phone-control.md`, `docs/recording-away-from-home.md`)
+
+- [ ] Stop and shutdown while the server is out of reach drop what is not sent: the forwarder deletes its spool on close. A
+      dropout is also held in memory until the connection is reported closed, not on the SSD. Send new frames to the spool
+      once the socket backs up, keep the spool on Stop, and deliver it later. Then test a dropout of several minutes.
+- [ ] ⚠ From reading the code, not tried: when a connection ends, frames the forwarder had already handed to it are lost,
+      because only frames that come in after that go to the SSD. And a replayed segment counts as arrived after 300 ms without
+      an ack, also when the link has only stalled. A ping that the server answers after the frames would tell for certain.
+- [ ] Packets that were sent twice after a broken replay look like a lidar restart to `join-walk` and the live join. Drop the
+      ones the recording already has.
+
+## Live map on the 5070 (`docs/wyse-5070-server-node.md`)
+
+- [ ] One live map from both lidars (`src/live-join.ts`): built and tested with replays, not installed. Steps in
+      `docs/dual-vlp16-head.md`. First replay `walk-2026-12-20-221715` there and read how many spins it leaves out, then a
+      real capture with the viewer open.
+- [ ] It falls behind after about 3 minutes with a viewer open (not without one, since `61f6ee7`): the viewer's map tile refresh
+      (`refreshLiveBases`) grows with the map. Replay the same walk for its full 262 s with a viewer on each server.
+- [ ] Gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
+
+## Storage
+
+- [ ] A cleaner for finished captures (user's idea, 2026-12-20: keep the finished scene, wipe or archive the rest; not
+      decided). Measured on `walk-2026-12-20-221715`, both lidars, 262 s, GB per hour: batch logs (`.log`) 28.4, raw 6.8, map
+      chunks 3.4. The logs can go once the final map is made: a replay of the raw rebuilds them, but alignment reads them, so
+      not before. Raw, tested on 49 MB of B: `xz -6` leaves 43 %; with azimuth, distance and reflectivity stored separately and
+      distances as differences per laser, 28 % (gzip 32 %). Try the raw of a whole session and one replay from the archive
+      before anything is deleted.
+- [ ] The 5070 has the old recordings twice: `~/pcv-data/data.zip` (29 GB) and unpacked beside it (47 GB). The tests use the
+      unpacked ones. Compare them before deleting either.
+
+## Hosts and checks
+
+- [ ] Skull Canyon NUC as a spare worker: its cable port has the lidar's fixed address, which clashes on a `192.168.1.x`
+      network ([`docs/nuc-capture-relay.md`](docs/nuc-capture-relay.md) §1).
+- [ ] Wyse 3040: boot without the SSD. No failed units, nothing written under `/mnt/pcv-buffer`, and the SSD mounts when
+      plugged in afterwards.
+- [ ] Wyse 3040: pull the SSD while it is mounted, and check that the mount stops and the copy restarts on replug.
+- [ ] Phone page: join a second network from it, and open it with the phone offline.
+- [ ] `test/pipeline-runs.test.ts` fails where `python3` has no numpy (the laptop, 2026-12-22): `src/pipeline-runs.ts` starts the
+      plain `python3`. Give it a setting for the interpreter, as `ODOM_WORKER_PYTHON` is for the odometry.
+- [ ] Optional: DHCP reservations for the 5070 at home (`.126` cable, `.127` Wi-Fi), so the `5070n1` / `5070n1-wifi` SSH aliases
+      keep working. `5070n1.local` works without them.
 
 ## Viewer
 
-- [ ] The **connect** button (under **advanced**) has a second copy of the pipeline panel's code inside its click
-      handler (`public/viewer.js`, since 0.9.17), so each click adds the panel's listeners and timers again. Found
-      by reading, 2026-12-20; effect in use not tested.
-
-## Server back-end on Wyse 5070s (`ssh 5070n1`, `docs/wyse-5070-server-node.md`)
-
-- [x] Whole server path measured, and two server processes installed at boot (2026-12-20): one process
-      per lidar is needed, recordings stay complete.
-- [x] Live map lag on the 5070, first part (2026-12-20): the odometry worker takes the next spin while the
-      last one is fused. The one-minute house walk that ended 18 s behind now stays about half a second behind.
-- [ ] Live map lag after about 3 minutes with a viewer open (none without, since `61f6ee7`): the viewer's map tile refresh (`refreshLiveBases`) grows with the map.
-      Replay `walk-2026-12-20-221715` a+b for its full 262 s with a viewer on each; numbers in the 5070 doc.
-- [ ] Storage: a cleaner for finished captures (user's idea, 2026-12-20: keep the finished scene, wipe or archive the
-      rest; not decided). Measured on `walk-2026-12-20-221715`, both lidars, 262 s, GB per hour: batch logs (`.log`)
-      28.4, raw 6.8, map chunks 3.4. The logs can go once the final map is made: a replay of the raw rebuilds them, but
-      alignment reads them, so not before. Raw, tested on 49 MB of B: `xz -6` leaves 43%; with azimuth, distance and
-      reflectivity stored separately and distances as differences per laser, 28% (gzip 32%). Try the raw of a whole
-      session and one replay from the archive before anything is deleted.
-- [ ] Live joined map (`src/live-join.ts`, built and tested on the desktop 2026-12-21): put it on the 5070, steps in
-      `docs/dual-vlp16-head.md`. First replay `walk-2026-12-20-221715` there and read how many spins it leaves out,
-      then a real capture with the viewer open.
-- [ ] Packets that were sent twice after a broken replay look like a lidar restart to `join-walk` and the live join.
-      Drop the ones the recording already has.
-- [ ] ⚠ From reading the code, not tried: when a connection ends, frames the forwarder had already handed to it are
-      lost, because only frames that come in after that go to the SSD. And a replayed segment counts as arrived after
-      300 ms without an ack, also when the link has only stalled. A ping that the server answers after the frames would
-      tell for certain.
-- [ ] Live map gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
-- [x] Intel 9260 Wi-Fi works (2026-12-20) with `pcie_port_pm=off`; the slot's port suspending to
-      D3cold left the link untrainable. Joined to the home Wi-Fi as a backup to the cable, power
-      saving off; cable-unplug test passed.
-- [ ] Optional: DHCP reservations for the 5070's two addresses (`.126` cable, `.127` Wi-Fi), so the
-      `5070n1` / `5070n1-wifi` SSH aliases keep working.
+- [ ] The **connect** button (under **advanced**) has a second copy of the pipeline panel's code inside its click handler
+      (`public/viewer.js`, since 0.9.17), so each click adds the panel's listeners and timers again. Found by reading; effect
+      in use not tested.

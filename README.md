@@ -12,7 +12,30 @@ viewers a view-driven, level-of-detail base layer plus a low-latency live overla
 closes loops in the odometry after the fact and the server re-fuses from its log. The viewer is a
 small Three.js page; Potree is a reference in `../potree/`, not a dependency.
 
-Changelog: [`CHANGELOG.md`](CHANGELOG.md) (version in `package.json`).
+Its main use now is a handheld rig that maps houses: two VLP-16 lidars and an IMU, carried through the rooms.
+
+Changelog and version: [`CHANGELOG.md`](CHANGELOG.md). Open work: [`TODO.md`](TODO.md).
+
+## Mapping a house with the rig
+
+| | |
+|---|---|
+| **Rig** | two VLP-16s on one head and a BNO085 IMU ([`dual-vlp16-head.md`](docs/dual-vlp16-head.md)) |
+| **Capture host** | Wyse 3040 on the rig: sends raw packets, keeps them on an SSD during a dropout ([`wyse-3040-capture-host.md`](docs/wyse-3040-capture-host.md)) |
+| **Control** | a phone page over Bluetooth ([`phone-control.md`](docs/phone-control.md)) |
+| **Server** | Wyse 5070, one server process per lidar, ports 8080 and 8081 ([`wyse-5070-server-node.md`](docs/wyse-5070-server-node.md)) |
+
+Start and Stop on the phone make two recordings, `walk-<date>-<time>-a` and `-b`. The finished map is made from both of
+them afterwards, on the 5070:
+
+```bash
+ssh daniel@5070n1.local join-walk --remove-body   # KISS-ICP plus gyro; the map is <walk>-joined
+ssh daniel@5070n1.local rko-walk                  # the same walk with RKO-LIO; the map is <walk>-rko
+```
+
+`--remove-body` cuts out the person carrying the rig; `rko-walk` does so by itself. Which of the two is better is
+[still being measured](docs/rko-lio.md). The whole procedure, with what can go wrong:
+[`recording-away-from-home.md`](docs/recording-away-from-home.md).
 
 ## Goals
 
@@ -50,7 +73,20 @@ shaped the current design are recorded in [`docs/decisions/`](docs/decisions/).
 
 ## Project docs
 
-- [`docs/recording-away-from-home.md`](docs/recording-away-from-home.md) — taking the rig and the 5070 to another network
+The rig:
+
+- [`docs/recording-away-from-home.md`](docs/recording-away-from-home.md) — taking the rig and the 5070 to another network, recording, and making the map
+- [`docs/dual-vlp16-head.md`](docs/dual-vlp16-head.md) — the two-lidar head: alignment, joining the clouds after a walk or live
+- [`docs/wyse-3040-capture-host.md`](docs/wyse-3040-capture-host.md) — the capture host on the rig
+- [`docs/wyse-5070-server-node.md`](docs/wyse-5070-server-node.md) — the server, and how much it can keep up with
+- [`docs/phone-control.md`](docs/phone-control.md) — starting and stopping from a phone
+- [`docs/nuc-capture-relay.md`](docs/nuc-capture-relay.md) — the Skull Canyon NUC, the capture host before the 3040
+- [`docs/reference-walks.md`](docs/reference-walks.md) — end-to-end tests on recorded walks: `npm run e2e`
+- [`docs/rko-lio.md`](docs/rko-lio.md) — RKO-LIO as a second way to map a recorded walk, and how it compares
+- [`docs/vlp16-moving-odometry.md`](docs/vlp16-moving-odometry.md) — odometry on the server with the BNO085 IMU: deskew, clocks, range gate
+
+The server and other publishers:
+
 - [`docs/architecture.md`](docs/architecture.md) — initial backend and viewer architecture
 - [`docs/protocol-v1.md`](docs/protocol-v1.md) — draft WebSocket ingest protocol for v1
 - [`docs/batch-log.md`](docs/batch-log.md) — append-only batch log: durability, checkpoint, replay
@@ -60,18 +96,19 @@ shaped the current design are recorded in [`docs/decisions/`](docs/decisions/).
 - [`docs/phase-2-voxel-fusion-lod.md`](docs/phase-2-voxel-fusion-lod.md) — voxel fusion + LOD design
 - [`docs/vlp16-client.md`](docs/vlp16-client.md) — recommended Velodyne VLP-16 publisher setup
 - [`docs/vlp16-kiss-icp.md`](docs/vlp16-kiss-icp.md) — IMU-free moving VLP-16 trial with KISS-ICP
-- [`docs/reference-walks.md`](docs/reference-walks.md) — end-to-end tests on recorded walks: `npm run e2e`
-- [`docs/rko-lio.md`](docs/rko-lio.md) — RKO-LIO as a second way to map a recorded walk, and how it compares
-- [`docs/vlp16-moving-odometry.md`](docs/vlp16-moving-odometry.md) — ESP32/BMI088 + Point-LIO design
 - [`docs/vlp32-client.md`](docs/vlp32-client.md) — first-pass Velodyne VLP-32 publisher setup
+- [`docs/pipeline-studio-ui-design.md`](docs/pipeline-studio-ui-design.md) — the viewer's processing pipeline and its runs
+- [`docs/issues/`](docs/issues/) — problems that took real debugging, by date
 - [`docs/decisions/`](docs/decisions/) — requirement, decision and outcome nodes (`scope-creep`)
 - [`docs/notes/README.md`](docs/notes/README.md) — atomic project notes index
 
 ## What exists
 
 A TypeScript server (`src/`), a Three.js viewer (`public/`), Velodyne and synthetic publishers
-(`src/*-client.ts`, `src/synthetic-publisher.ts`, `clients/kiss-icp/`) and the alignment sidecar
-(`alignment/`). The server provides:
+(`src/*-client.ts`, `src/synthetic-publisher.ts`, `clients/kiss-icp/`), the odometry workers
+(`clients/kiss-icp/`, `clients/rko-lio/`), the two ways to map a recorded walk (`scripts/join-walk`,
+`scripts/rko-walk`), the rig's phone control and IMU firmware (`edge/`, `firmware/`) and the alignment
+sidecar (`alignment/`). The server provides:
 
 - `GET /healthz` for health and protocol metadata
 - `GET /storage` for chunk-store summary
@@ -82,6 +119,7 @@ A TypeScript server (`src/`), a Three.js viewer (`public/`), Velodyne and synthe
   for the alignment layer
 - `GET /sessions/:sessionId/timeline` and `GET|PUT|DELETE /sessions/:sessionId/trim` for
   client-side timeline scrubbing and non-destructive session trimming (`data/poses/<id>.trim.json`)
+- `GET|POST /sessions/:sessionId/runs` and `GET /pipeline/stages` for processing jobs started from the viewer
 - `scripts/clean-session-rays.py` for offline ray-traversal cleaning (moving-target and window
   ghost removal)
 - `WS /ws/ingest` for publisher connections
@@ -134,6 +172,10 @@ npm run build
 ```
 
 The server listens on `http://localhost:8080` by default.
+
+`npm test` skips what needs a real recording and says so. `npm run e2e` runs recorded walks through both mapping
+pipelines and fails when a map gets worse; the recordings are not in git
+([`docs/reference-walks.md`](docs/reference-walks.md)).
 
 ### Storage knobs
 
