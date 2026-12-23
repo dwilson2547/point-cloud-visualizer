@@ -116,7 +116,7 @@ simulated ⚠ unverified. It may be behind the slips above ⚠ unverified. Tilti
 From the user's CAD (2026-12-23), measured from sensor A, x forward, y left, z up in A's own tilted axes:
 **(0, +56.8, −57.3) mm, roll −45°**. In the IMU's axes, which `--imu-position` takes, that is `0,0.0807,-0.0004`:
 81 mm to the left of A and level with it.
-⚠ unverified: whether "from sensor A" means its optical centre (assumed here) or its base, 37.7 mm lower on its axis.
+Measured from A's optical centre (user, 2026-12-23).
 
 Checked against the accelerometer and the walked path (the house walk and `test-walk1` together, three window
 lengths): x 16 to 23, y 79 to 86, z −5 to −36 mm, each ± 9 to 15. That agrees sideways and is loose in height.

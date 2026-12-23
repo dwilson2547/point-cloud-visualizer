@@ -50,6 +50,19 @@ decides it (verified, walk 4 at 110 s: the two lidars agree on 77% of shared dir
 measured transform, 72% with the nominal, 8% with a y hinge). The code had the y hinge until
 2026-12-16: [`issues/2026_12_16_dual_head_wrong_hinge_axis.md`](./issues/2026_12_16_dual_head_wrong_hinge_axis.md).
 
+Both sensors are Puck LITEs (user, 2026-12-23). The VLP-16 manual gives them the same origin height, beam angles and height
+corrections as the standard VLP-16.
+
+**The measured position is still longer than the CAD's** and nobody knows why. Refits on 2026-12-23 from parked stretches of
+five recordings: about 105 to 116 mm sideways and 101 to 108 mm down on the well-conditioned ones, against 99.98. ⚠ hypotheses, not told
+apart: the sensors sit further out than drawn, or they read slightly long. The base-plane centre separation measured on the
+real head settles it: 88.0 mm in the CAD.
+
+**The decoder leaves out Velodyne's height corrections** (manual, table 9-1: +11.2 mm for the −15° laser to −11.2 mm for the +15° one,
+"apply for greatest accuracy"). Tried in a scratch copy on 2026-12-23: walls thinner in 5 of 6 maps (by 2 to 13 %; one 4 %
+thicker), and the angle between the sensors came out at 90.3 to 90.7° instead of 91.0 to 91.5° in the best window. It does not explain the position.
+Applying it means refitting this transform and the baselines in `e2e/limits.ts`.
+
 The measured transform is the mean of 7 fits over the four 2026-12-14 room walks, which agree to
 0.35° and 3.4 mm. Both live in `src/dual-head-extrinsics.ts`; the replay uses the measured one. Refit
 after anything on the head is unbolted.
