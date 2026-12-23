@@ -19,11 +19,10 @@ itself), `vlp16-calibration.json` copied in (gitignored per-host file).
   `192.168.1.100/24`, and `/etc/sysctl.d/99-velodyne-lidar.conf` with `rp_filter = 0`
   (`docs/vlp16-getting-started.md` § Linux has both recipes). Verify:
   `ping 192.168.1.201` and `curl http://192.168.1.201/cgi/status.json`.
-- ⚠ **Do not plug `eno1` into an ordinary network as it is.** It keeps the fixed address above and does not ask the router for
-  one. On a `192.168.1.x` network that address may belong to something else: on 2026-12-22 it clashed with another device,
-  and the NUC did not show up under a name or address of its own. It still answers on its IPv6 link-local address
-  (`ping -6 ff02::1%<interface>`, then `ip -6 neigh`). For use as a worker, set `dhcp4: true` instead of the fixed address in
-  `/etc/netplan/60-velodyne.yaml`; the rig no longer uses this machine.
+- ⚠ **Since 2026-12-22 `eno1` gets its address from the router**, for use as a spare worker. The fixed lidar address above
+  clashed with another device on a `192.168.1.x` network. The old file is kept as `/etc/netplan/60-velodyne.yaml.off`.
+  To capture with this machine again: `sudo rm /etc/netplan/60-eno1-dhcp.yaml`,
+  `sudo mv /etc/netplan/60-velodyne.yaml.off /etc/netplan/60-velodyne.yaml`, `sudo netplan apply`.
 - **Server reachability**: the server runs in NAT'd WSL on the desktop; a Windows portproxy
   bridges it (elevated PowerShell on the desktop, re-run if the WSL IP changes):
   ```powershell

@@ -49,8 +49,8 @@ no default has changed.
 
 ## Hosts and checks
 
-- [ ] Skull Canyon NUC as a spare worker: its cable port has the lidar's fixed address, which clashes on a `192.168.1.x`
-      network ([`docs/nuc-capture-relay.md`](docs/nuc-capture-relay.md) §1).
+- [ ] Skull Canyon NUC as a spare worker: on the network since 2026-12-22 (`ssh sls`), not set up for jobs. Its clone is at
+      0.9.18, and `rko-walk` needs Python 3.11 or newer where it has 3.10.
 - [ ] Wyse 3040: boot without the SSD. No failed units, nothing written under `/mnt/pcv-buffer`, and the SSD mounts when
       plugged in afterwards.
 - [ ] Wyse 3040: pull the SSD while it is mounted, and check that the mount stops and the copy restarts on replug.
