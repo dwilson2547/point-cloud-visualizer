@@ -1,9 +1,8 @@
 import { WebSocket } from 'ws';
 
 import { encodeDeskewed } from './raw-capture.js';
-import { POINT_FORMAT, POINT_STRIDE_BYTES, PROTOCOL_VERSION, type Pose } from './protocol.js';
+import { POINT_FORMAT, POINT_STRIDE_BYTES, PROTOCOL_VERSION, type PointBatchHeaderMessage, type Pose } from './protocol.js';
 
-const PUBLISHER_ID = 'live-join';
 const RECONNECT_MS = 1_000;
 const CLOSE_WAIT_MS = 30_000;
 // Clouds the server has not stored yet, at most. Beyond that the sender waits.
@@ -12,6 +11,7 @@ const MAX_UNSTORED = 3;
 export interface PlacedCloud {
   points: Float32Array; // sensor frame
   pose: Pose;
+  about?: Partial<PointBatchHeaderMessage>; // more for its batch header
 }
 
 interface Sent {
@@ -36,6 +36,8 @@ export class MapPublisher {
   constructor(
     private readonly serverUrl: string, // ws://host:port/ws/ingest
     private readonly sessionId: string,
+    private readonly publisherId = 'live-join',
+    private readonly frameId = 'joined_live',
   ) {}
 
   // The first call connects; the session is made then, so no walk leaves an empty map.
@@ -58,7 +60,7 @@ export class MapPublisher {
       this.wake();
       return;
     }
-    const common = { session_id: this.sessionId, publisher_id: PUBLISHER_ID, timestamp: new Date().toISOString() };
+    const common = { session_id: this.sessionId, publisher_id: this.publisherId, timestamp: new Date().toISOString() };
     const poseSequence = ++this.sequence;
     this.sendJson({ type: 'pose_update', ...common, sequence: poseSequence, pose: cloud.pose });
     sent.sequence = ++this.sequence;
@@ -73,6 +75,7 @@ export class MapPublisher {
       compression: 'none',
       stride_bytes: POINT_STRIDE_BYTES,
       bounds_local: bounds,
+      ...cloud.about,
     });
     this.ws!.send(payload, { binary: true });
   }
@@ -85,6 +88,11 @@ export class MapPublisher {
 
   private wake(): void {
     for (const resolve of this.waiting.splice(0)) resolve();
+  }
+
+  // Resolves when the server has everything that was sent, however long it is away.
+  async allStored(): Promise<void> {
+    while (this.unstored.length > 0) await new Promise<void>((resolve) => this.waiting.push(resolve));
   }
 
   // Ends the session once the server has everything that was sent.
@@ -101,7 +109,7 @@ export class MapPublisher {
       this.sendJson({
         type: 'close_session',
         session_id: this.sessionId,
-        publisher_id: PUBLISHER_ID,
+        publisher_id: this.publisherId,
         sequence: ++this.sequence,
       });
     } else {
@@ -132,7 +140,7 @@ export class MapPublisher {
     const ws = new WebSocket(this.serverUrl, { perMessageDeflate: false });
     ws.on('error', (error) => console.error(`${this.sessionId}: map server: ${error.message}`));
     ws.on('open', () => {
-      const session = { protocol_version: PROTOCOL_VERSION, session_id: this.sessionId, publisher_id: PUBLISHER_ID };
+      const session = { protocol_version: PROTOCOL_VERSION, session_id: this.sessionId, publisher_id: this.publisherId };
       this.sendJson(
         this.created
           ? { type: 'resume_session', ...session, last_client_sequence: 0 }
@@ -140,7 +148,7 @@ export class MapPublisher {
               type: 'create_session',
               ...session,
               started_at: new Date().toISOString(),
-              frame_id: 'joined_live',
+              frame_id: this.frameId,
               units: 'meters',
             },
       );

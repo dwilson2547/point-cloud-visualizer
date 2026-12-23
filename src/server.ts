@@ -32,14 +32,11 @@ import { IggyHttpClient } from './iggy-http.js';
 import { IggyConsumer } from './iggy-consumer.js';
 import { replayLog, type LogRecord } from './batch-log.js';
 import type { CreateSessionMessage } from './protocol.js';
-import { RAW_IMU_FORMAT } from './protocol.js';
 import { RawJournalWriter } from './raw-journal.js';
 import { linkRecording } from './recordings.js';
-import { RawCapture, RAW_CAPTURE_DEFAULTS } from './raw-capture.js';
-import { OdomWorker } from './odom-worker.js';
-import { isUnitQuaternion } from './dual-head-extrinsics.js';
+import { RawCapture } from './raw-capture.js';
+import { captureSettings, startOdometry } from './capture-settings.js';
 import { PipelineRuns, PipelineRunError, stageRegistry } from './pipeline-runs.js';
-import type { LaserCalibration } from './vlp32-calibration.js';
 import {
   INGEST_FORMATS,
   INGEST_FORMAT_Q4,
@@ -977,29 +974,12 @@ function createRawCapture(
   session: { sessionId: string; publisherId: string; lastSequence: number },
   connection: () => WebSocket | null,
 ): RawCapture {
-  if (!config || config.sensor !== 'vlp16') {
-    throw new Error('raw_capture sensor must be "vlp16"');
-  }
-  if (config.imu && config.imu.format !== RAW_IMU_FORMAT) {
-    throw new Error(`raw_capture imu format must be "${RAW_IMU_FORMAT}"`);
-  }
-  const lidarFromImuXyzw = config.imu?.lidar_from_imu_xyzw;
-  if (lidarFromImuXyzw !== undefined && !isUnitQuaternion(lidarFromImuXyzw)) {
-    throw new Error('raw_capture imu.lidar_from_imu_xyzw must be a unit quaternion [x, y, z, w]');
-  }
-  if (config.odometry?.imu_deskew && !config.imu) {
-    throw new Error('raw_capture odometry.imu_deskew requires raw_capture.imu');
-  }
-  if (config.odometry?.imu_gravity && !config.imu) {
-    throw new Error('raw_capture odometry.imu_gravity requires raw_capture.imu');
-  }
-  const calibration = validateWireCalibration(config.calibration?.lasers);
-  const odometry = config.odometry ?? {};
+  const settings = captureSettings(config);
   // The raw journal records every received frame losslessly (src/raw-journal.ts)
   // so the capture can be replayed offline (scripts/replay-raw-capture.ts).
   const journal = new RawJournalWriter(chunkStore.sessionRawJournalPath(session.sessionId), {
     create_raw_capture: config as unknown as Record<string, unknown>,
-    tagged: Boolean(config.imu),
+    tagged: settings.hasImu,
   });
   // Its name in the recordings folder (docs/recordings.md), unless it is an old one being replayed. The capture
   // goes on without one.
@@ -1010,45 +990,15 @@ function createRawCapture(
       console.error(`recordings folder: ${session.sessionId} is not in it: ${(error as Error).message}`);
     }
   }
-  const command =
-    odometry.worker_command ??
-    [process.env.ODOM_WORKER_PYTHON ?? 'clients/kiss-icp/.venv/bin/python', '-m', 'pcv_kiss_icp.odom_worker'];
-  const cwd = odometry.worker_cwd ?? path.resolve('clients/kiss-icp');
-  const imuDeskew = config.imu && odometry.imu_deskew
-    ? {
-        // raw_capture config keys are snake_case (wire format); the worker bridge
-        // interface is camelCase — map explicitly, optional props hide mismatches.
-        yawAxis: odometry.imu_deskew.yaw_axis ?? 'z',
-        sign: odometry.imu_deskew.sign ?? 1,
-        offsetUs: odometry.imu_deskew.offset_us ?? 0,
-        ...(odometry.imu_deskew.bias_tau_ms !== undefined
-          ? { biasTauMs: odometry.imu_deskew.bias_tau_ms }
-          : {}),
-        ...(odometry.imu_deskew.bias_stationary_rad_s !== undefined
-          ? { biasStationaryRadS: odometry.imu_deskew.bias_stationary_rad_s }
-          : {}),
-      }
-    : undefined;
-  const imuGravity = config.imu && odometry.imu_gravity
-    ? { timeConstantMs: odometry.imu_gravity.time_constant_ms ?? 1500 }
-    : undefined;
-  const worker = rawOdometry === 'off' ? null : new OdomWorker(command, {
-    cwd,
-    minRange: odometry.min_range ?? RAW_CAPTURE_DEFAULTS.minRange,
-    maxRange: odometry.max_range ?? RAW_CAPTURE_DEFAULTS.maxRange,
-    voxelSize: odometry.voxel_size,
-    ...(imuDeskew ? { imuDeskew } : {}),
-    ...(imuGravity ? { imuGravity } : {}),
-    ...(lidarFromImuXyzw ? { lidarFromImuXyzw } : {}),
-  });
+  const worker = rawOdometry === 'off' ? null : startOdometry(settings);
   return new RawCapture({
     sessionId: session.sessionId,
     publisherId: session.publisherId,
     lastSequence: session.lastSequence,
-    calibration,
-    minimumPoints: odometry.minimum_points ?? RAW_CAPTURE_DEFAULTS.minimumPoints,
+    calibration: settings.calibration,
+    minimumPoints: settings.minimumPoints,
     worker,
-    ...(config.imu ? { imuLogPath: chunkStore.sessionImuLogPath(session.sessionId) } : {}),
+    ...(settings.hasImu ? { imuLogPath: chunkStore.sessionImuLogPath(session.sessionId) } : {}),
     journal,
     hooks: {
       applyPose: (message) => {
@@ -1078,39 +1028,6 @@ function createRawCapture(
       },
     },
   });
-}
-
-function validateWireCalibration(lasers: unknown): LaserCalibration[] {
-  if (!Array.isArray(lasers) || lasers.length !== 16) {
-    throw new Error('raw_capture calibration must contain exactly 16 laser entries');
-  }
-  const result: LaserCalibration[] = [];
-  for (let index = 0; index < lasers.length; index += 1) {
-    const laser = lasers[index] as Record<string, unknown>;
-    const laserId = laser?.laserId;
-    const verticalDegrees = laser?.verticalDegrees;
-    if (laserId !== index) {
-      throw new Error(`raw_capture calibration is missing laserId ${index}`);
-    }
-    if (typeof verticalDegrees !== 'number' || !Number.isFinite(verticalDegrees)) {
-      throw new Error(`raw_capture laser ${index} needs a finite verticalDegrees`);
-    }
-    const rotationalDegrees = laser?.rotationalDegrees;
-    const distanceOffsetMeters = laser?.distanceOffsetMeters;
-    if (
-      (rotationalDegrees !== undefined && (typeof rotationalDegrees !== 'number' || !Number.isFinite(rotationalDegrees))) ||
-      (distanceOffsetMeters !== undefined && (typeof distanceOffsetMeters !== 'number' || !Number.isFinite(distanceOffsetMeters)))
-    ) {
-      throw new Error(`raw_capture laser ${index} has non-finite corrections`);
-    }
-    result.push({
-      laserId: index,
-      verticalDegrees,
-      ...(rotationalDegrees !== undefined ? { rotationalDegrees } : {}),
-      ...(distanceOffsetMeters !== undefined ? { distanceOffsetMeters } : {}),
-    });
-  }
-  return result;
 }
 
 // After a batch is durable: mark its chunks for the LOD refresh and broadcast the live
