@@ -141,7 +141,8 @@ good all the same.
 ## The live joined map
 
 `src/live-join.ts` makes one map of both lidars while they record. Built and tested on the desktop on
-2026-12-21 with replayed recordings. ⚠ unverified: a live capture, and anything on the 5070.
+2026-12-21 with replayed recordings, and replayed to the 5070 at real speed on 2026-12-23 (below).
+⚠ unverified: a live capture.
 
 - The two servers run with `RAW_ODOMETRY=off`, so they only record. The joiner follows both `.raw` files as
   they grow and never writes to them. Whatever happens to it, the recordings are complete, and `join-walk`
@@ -166,7 +167,26 @@ Replayed `walk-2026-12-20-221715` (262 s, 2,618 spins), compared with the full j
 
 At real speed the map was 0.1 s behind. The last row stands in for the 5070, whose CPU took 3.5 to 3.9 times
 as long for the same steps. That run shared the desktop with other work; three runs over the first 75 s on a
-quiet one left out 8 to 13%. ⚠ estimate until it has run on the 5070.
+quiet one left out 8 to 13%.
+
+**On the 5070** (2026-12-23, the same walk sent from the laptop at real speed for its full length, spare ports):
+
+| matching voxels | viewer | spins left out | behind, at the end | heading |
+|---|---|---|---|---|
+| 0.25 m (default) | no | 7 | 0.1 s | −716.4° |
+| 0.25 m | no | 4 | 0.1 s | −717.6° |
+| 0.25 m | yes | 9 | 1.0 s | −715.2° |
+| 0.10 m | no | 1,077 | 1.5 s | −723.5° |
+| 0.10 m | yes | 1,276 | 29 s | −723.5° |
+
+At 0.25 m it keeps up. At 0.10 m it does not. But all three maps at 0.25 m turned 5 to 8° less than the join afterwards
+(−722.8°), and the one that could be scored ended 0.70 m off, against 0.02 m. Good enough to see where you have been, not
+to measure in.
+
+⚠ hypothesis: the missing spins. Leaving 5 of the 2,618 out of the join afterwards did the same in one of two tries at
+each voxel size (0.25 m: 35 cm, −716.8°; 0.10 m: 19 cm, −719.1°). Against it: live, most were left out in the first
+seconds, while the rig was parked. Not the cause: the operator, whom the live join leaves in (the join afterwards closes to 0.8 cm with
+the body in), and lidar B coming in late (3.0 cm).
 
 **Switching it on** (⚠ not done yet), in the clone on the 5070 after `git pull && npm run build`:
 

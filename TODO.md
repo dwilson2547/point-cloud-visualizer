@@ -13,8 +13,10 @@ no default has changed.
       `npm run e2e`.
 - [ ] Then decide the engine and the voxel size. `join-walk` still matches with 0.25 m; 0.10 m gave walls 10-20 % thinner and
       took about 1.5 times as long on the 5070.
-- [ ] Measure where the IMU sits relative to lidar A. RKO-LIO takes it as zero. 10 cm made at most 0.01 m of difference on a calm
-      walk; it will matter more in fast turns.
+- [ ] The IMU's position is known from CAD and roughly confirmed, but using it made one map worse (`docs/rko-lio.md`, "Where the
+      IMU sits"). Take the angular acceleration over more gyro readings, and test on a walk with fast turns.
+- [ ] A few missing spins can move KISS-ICP's end by 20 to 35 cm on the house walk. Compare both engines with spins left out,
+      not only by one run each.
 
 ## Recordings that can lose data (`docs/phone-control.md`, `docs/recording-away-from-home.md`)
 
@@ -29,9 +31,9 @@ no default has changed.
 
 ## Live map on the 5070 (`docs/wyse-5070-server-node.md`)
 
-- [ ] One live map from both lidars (`src/live-join.ts`): built and tested with replays, not installed. Steps in
-      `docs/dual-vlp16-head.md`. First replay `walk-2026-12-20-221715` there and read how many spins it leaves out, then a
-      real capture with the viewer open.
+- [ ] One live map from both lidars (`src/live-join.ts`): replayed on the 5070 on 2026-12-23, not installed. It keeps up
+      at 0.25 m but turned 5 to 8° less than the full join. Find out why, then a real capture with the viewer open. Results and
+      steps in `docs/dual-vlp16-head.md`.
 - [ ] It falls behind after about 3 minutes with a viewer open (not without one, since `61f6ee7`): the viewer's map tile refresh
       (`refreshLiveBases`) grows with the map. Replay the same walk for its full 262 s with a viewer on each server.
 - [ ] Gaps after a Wi-Fi dropout: the queue holds 100 spins (`MAX_QUEUED_SPINS`), about 10 s.
@@ -49,8 +51,8 @@ no default has changed.
 
 ## Hosts and checks
 
-- [ ] Skull Canyon NUC as a spare worker: on the network since 2026-12-22 (`ssh sls`), not set up for jobs. Its clone is at
-      0.9.18, and `rko-walk` needs Python 3.11 or newer where it has 3.10.
+- [ ] Skull Canyon NUC as a spare worker: set up on 2026-12-22 (`ssh sls`), 2.3 times as fast as the 5070 on the house
+      walk. Nothing sends it jobs by itself yet: copy a recording with `scripts/recordings` and run there.
 - [ ] Wyse 3040: boot without the SSD. No failed units, nothing written under `/mnt/pcv-buffer`, and the SSD mounts when
       plugged in afterwards.
 - [ ] Wyse 3040: pull the SSD while it is mounted, and check that the mount stops and the copy restarts on replug.

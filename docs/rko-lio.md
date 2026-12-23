@@ -111,8 +111,26 @@ simulated ⚠ unverified. It may be behind the slips above ⚠ unverified. Tilti
   takes the tilt and biases from one second there. The accelerometer reads 9.70 m/s² at rest; uncorrected, RKO-LIO
   takes the 0.11 for motion. **Leave the rig parked for the first two seconds.** Otherwise it only takes the tilt.
 
-## Not measured
+## Where the IMU sits
 
-Where the IMU sits relative to lidar A. RKO-LIO wants it, to tell turning from accelerating; it is taken as zero.
-10 cm to any side changed the return error by at most 0.01 m on this walk (run with 0.15 m voxels). It will matter more in
-fast turns. To set it: x forward, y left, z up, in metres, from A (the right-hand sensor). Measure from A's origin (37.7 mm above its base, on the axis) to the IMU chip.
+From the user's CAD (2026-12-23), measured from sensor A, x forward, y left, z up in A's own tilted axes:
+**(0, +56.8, −57.3) mm, roll −45°**. In the IMU's axes, which `--imu-position` takes, that is `0,0.0807,-0.0004`:
+81 mm to the left of A and level with it.
+⚠ unverified: whether "from sensor A" means its optical centre (assumed here) or its base, 37.7 mm lower on its axis.
+
+Checked against the accelerometer and the walked path (the house walk and `test-walk1` together, three window
+lengths): x 16 to 23, y 79 to 86, z −5 to −36 mm, each ± 9 to 15. That agrees sideways and is loose in height.
+
+**The default is still zero**, because the right position did not make better maps. Return error, cm:
+
+| | zero | CAD position | CAD, turning rate over ±4 readings | over ±8 |
+|---|---|---|---|---|
+| house, 0.10 m | 1.4 | 1.2 | 1.5 | 1.6 |
+| house, 0.25 m | 2.5 | 1.1 | 1.3 | 34.7 |
+| `test-walk1`, 0.10 m | 0.1 | **15.7** | 0.5 | 0.2 |
+| `test-walk1`, 0.25 m | 2.2 | 2.6 | 2.7 | 2.3 |
+
+RKO-LIO takes the angular acceleration from two gyro readings 5 ms apart and multiplies it by the distance. With
+the lidars' motors shaking the rig that adds 0.2 to 0.3 m/s² while parked. Taking it over more readings (tried in a scratch copy,
+not in the code) repaired `test-walk1`, so that noise is the likely cause. The 34.7 is unexplained. Try again on
+a walk with fast turns, where the position should matter more.
