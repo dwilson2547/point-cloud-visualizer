@@ -26,7 +26,7 @@ import {
   type ViewerJoinMessage,
   type ViewerViewMessage,
 } from './protocol.js';
-import { ChunkStore, DurableBatchError, type ObservationFilter, type RebuildResult } from './chunk-store.js';
+import { ChunkStore, DurableBatchError, type ObservationFilter, type RebuildResult, DEFAULT_MAX_CHUNKS_PER_BATCH } from './chunk-store.js';
 import { validatePoseCorrections } from './pose-corrections.js';
 import { IggyHttpClient } from './iggy-http.js';
 import { IggyConsumer } from './iggy-consumer.js';
@@ -87,6 +87,7 @@ interface ConnectionState {
   // Raw capture mode (create_session with raw_capture): binary frames are sensor
   // packets, and this object owns spin assembly plus the odometry worker.
   rawCapture?: RawCapture;
+  rawReplaced?: boolean; // the forwarder came back on another connection
 }
 
 // What an LOD viewer holds for one chunk: the level, the chunk version (fine voxel
@@ -120,7 +121,7 @@ const chunkStore = new ChunkStore({
   numLevels: parseIntegerEnv(process.env.LOD_LEVELS, 6),
   flushPointThreshold: parseIntegerEnv(process.env.FLUSH_POINT_THRESHOLD, 50_000),
   maxDirtyChunks: parseIntegerEnv(process.env.MAX_DIRTY_CHUNKS, 128),
-  maxChunksPerBatch: parseIntegerEnv(process.env.MAX_CHUNKS_PER_BATCH, 128),
+  maxChunksPerBatch: parseIntegerEnv(process.env.MAX_CHUNKS_PER_BATCH, DEFAULT_MAX_CHUNKS_PER_BATCH),
   refuseToleranceM: process.env.REFUSE_TOLERANCE_M ? parseFloatEnv(process.env.REFUSE_TOLERANCE_M, 0.02) : undefined,
   sensorFov: {
     elevationMinDeg: parseSignedFloatEnv(process.env.SENSOR_ELEVATION_MIN_DEG, -15),
@@ -149,6 +150,22 @@ const pipelineRuns = new PipelineRuns({
 });
 const viewerSockets = new Map<string, Set<WebSocket>>();
 const publisherSockets = new Map<string, WebSocket>();
+
+// A raw capture belongs to its session and not to a connection: when the link breaks it goes
+// on with what it has received, and the forwarder's next connection continues it with the
+// same odometry. (Until 2026-12-23 a new connection threw away the spins still waiting and
+// started again at the origin, on top of the map so far.)
+interface LiveCapture {
+  capture: RawCapture;
+  config: string;
+  ws: WebSocket | null; // of the forwarder, while it is connected
+  finishing: boolean; // closed by the forwarder, still working through the backlog
+  idle?: NodeJS.Timeout;
+}
+const liveCaptures = new Map<string, LiveCapture>();
+const rawConnections = new WeakMap<WebSocket, ConnectionState>();
+// How long a capture without a connection keeps its odometry worker, after its last spin.
+const CAPTURE_IDLE_MS = 30 * 60_000;
 // Per-viewer connection state, so the live-refresh tick can reach each LOD viewer's
 // frustum + sent levels (the ws Set above only tracks membership).
 const viewerStates = new Map<WebSocket, ConnectionState>();
@@ -677,6 +694,7 @@ server.on('upgrade', (req, socket, head) => {
 
 function configureIngestSocket(ws: WebSocket): void {
   const state: ConnectionState = { role: INGEST_ROLE, overlay: false, overlayMaxPoints: 0, overlayUnculled: false };
+  rawConnections.set(ws, state);
   ws.on('error', (error) => {
     console.error(`Ingest WebSocket error: ${error.message}`);
   });
@@ -688,9 +706,11 @@ function configureIngestSocket(ws: WebSocket): void {
     try {
       if (isBinary) {
         if (state.rawCapture) {
-          state.rawCapture.addFrame(normalizeRawData(data));
+          addRawFrame(ws, state.rawCapture, state.sessionId!, normalizeRawData(data));
           return;
         }
+        // What a connection that was replaced by a newer one still had under way.
+        if (state.rawReplaced) return;
         handlePointBatchBinary(ws, state, data);
         return;
       }
@@ -704,7 +724,7 @@ function configureIngestSocket(ws: WebSocket): void {
     }
   });
   ws.on('close', () => {
-    state.rawCapture?.close();
+    if (state.rawCapture) leaveCapture(ws, state.sessionId!);
     if (state.sessionId && publisherSockets.get(state.sessionId) === ws) {
       publisherSockets.delete(state.sessionId);
     }
@@ -728,11 +748,7 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
       state.publisherId = session.publisherId;
       publisherSockets.set(session.sessionId, ws);
       if (message.raw_capture) {
-        state.rawCapture = createRawCapture(ws, message.raw_capture, {
-          sessionId: session.sessionId,
-          publisherId: session.publisherId,
-          lastSequence: session.lastSequence,
-        });
+        state.rawCapture = joinCapture(ws, message.raw_capture, session);
       }
       send(ws, {
         type: 'session_ack',
@@ -740,12 +756,21 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
         accepted: true,
         server_sequence: session.lastSequence,
         resume_from_sequence: session.lastSequence + 1,
+        ...(state.rawCapture ? { received_frames: state.rawCapture.receivedFrames } : {}),
         viewer_endpoint: `/ws/view?session_id=${encodeURIComponent(session.sessionId)}`,
       });
       return;
     }
     case 'resume_session': {
       requireUnboundPublisher(state);
+      if (message.raw_capture) {
+        const live = liveCaptures.get(message.session_id);
+        if (live?.finishing) throw new Error(`Session ${message.session_id} is being finished`);
+        if (live && sessionStore.publisherOf(message.session_id) === message.publisher_id) {
+          // The forwarder notices a dead link before this side does.
+          replaceConnection(message.session_id, live);
+        }
+      }
       if (publisherSockets.has(message.session_id)) {
         throw new Error(`Session ${message.session_id} already has an active publisher`);
       }
@@ -755,14 +780,9 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
       state.publisherId = session.publisherId;
       publisherSockets.set(session.sessionId, ws);
       if (message.raw_capture) {
-        // Raw-capture resume (the forwarder reconnecting): rebuild the capture
-        // pipeline so journal/assembler/acks continue where they left off. The
-        // journal appends to the existing capture file (src/raw-journal.ts).
-        state.rawCapture = createRawCapture(ws, message.raw_capture, {
-          sessionId: session.sessionId,
-          publisherId: session.publisherId,
-          lastSequence: session.lastSequence,
-        });
+        // The forwarder reconnecting: on with the capture it left, or after a restart of
+        // this server a new one that appends to the same recording (src/raw-journal.ts).
+        state.rawCapture = joinCapture(ws, message.raw_capture, session);
       }
       send(ws, {
         type: 'session_ack',
@@ -770,6 +790,7 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
         accepted: true,
         server_sequence: session.lastSequence,
         resume_from_sequence: session.lastSequence + 1,
+        ...(state.rawCapture ? { received_frames: state.rawCapture.receivedFrames } : {}),
         viewer_endpoint: `/ws/view?session_id=${encodeURIComponent(session.sessionId)}`,
       });
       return;
@@ -807,9 +828,13 @@ function handleIngestText(ws: WebSocket, state: ConnectionState, payload: string
         // the session closed like the pub/sub inlet does.
         const capture = state.rawCapture;
         state.rawCapture = undefined;
+        const live = liveCaptures.get(message.session_id);
+        if (live) live.finishing = true;
+        send(ws, { type: 'close_ack', session_id: message.session_id, received_frames: capture.receivedFrames });
         void capture.drain().then(
           () => {
             capture.close();
+            liveCaptures.delete(message.session_id);
             const session = sessionStore.markClosed(message.session_id);
             runStorageOperation('persist closed session', () => {
               chunkStore.flushSession(message.session_id);
@@ -849,7 +874,7 @@ function handlePointBatchBinary(ws: WebSocket, state: ConnectionState, data: Raw
 
 // The durable accept path shared by publisher batches, the raw capture inlet and the
 // Iggy consumer: validate against the session, log + fuse durably, fan out, ack.
-function acceptPointBatch(ws: WebSocket, header: PointBatchHeaderMessage, payload: Buffer): void {
+function acceptPointBatch(ws: WebSocket | null, header: PointBatchHeaderMessage, payload: Buffer): void {
   const accepted = sessionStore.preparePointBatch(header, payload);
   const nextSession = {
     ...accepted.session,
@@ -862,6 +887,7 @@ function acceptPointBatch(ws: WebSocket, header: PointBatchHeaderMessage, payloa
   sessionStore.commitPointBatch(accepted);
   fanOutAccepted(accepted, touchedKeys, pose);
 
+  if (!ws) return;
   send(ws, {
     type: 'point_batch_ack',
     session_id: accepted.session.sessionId,
@@ -872,14 +898,84 @@ function acceptPointBatch(ws: WebSocket, header: PointBatchHeaderMessage, payloa
 }
 
 // ------------------------------------------------------------------ raw capture
-// Builds the per-connection raw capture: spin assembly + the odometry worker (neither when
+
+// The capture of this session, for the connection that starts or continues it.
+function joinCapture(
+  ws: WebSocket,
+  config: NonNullable<CreateSessionMessage['raw_capture']>,
+  session: { sessionId: string; publisherId: string; lastSequence: number },
+): RawCapture {
+  const { sessionId } = session;
+  const wanted = JSON.stringify(config);
+  const known = liveCaptures.get(sessionId);
+  if (known) {
+    if (known.config !== wanted) {
+      throw new Error(`raw journal of ${sessionId}: resumed with a different raw_capture config (had ${known.config}, got ${wanted})`);
+    }
+    clearTimeout(known.idle);
+    known.ws = ws;
+    return known.capture;
+  }
+  const live: LiveCapture = {
+    capture: createRawCapture(config, session, () => live.ws),
+    config: wanted,
+    ws,
+    finishing: false,
+  };
+  liveCaptures.set(sessionId, live);
+  return live.capture;
+}
+
+function replaceConnection(sessionId: string, live: LiveCapture): void {
+  const old = live.ws;
+  if (!old) return;
+  live.ws = null;
+  const state = rawConnections.get(old);
+  if (state) {
+    state.rawCapture = undefined;
+    state.rawReplaced = true;
+  }
+  if (publisherSockets.get(sessionId) === old) publisherSockets.delete(sessionId);
+  old.terminate();
+}
+
+// The connection is gone; the capture works on, and waits for the next one.
+function leaveCapture(ws: WebSocket, sessionId: string): void {
+  const live = liveCaptures.get(sessionId);
+  if (!live || live.ws !== ws || live.finishing) return;
+  live.ws = null;
+  void live.capture.drain().then(() => {
+    if (live.ws || live.finishing || liveCaptures.get(sessionId) !== live) return;
+    clearTimeout(live.idle);
+    live.idle = setTimeout(() => {
+      if (live.ws || live.finishing) return;
+      live.capture.close();
+      liveCaptures.delete(sessionId);
+    }, CAPTURE_IDLE_MS).unref();
+  });
+}
+
+// A frame that could not be written to the recording must stay with the forwarder. Breaking
+// the connection does that: it resumes with the number of frames that did get there.
+function addRawFrame(ws: WebSocket, capture: RawCapture, sessionId: string, frame: Buffer): void {
+  try {
+    capture.addFrame(frame);
+  } catch (error) {
+    console.error(`raw capture ${sessionId}: could not record a frame: ${getErrorMessage(error)}`);
+    const live = liveCaptures.get(sessionId);
+    if (live) replaceConnection(sessionId, live);
+    ws.terminate();
+  }
+}
+
+// Builds a raw capture: spin assembly + the odometry worker (neither when
 // RAW_ODOMETRY is off), wired to the same session operations the publisher protocol uses.
 // The default worker command points at the repo's kiss-icp venv; ODOM_WORKER_PYTHON or a
 // per-session worker_command override it (tests use the latter with a stub).
 function createRawCapture(
-  ws: WebSocket,
   config: CreateSessionMessage['raw_capture'],
   session: { sessionId: string; publisherId: string; lastSequence: number },
+  connection: () => WebSocket | null,
 ): RawCapture {
   if (!config || config.sensor !== 'vlp16') {
     throw new Error('raw_capture sensor must be "vlp16"');
@@ -959,10 +1055,12 @@ function createRawCapture(
         const updated = sessionStore.applyPoseUpdate(message);
         runStorageOperation('persist pose sequence', () => chunkStore.syncSession(updated));
       },
-      acceptBatch: (header, payload) => acceptPointBatch(ws, header, payload),
+      acceptBatch: (header, payload) => acceptPointBatch(connection(), header, payload),
       recording: () => {
         sessionStore.touch(session.sessionId);
-        // The forwarder deletes what it kept during an outage when the acks go quiet.
+        const ws = connection();
+        if (!ws) return;
+        // Forwarders from before 2026-12-23 delete what they kept when the acks go quiet.
         send(ws, {
           type: 'point_batch_ack',
           session_id: session.sessionId,
@@ -972,9 +1070,11 @@ function createRawCapture(
         });
       },
       fail: (message) => {
-        console.error(`raw capture ${session.sessionId}: ${message}`);
-        send(ws, makeError('odometry_error', message, true, session.sessionId));
-        ws.close(1011, 'odometry worker failed');
+        // Not to the forwarder: it would reconnect, and there is nothing it could do better.
+        console.error(
+          `raw capture ${session.sessionId}: THE LIVE MAP ENDS HERE: ${message}. ` +
+            'The recording goes on; make the map from it afterwards (join-walk).',
+        );
       },
     },
   });
@@ -1723,6 +1823,12 @@ async function shutdown(signal: string): Promise<void> {
   }
   shuttingDown = true;
   console.log(`Received ${signal}, flushing dirty chunks`);
+  for (const [sessionId, { capture }] of liveCaptures) {
+    if (capture.behind) {
+      console.error(`raw capture ${sessionId}: stopped before the live map was finished. The recording is complete; make the map from it (join-walk).`);
+    }
+    capture.close();
+  }
   clearInterval(liveRefreshTimer);
   clearInterval(checkpointTimer);
   iggyConsumer?.stop();

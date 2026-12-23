@@ -31,6 +31,10 @@ const ACCUMULATOR_V1_STRIDE_BYTES = 64;
 // band crossing a face between corners is still caught down to ~1 m range.
 const FOV_SAMPLE_STEPS = [0, 0.5, 1];
 
+// More than the points of a spin from both lidars (57,600), so no real spin is ever refused.
+// It was 128, and a spin that saw further than that broke the capture.
+export const DEFAULT_MAX_CHUNKS_PER_BATCH = 65_536;
+
 export interface ChunkStoreOptions {
   rootDir: string;
   chunkSizeMeters?: number;
@@ -277,7 +281,7 @@ export class ChunkStore {
     this.numLevels = Math.max(1, options.numLevels ?? 6);
     this.flushPointThreshold = options.flushPointThreshold ?? 50_000;
     this.maxDirtyChunks = options.maxDirtyChunks ?? 128;
-    this.maxChunksPerBatch = options.maxChunksPerBatch ?? 128;
+    this.maxChunksPerBatch = options.maxChunksPerBatch ?? DEFAULT_MAX_CHUNKS_PER_BATCH;
     this.refuseToleranceM = options.refuseToleranceM ?? this.fuseVoxelMeters / 2;
     this.sensorFov = options.sensorFov ?? { elevationMinDeg: -15, elevationMaxDeg: 15, maxRangeM: 100 };
     const selfMinRangeM = options.selfMinRangeM ?? 0; // opt-in: the raw path crops at KISS-ICP's min_range
@@ -381,11 +385,6 @@ export class ChunkStore {
     const format = accepted.header.point_format ?? POINT_FORMAT;
     const internal = toInternalPoints(accepted.payload, format);
     const batchChunkKeys = this.chunkKeysForPayload(internal, accepted.pose.pose, this.maxChunksPerBatch);
-    if (batchChunkKeys.size > this.maxDirtyChunks) {
-      throw new Error(
-        `Batch touches ${batchChunkKeys.size} chunks but the resident chunk budget is ${this.maxDirtyChunks}`,
-      );
-    }
     try {
       const state = this.sessionLog(sessionId);
       const writer = state.writer ?? (state.writer = new BatchLogWriter(this.sessionLogPath(sessionId)));
@@ -1698,7 +1697,9 @@ export class ChunkStore {
         newChunkCount += 1;
       }
     }
-    while (this.activeChunks.size + newChunkCount > this.maxDirtyChunks) {
+    // One batch may need more than the budget (a spin outdoors); it gets it, and the next
+    // batch brings the cache back down.
+    while (this.activeChunks.size + newChunkCount > Math.max(this.maxDirtyChunks, batchChunkKeys.size)) {
       const candidate = [...this.activeChunks.keys()].find((key) => {
         const separator = key.indexOf(':');
         const activeSessionId = key.slice(0, separator);

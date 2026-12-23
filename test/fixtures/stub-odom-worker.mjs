@@ -1,8 +1,12 @@
 // Stub odometry worker for tests: speaks the odom_worker.py pipe protocol but
 // answers every spin with an identity pose and passes the points through unchanged.
 // Used by test/raw-capture.test.ts so the raw inlet can be exercised without the
-// kiss-icp venv. Pure buffer parsing — readline would corrupt the binary payloads.
+// kiss-icp venv. `--delay <ms>` makes it slow; `--count` puts the number of the spin in x,
+// so a second worker for the same capture shows. Pure buffer parsing — readline would corrupt the binary payloads.
 
+const delayMs = process.argv.includes('--delay') ? Number(process.argv[process.argv.indexOf('--delay') + 1]) : 0;
+const counting = process.argv.includes('--count');
+let spins = 0;
 let buffer = Buffer.alloc(0);
 let expectBytes = 0;
 
@@ -19,10 +23,11 @@ process.stdin.on('data', (chunk) => {
       const n = currentCount;
       currentCount = 0;
       const points = blob.subarray(0, n * 12);
+      if (delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
       process.stdout.write(
         JSON.stringify({
           type: 'pose',
-          translation_m: [0, 0, 0],
+          translation_m: [counting ? spins++ : 0, 0, 0],
           rotation_xyzw: [0, 0, 0, 1],
           deskewed_n: n,
         }) + '\n',

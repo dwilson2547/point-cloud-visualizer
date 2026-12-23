@@ -6,8 +6,7 @@ import { POINT_FORMAT, POINT_STRIDE_BYTES, PROTOCOL_VERSION, type Pose } from '.
 const PUBLISHER_ID = 'live-join';
 const RECONNECT_MS = 1_000;
 const CLOSE_WAIT_MS = 30_000;
-// Clouds the server has not stored yet, at most. Beyond that it is behind, and more would
-// only make the map later.
+// Clouds the server has not stored yet, at most. Beyond that the sender waits.
 const MAX_UNSTORED = 3;
 
 export interface PlacedCloud {
@@ -15,17 +14,24 @@ export interface PlacedCloud {
   pose: Pose;
 }
 
-// Sends a live map to a server that must never hold up the sender: a cloud the server has no
-// time for is left out, and a lost connection is picked up again in the same session.
+interface Sent {
+  cloud: PlacedCloud;
+  sequence: number; // of its batch, on this connection
+  onStored: () => void;
+}
+
+// Sends a live map to a server. When the server is behind, send() makes the caller wait; when
+// the connection is lost, the session is picked up again and the clouds it had not stored are
+// sent again. None is left out while the caller goes on waiting.
 export class MapPublisher {
   stored = 0;
-  leftOut = 0;
   private ws: WebSocket | null = null;
   private ready = false; // this connection's session is acknowledged
   private created = false;
   private closing = false;
   private sequence = 0;
-  private readonly unstored: Array<() => void> = [];
+  private unstored: Sent[] = [];
+  private readonly waiting: Array<() => void> = [];
 
   constructor(
     private readonly serverUrl: string, // ws://host:port/ws/ingest
@@ -33,22 +39,33 @@ export class MapPublisher {
   ) {}
 
   // The first call connects; the session is made then, so no walk leaves an empty map.
-  // False when the cloud was left out. onStored runs once the server has it on disk.
-  send(cloud: PlacedCloud, onStored: () => void = () => {}): boolean {
+  // Resolves when there is room for another. onStored runs once the server has it on disk.
+  async send(cloud: PlacedCloud, onStored: () => void = () => {}): Promise<void> {
     this.ws ??= this.connect();
-    if (!this.ready || this.unstored.length >= MAX_UNSTORED) {
-      this.leftOut += 1;
-      return false;
+    const sent: Sent = { cloud, sequence: 0, onStored };
+    this.unstored.push(sent);
+    if (this.ready) this.transmit(sent);
+    while (this.unstored.length >= MAX_UNSTORED && !this.closing) {
+      await new Promise<void>((resolve) => this.waiting.push(resolve));
     }
+  }
+
+  private transmit(sent: Sent): void {
+    const { cloud } = sent;
     const { payload, bounds } = encodeDeskewed(cloud.points);
-    if (payload.byteLength === 0) return false;
+    if (payload.byteLength === 0) {
+      this.unstored.splice(this.unstored.indexOf(sent), 1); // nothing in it to store
+      this.wake();
+      return;
+    }
     const common = { session_id: this.sessionId, publisher_id: PUBLISHER_ID, timestamp: new Date().toISOString() };
     const poseSequence = ++this.sequence;
     this.sendJson({ type: 'pose_update', ...common, sequence: poseSequence, pose: cloud.pose });
+    sent.sequence = ++this.sequence;
     this.sendJson({
       type: 'point_batch_header',
       ...common,
-      sequence: ++this.sequence,
+      sequence: sent.sequence,
       pose_sequence: poseSequence,
       point_count: payload.byteLength / POINT_STRIDE_BYTES,
       point_format: POINT_FORMAT,
@@ -57,14 +74,23 @@ export class MapPublisher {
       stride_bytes: POINT_STRIDE_BYTES,
       bounds_local: bounds,
     });
-    this.ws.send(payload, { binary: true });
-    this.unstored.push(onStored);
-    return true;
+    this.ws!.send(payload, { binary: true });
+  }
+
+  private wasStored(): void {
+    this.stored += 1;
+    this.unstored.shift()?.onStored();
+    this.wake();
+  }
+
+  private wake(): void {
+    for (const resolve of this.waiting.splice(0)) resolve();
   }
 
   // Ends the session once the server has everything that was sent.
   async close(): Promise<void> {
     this.closing = true;
+    this.wake();
     const deadline = Date.now() + CLOSE_WAIT_MS;
     while (this.ready && this.unstored.length > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 20));
@@ -79,7 +105,10 @@ export class MapPublisher {
         sequence: ++this.sequence,
       });
     } else {
-      console.error(`${this.sessionId}: no connection to the map server at the end; the map stays open there`);
+      console.error(
+        `${this.sessionId}: no connection to the map server at the end; the map stays open there` +
+          `, without its last ${this.unstored.length} spins`,
+      );
     }
     if (ws.readyState === WebSocket.CLOSED) return;
     await new Promise<void>((resolve) => {
@@ -119,12 +148,15 @@ export class MapPublisher {
     ws.on('message', (data) => {
       const message = JSON.parse(data.toString()) as { type: string; server_sequence?: number; message?: string };
       if (message.type === 'session_ack') {
-        this.sequence = message.server_sequence ?? 0;
+        const at = message.server_sequence ?? 0;
+        // Stored just before the connection broke, and never acknowledged.
+        while (this.unstored[0]?.sequence && this.unstored[0].sequence <= at) this.wasStored();
+        this.sequence = at;
         this.created = true;
         this.ready = true;
+        for (const sent of [...this.unstored]) this.transmit(sent);
       } else if (message.type === 'point_batch_ack') {
-        this.stored += 1;
-        this.unstored.shift()?.();
+        this.wasStored();
       } else if (message.type === 'error') {
         console.error(`${this.sessionId}: map server refused: ${message.message}`);
         // Made on an earlier connection that was lost before it was acknowledged.
@@ -135,8 +167,6 @@ export class MapPublisher {
     });
     ws.on('close', () => {
       this.ready = false;
-      this.leftOut += this.unstored.length;
-      this.unstored.length = 0;
       setTimeout(() => {
         if (!this.closing) this.ws = this.connect();
       }, RECONNECT_MS);

@@ -8,5 +8,6 @@ Type=simple
 User=@USER@
 RuntimeDirectory=pcv-capture
 ExecStart=@REPO@/edge/pcv-edge-ctl/pcv-capture.sh
-# SIGTERM reaches the forwarders directly; each closes its session, then exits.
-TimeoutStopSec=15
+# SIGTERM reaches the forwarders directly. Each first delivers what the server does not have yet, for
+# up to 10 minutes when the link is bad, then closes its session and exits.
+TimeoutStopSec=660

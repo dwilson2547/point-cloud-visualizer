@@ -143,11 +143,9 @@ async function joinWalk(
     journalB,
     keepOneIn: 1,
     map: {
-      leftOut: 0,
-      send: (cloud, onStored) => {
+      send: async (cloud, onStored) => {
         map.push(cloud);
         onStored?.();
-        return true;
       },
     },
     startWorkers: async () => workers,
@@ -172,7 +170,7 @@ test('the live join', { concurrency: true }, async (t) => {
       });
       // The whole recording is there at once, so nothing is known for the first 256 KB only.
       assert.ok(counts.joined >= 8, JSON.stringify(counts));
-      assert.equal(counts.leftOut + counts.joined + counts.aAlone, spinsOfA);
+      assert.equal(counts.joined + counts.aAlone, spinsOfA);
       assert.deepEqual(xs(map), inOrder(map.length));
       for (const { b, lagUs } of pairs) if (b) assert.ok(Math.abs(lagUs - 20_000) < 1_500, `${lagUs}`);
       assert.ok(offsets.a.every((us) => us === IMU_CLOCK_US - A_CLOCK_US));
@@ -184,7 +182,7 @@ test('the live join', { concurrency: true }, async (t) => {
     t.test('goes on with A alone when B never records', async (t) => {
       const { counts, map, spinsOfA } = await joinWalk(t, (a) => writeA(a, { seconds: 1 }));
       assert.ok(spinsOfA >= 8);
-      assert.deepEqual(counts, { joined: 0, aAlone: spinsOfA, leftOut: 0, notDeskewed: 0 });
+      assert.deepEqual(counts, { joined: 0, aAlone: spinsOfA, notDeskewed: 0 });
       assert.equal(map.length, spinsOfA);
     }),
     t.test('matches B again after B restarted', async (t) => {
@@ -217,7 +215,7 @@ test('the live join', { concurrency: true }, async (t) => {
         name: 'x',
         journalA: path.join(dir, 'a.raw'),
         journalB: path.join(dir, 'b.raw'),
-        map: { leftOut: 0, send: (c) => sent.push(c.pose.translation_m[0]) > 0 },
+        map: { send: async (c) => void sent.push(c.pose.translation_m[0]) },
         startWorkers: async () => workers,
         isOver: async () => false, // the walk goes on
       });
@@ -225,7 +223,7 @@ test('the live join', { concurrency: true }, async (t) => {
       assert.deepEqual(sent, inOrder(5));
       assert.deepEqual(closed.sort(), ['a', 'b', 'odometry']);
     }),
-    t.test('leaves pairs out when it cannot keep up, and still comes to the end', async (t) => {
+    t.test('leaves nothing out when it cannot keep up', async (t) => {
       const { counts, map, pairs, spinsOfA } = await joinWalk(
         t,
         (a, b) => {
@@ -234,14 +232,9 @@ test('the live join', { concurrency: true }, async (t) => {
         },
         { registerMs: 40 },
       );
-      assert.ok(counts.leftOut > 20, JSON.stringify(counts));
-      assert.equal(counts.leftOut + counts.joined + counts.aAlone, spinsOfA);
-      assert.deepEqual(xs(map), inOrder(map.length));
-      // The odometry expects the rig to move on as far as it did last time.
-      const starts = pairs.map((p) => p.a.spin.timestampUs);
-      const steps = starts.slice(1).map((us, i) => Math.round((us - starts[i]) / 100_000));
-      assert.ok(steps.includes(3), steps.join());
-      assert.ok(steps.every((step, i) => i === 0 || Math.abs(step - steps[i - 1]) <= 1), steps.join());
+      assert.equal(counts.joined + counts.aAlone, spinsOfA);
+      assert.equal(pairs.length, spinsOfA);
+      assert.deepEqual(xs(map), inOrder(spinsOfA));
     }),
   ]);
 });
@@ -304,33 +297,33 @@ const cloud = (x: number): PlacedCloud => ({
   pose: { translation_m: [x, 0, 0], rotation_xyzw: [0, 0, 0, 1] },
 });
 
-test('the map goes on in the same session after its server was away', async (t) => {
+test('the map goes on in the same session after its server was away, with every cloud once', async (t) => {
   const dataDir = tempDir(t);
   const port = await reservePort();
   const quiet = t.mock.method(console, 'error', () => {});
   const map = new MapPublisher(`ws://127.0.0.1:${port}/ws/ingest`, 'walk-joined-live');
-  assert.equal(map.send(cloud(0)), false); // the server is not up yet
+  const all = (async () => {
+    for (let x = 0; x < 200; x += 1) {
+      await map.send(cloud(x));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  })();
+  await until('it has tried', () => quiet.mock.callCount() > 0); // the server is not up yet
   let server = await startServer(port, dataDir);
   t.after(() => stopServer(server));
-  await until('connected', () => map.send(cloud(1)));
-  await until('stored', () => map.stored === 1);
-
+  await until('some are stored', () => map.stored > 20);
   server.kill('SIGKILL');
-  await until('noticed', () => !map.send(cloud(2)));
-  const leftOut = map.leftOut;
-  assert.ok(leftOut >= 2);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(map.stored < 200);
   server = await startServer(port, dataDir);
-  await until('connected again', () => map.send(cloud(3)));
-  await until('stored', () => map.stored >= 2);
+  await all;
   await map.close();
-  assert.ok(quiet.mock.callCount() > 0); // it said that the server was away
 
   const session = (await sessionOn(port, 'walk-joined-live'))!;
   assert.equal(session.closed, true);
-  assert.equal(session.pointBatches, map.stored);
+  assert.equal(session.pointBatches, 200);
   const log = fs.readFileSync(path.join(dataDir, 'log', 'walk-joined-live.log'));
-  const at = batchHeadersFromLogBuffer(log).map((h) => (h.pose as Pose).translation_m[0]);
-  assert.deepEqual([at[0], at.at(-1)], [1, 3]);
+  assert.deepEqual(batchHeadersFromLogBuffer(log).map((h) => (h.pose as Pose).translation_m[0]), inOrder(200));
 });
 
 test('no walk, no empty map; and closing does not wait for a server that is gone', async (t) => {
@@ -338,7 +331,7 @@ test('no walk, no empty map; and closing does not wait for a server that is gone
   const port = await reservePort();
   await new MapPublisher(`ws://127.0.0.1:${port}/ws/ingest`, 'unused').close();
   const map = new MapPublisher(`ws://127.0.0.1:${port}/ws/ingest`, 'nowhere');
-  map.send(cloud(0));
+  void map.send(cloud(0));
   const from = Date.now();
   await map.close();
   assert.ok(Date.now() - from < 5_000);

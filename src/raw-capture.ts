@@ -2,7 +2,7 @@ import type { LaserCalibration } from './vlp32-calibration.js';
 import { SpinAssembler, type Spin } from './spin-assembler.js';
 import { OdomWorker, type OdomPoseResult } from './odom-worker.js';
 import { ImuLogWriter, decodeImuRecord } from './imu-log.js';
-import type { RawJournalWriter } from './raw-journal.js';
+import { JournalTail, type RawJournalWriter } from './raw-journal.js';
 import type { Pose, PointBatchHeaderMessage, PoseUpdateMessage } from './protocol.js';
 import {
   POINT_FORMAT,
@@ -29,11 +29,11 @@ import {
 const DEFAULT_MIN_RANGE = 0.5;
 const DEFAULT_MAX_RANGE = 100.0;
 const DEFAULT_MINIMUM_POINTS = 1_000;
-// 20 (2 s at 10 Hz) was too tight: the gyro-arrival holds stack the queue in
-// bursts and the cap dropped ~12% of spins on the July batterywalk and 173 on
-// the 2026-12-14 walk1 deskewed session — server-side losses, the forwarder
-// never lost a frame. 100 spins (~30 MB worst case) rides out any hold burst.
+// Spins in memory, waiting for the odometry. When there are more, new frames stay in the
+// recording and are read back from it once there is room: the map comes later, nothing is
+// left out. (Until 2026-12-23 the spins beyond this were thrown away.)
 const MAX_QUEUED_SPINS = process.env.MAX_QUEUED_SPINS ? Number(process.env.MAX_QUEUED_SPINS) : 100;
+const BACKLOG_READ_BYTES = 256 * 1024; // about three spins
 const IMU_HEALTH_INTERVAL_MS = 10_000;
 // Well below the 150 ms without an ack after which the forwarder takes its data as arrived.
 const RECORDING_TELL_MS = 50;
@@ -63,7 +63,8 @@ export interface RawCaptureHooks {
   // Called while a capture that is only recorded receives data, every RECORDING_TELL_MS at
   // most: it has no batches to ack or to show that it is alive.
   recording(): void;
-  // Fatal problem on this connection (worker death, payload construction failure).
+  // The map cannot go on (the worker died, a batch could not be stored). Called once. The
+  // recording does go on: the capture then behaves like one that is only recorded.
   fail(message: string): void;
 }
 
@@ -77,6 +78,9 @@ export class RawCapture {
   private submitTail: Promise<unknown> = Promise.resolve(); // spins go to the worker in order
   private tail: Promise<void> = Promise.resolve(); // and are published in the same order
   private queued = 0;
+  private backlog: Promise<void> | null = null; // reading frames back from the recording
+  private failed = false;
+  private closed = false;
   private inFlight = 0;
   private slotFree: (() => void) | null = null;
   private readonly imuLog: ImuLogWriter | null;
@@ -119,21 +123,41 @@ export class RawCapture {
     this.worker = options.worker;
     this.imuLog = options.imuLogPath ? new ImuLogWriter(options.imuLogPath) : null;
     this.journal = options.journal ?? null;
-    this.worker?.ready().catch((error: Error) => this.hooks.fail(error.message));
+    this.worker?.ready().catch((error: Error) => this.fail(error.message));
   }
 
   private readonly journal: RawJournalWriter | null;
 
+  // Frames of this capture that are safely in the recording.
+  get receivedFrames(): number {
+    return this.journal?.frames ?? 0;
+  }
+
+  // Frames that are in the recording and not in the map yet.
+  get behind(): boolean {
+    return !this.failed && (this.backlog !== null || this.queued > 0);
+  }
+
   // Entry point for every binary frame on the connection (server.ts). Tagged when
   // an IMU stream was declared, bare packets otherwise. Everything is journaled
-  // as received before routing — the replay must see exactly what the live path saw.
+  // as received before routing. Throws when it could not be; the frame was not taken then.
   addFrame(frame: Buffer): void {
     const nowMs = Date.now();
+    const from = this.journal?.bytes ?? 0;
     this.journal?.writeFrame(frame, nowMs * 1000);
-    if (!this.worker && nowMs - this.recordingToldMs >= RECORDING_TELL_MS) {
+    if ((!this.worker || this.failed) && nowMs - this.recordingToldMs >= RECORDING_TELL_MS) {
       this.recordingToldMs = nowMs;
       this.hooks.recording();
     }
+    if (this.backlog) return; // it comes to this frame by itself
+    if (this.journal && !this.failed && this.queued >= MAX_QUEUED_SPINS) {
+      this.backlog = this.readBack(this.journal, from);
+      return;
+    }
+    this.processFrame(frame);
+  }
+
+  private processFrame(frame: Buffer): void {
     if (!this.imuLog) {
       this.addPacket(frame);
       return;
@@ -155,9 +179,53 @@ export class RawCapture {
     this.malformedFrames += 1;
   }
 
+  // Goes on from byte `from` of the recording until it has caught up with what comes in.
+  private async readBack(journal: RawJournalWriter, from: number): Promise<void> {
+    const startedMs = Date.now();
+    let toldMs = startedMs;
+    console.log(`raw capture ${this.sessionId}: the map is behind; reading on from the recording`);
+    let tail: JournalTail | null = null;
+    try {
+      await Promise.resolve(); // so that `backlog` is set before anything here can clear it
+      tail = new JournalTail(journal.filePath, { from });
+      while (!this.closed) {
+        if (!this.failed && this.queued >= MAX_QUEUED_SPINS) {
+          await new Promise<void>((resolve) => (this.roomInQueue = resolve));
+          continue;
+        }
+        const frames = tail.read(BACKLOG_READ_BYTES);
+        for (const { payload } of frames) this.processFrame(payload);
+        // No await since the read, so nothing has come in: live frames can go on from here.
+        if (tail.unreadBytes === 0) break;
+        const nowMs = Date.now();
+        if (nowMs - toldMs >= IMU_HEALTH_INTERVAL_MS) {
+          toldMs = nowMs;
+          const mb = (tail.unreadBytes / 1e6).toFixed(1);
+          console.log(`raw capture ${this.sessionId}: the map is behind, ${mb} MB of the recording still to do`);
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve)); // let new frames in
+      }
+      const seconds = ((Date.now() - startedMs) / 1000).toFixed(0);
+      console.log(`raw capture ${this.sessionId}: the map has caught up after ${seconds} s, nothing left out`);
+    } catch (error) {
+      this.fail(`reading back from the recording: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.backlog = null;
+      tail?.close();
+    }
+  }
+
+  private roomInQueue: (() => void) | null = null;
+
+  private fail(message: string): void {
+    if (this.failed || this.closed) return;
+    this.failed = true;
+    this.hooks.fail(message);
+  }
+
   addPacket(packet: Buffer): void {
     const { worker } = this;
-    if (!worker) return;
+    if (!worker || this.failed) return;
     let spins: Spin[];
     try {
       spins = this.assembler.addPacket(packet);
@@ -166,14 +234,6 @@ export class RawCapture {
       return;
     }
     for (const spin of spins) {
-      if (this.queued >= MAX_QUEUED_SPINS) {
-        // Never expected with a healthy worker (spins arrive at ~10/s); dropping keeps
-        // the socket responsive instead of buffering an unbounded backlog.
-        console.error(
-          `raw capture ${this.sessionId}: odometry worker is ${this.queued} spins behind; dropping spin`,
-        );
-        continue;
-      }
       const arrivalWallMs = Date.now();
       this.queued += 1;
       const submitted = this.submitTail.then(() => this.submitSpin(worker, spin, arrivalWallMs));
@@ -181,15 +241,17 @@ export class RawCapture {
       this.tail = this.tail
         .then(async () => {
           const { result } = await submitted;
-          this.publishSpin(await this.whileWorkerIsFed(worker, result));
+          const pose = await this.whileWorkerIsFed(worker, result);
+          if (!this.failed && !this.closed) this.publishSpin(pose);
         })
         .catch((error: unknown) => {
-          this.hooks.fail(error instanceof Error ? error.message : String(error));
+          this.fail(error instanceof Error ? error.message : String(error));
         })
         .finally(() => {
           this.queued -= 1;
           this.inFlight -= 1;
           this.slotFree?.();
+          if (this.queued <= MAX_QUEUED_SPINS / 2 || this.failed) this.roomInQueue?.();
         });
     }
   }
@@ -243,16 +305,19 @@ export class RawCapture {
   }
 
   close(): void {
+    this.closed = true;
+    this.roomInQueue?.();
     this.worker?.close();
     this.imuLog?.close();
     this.journal?.close();
   }
 
-  // Resolves when every already-queued spin has been published. The close path
+  // Resolves when every frame received so far is in the map. The close path
   // awaits this before marking the session closed: the publisher cannot know the
   // final sequence while spins are still inside the worker round-trip.
-  drain(): Promise<void> {
-    return this.tail;
+  async drain(): Promise<void> {
+    while (this.backlog) await this.backlog;
+    await this.tail;
   }
 
   // Hands one spin to the worker once a place is free. The result is wrapped, so that the

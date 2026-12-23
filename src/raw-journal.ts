@@ -21,6 +21,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
+import { inSensorOrder } from './sensor-order.js';
+
 export const JOURNAL_MAGIC = 0x4a564350; // 'PCVJ'
 export const FRAME_MAGIC = 0x46564350; // 'PCVF'
 const JOURNAL_VERSION = 1;
@@ -42,8 +44,11 @@ export interface JournalHeader {
 export class RawJournalWriter {
   private readonly fd: number;
   private closed = false;
+  // Whole frames in the file: what the forwarder may forget (session_ack received_frames).
+  frames = 0;
+  bytes = 0; // where the next record starts
 
-  constructor(filePath: string, header: JournalHeader) {
+  constructor(readonly filePath: string, header: JournalHeader) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     this.fd = fs.openSync(filePath, 'a');
     const size = fs.fstatSync(this.fd).size;
@@ -53,7 +58,8 @@ export class RawJournalWriter {
       // forwarder reconnects. A mismatched raw_capture config means the
       // forwarder was restarted with different flags mid-session; the replay
       // would use the original header, so refuse rather than silently mix.
-      const existing = parseJournalHeader(fs.readFileSync(filePath));
+      const file = fs.readFileSync(filePath);
+      const existing = parseJournalHeader(file);
       const existingCapture = JSON.stringify(existing.create_raw_capture);
       const newCapture = JSON.stringify(header.create_raw_capture);
       if (existingCapture !== newCapture) {
@@ -62,6 +68,8 @@ export class RawJournalWriter {
           `raw journal ${filePath}: reopen with a different raw_capture config (had ${existingCapture}, got ${newCapture})`,
         );
       }
+      this.frames = framesOf(file).frames.length;
+      this.bytes = size;
       return;
     }
     const json = Buffer.from(JSON.stringify(header), 'utf8');
@@ -74,9 +82,11 @@ export class RawJournalWriter {
     out.writeUInt32LE(0, 16);
     out.writeUInt32LE(0, 20);
     fs.writeSync(this.fd, Buffer.concat([out, json]));
+    this.bytes = out.byteLength + json.byteLength;
   }
 
-  // `payload` is the wire frame as received (envelope or bare packet).
+  // `payload` is the wire frame as received (envelope or bare packet). Throws when it could
+  // not be written whole (disk full); it does not count then, and the sender has to keep it.
   writeFrame(payload: Buffer, wallUs: number): void {
     if (this.closed) {
       return;
@@ -87,7 +97,14 @@ export class RawJournalWriter {
     frame.writeBigUInt64LE(BigInt(wallUs), 8);
     frame.writeUInt32LE(zlib.crc32(payload), 16);
     frame.writeUInt32LE(0, 20);
-    fs.writeSync(this.fd, Buffer.concat([frame, payload]));
+    const record = Buffer.concat([frame, payload]);
+    let written = 0;
+    try {
+      while (written < record.byteLength) written += fs.writeSync(this.fd, record, written);
+    } finally {
+      this.bytes += written;
+    }
+    this.frames += 1;
   }
 
   close(): void {
@@ -109,6 +126,10 @@ export interface Journal {
   header: JournalHeader;
   frames: JournalFrame[];
   truncatedBytes: number; // discarded torn/corrupt tail, if any
+  // Frames that did not arrive in the order they were measured, and are put back in it here
+  // (src/sensor-order.ts), and frames that had arrived twice.
+  reordered: number;
+  repeated: number;
 }
 
 // Header validation + parse shared by the reader and the append-on-reopen
@@ -148,6 +169,16 @@ function frameAt(file: Buffer, offset: number): { frame: JournalFrame; end: numb
 export function readRawJournal(filePath: string): Journal {
   const file = fs.readFileSync(filePath);
   const header = parseJournalHeader(file, filePath);
+  const { frames, truncatedBytes } = framesOf(file);
+  const { frames: ordered, moved, repeated } = inSensorOrder(frames, header.tagged);
+  if (moved + repeated > 0) {
+    console.error(`${filePath}: put ${moved} frames back in order, left out ${repeated} repeated ones`);
+  }
+  return { header, frames: ordered, truncatedBytes, reordered: moved, repeated };
+}
+
+// Every whole frame, as it arrived.
+function framesOf(file: Buffer): { frames: JournalFrame[]; truncatedBytes: number } {
   const frames: JournalFrame[] = [];
   let offset = journalHeaderBytes(file);
   let truncated = 0;
@@ -174,7 +205,7 @@ export function readRawJournal(filePath: string): Journal {
     frames.push(next.frame);
     offset = next.end;
   }
-  return { header, frames, truncatedBytes: truncated };
+  return { frames, truncatedBytes: truncated };
 }
 
 // No frame on the wire comes near this; a length beyond it is a damaged record.
@@ -193,14 +224,15 @@ export class JournalTail {
   private inSync: boolean;
 
   // Throws while the header is not there yet (a server that is just creating the file).
-  // `fromEnd` starts at what is written from now on instead of at the first frame.
-  constructor(filePath: string, options: { fromEnd?: boolean } = {}) {
+  // `fromEnd` starts at what is written from now on instead of at the first frame, `from` at
+  // a record's first byte.
+  constructor(filePath: string, options: { fromEnd?: boolean; from?: number } = {}) {
     this.fd = fs.openSync(filePath, 'r');
     try {
       const size = fs.fstatSync(this.fd).size;
       const head = this.readAt(0, Math.min(size, 1 << 20));
       this.header = parseJournalHeader(head, filePath);
-      this.offset = options.fromEnd ? Math.max(size, journalHeaderBytes(head)) : journalHeaderBytes(head);
+      this.offset = options.from ?? (options.fromEnd ? Math.max(size, journalHeaderBytes(head)) : journalHeaderBytes(head));
       // The end of the file may be in the middle of a record.
       this.inSync = !options.fromEnd;
     } catch (error) {

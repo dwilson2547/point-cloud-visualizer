@@ -91,30 +91,6 @@ export class LidarClocks {
   }
 }
 
-// Spins waiting, from which every second one, or two of three, are left out.
-const BEHIND_SPINS = 10;
-const FAR_BEHIND_SPINS = 30;
-
-// Which pairs to register when they come faster than that goes: every one, every second or
-// every third. One step at a time, because the odometry expects the rig to move as far as it
-// did last time, and rejects a match that is more than 25 cm off.
-export class CatchUp {
-  private every = 1;
-  private leftOut = 0;
-
-  // `waiting`: how many could be registered now.
-  takes(waiting: number): boolean {
-    if (this.leftOut + 1 < this.every) {
-      this.leftOut += 1;
-      return false;
-    }
-    this.leftOut = 0;
-    const wanted = waiting < BEHIND_SPINS ? 1 : waiting < FAR_BEHIND_SPINS ? 2 : 3;
-    this.every += Math.sign(wanted - this.every);
-    return true;
-  }
-}
-
 // B silent for this long is taken as gone, and A goes on alone until B is heard again.
 const B_SILENT_MS = 1_500;
 // A spins waiting for their partner, at most: B may be sending, but only old data.
@@ -164,17 +140,6 @@ export class LivePairer {
 
   get waiting(): number {
     return this.a.length;
-  }
-
-  // How many of those could go now, so not counting the ones that wait for data from B.
-  ready(clockDifferenceUs: number | null, nowMs: number): number {
-    if (clockDifferenceUs === null || !this.bIsSending(nowMs)) return this.a.length;
-    const newestB = this.b.at(-1);
-    const matched =
-      this.a.length === 0 || !newestB
-        ? 0
-        : Math.floor(lagUs(this.a[0], newestB, clockDifferenceUs) / this.periodUs() + 0.5) + 1;
-    return Math.min(this.a.length, Math.max(matched, this.a.length - MAX_WAITING_SPINS, 0));
   }
 
   // The next A spin with its partner; null while there is none, or its partner may still

@@ -3,7 +3,7 @@ import test from 'node:test';
 
 import { pairSpins } from '../scripts/replay-merged-dual.js';
 import type { TimedSpin } from '../src/dual-head-join.js';
-import { CatchUp, LidarClocks, LivePairer } from '../src/live-pairing.js';
+import { LidarClocks, LivePairer } from '../src/live-pairing.js';
 
 // Pairing while the data arrives (src/live-pairing.ts). The pairing after a walk,
 // pairSpins, is the reference where both can answer.
@@ -173,16 +173,6 @@ test('A does not wait for ever on a B that keeps sending old data', () => {
   assert.equal(pairer.waiting, 20);
 });
 
-test('catching up changes the step between registered spins by one at a time', () => {
-  const catchUp = new CatchUp();
-  const taken: number[] = [];
-  for (let i = 0; i < 60; i += 1) if (catchUp.takes(i < 5 || i >= 40 ? 0 : 35)) taken.push(i);
-  const steps = taken.slice(1).map((at, i) => at - taken[i]);
-  assert.deepEqual(steps.slice(0, 8), [1, 1, 1, 1, 1, 2, 3, 3]);
-  assert.equal(steps.at(-1), 1);
-  assert.ok(steps.every((step, i) => i === 0 || Math.abs(step - steps[i - 1]) <= 1), steps.join());
-});
-
 test('a backlog of both lidars keeps every partner', () => {
   // live-join lets 60 spins of A wait, and B may have been read further.
   const pairer = new LivePairer();
@@ -190,17 +180,4 @@ test('a backlog of both lidars keeps every partner', () => {
   spins(60, 0).forEach((s) => pairer.addA(s));
   spins(80, 10_000).forEach((s) => pairer.addB(s));
   for (let i = 0; i < 60; i += 1) assert.ok(pairer.next(0, 0)?.b, `spin ${i} of A went alone`);
-});
-
-test('only spins that could go now count as a backlog', () => {
-  const pairer = new LivePairer();
-  spins(15, 0).forEach((s) => pairer.addA(s));
-  assert.equal(pairer.ready(null, 0), 15); // B's clock is not known: all go alone
-  pairer.heardB(0);
-  assert.equal(pairer.ready(0, 0), 0); // all wait for B
-  spins(6, 10_000).forEach((s) => pairer.addB(s));
-  assert.equal(pairer.ready(0, 0), 6);
-  assert.equal(pairer.ready(0, 5_000), 15); // B went silent
-  pairer.forgetB();
-  assert.equal(pairer.ready(0, 0), 0);
 });

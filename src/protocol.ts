@@ -224,7 +224,18 @@ export interface SessionAckMessage {
   accepted: boolean;
   server_sequence: number;
   resume_from_sequence: number;
+  // Raw captures: how many frames of this session are in the recording. A forwarder that
+  // comes back goes on with exactly the next one.
+  received_frames?: number;
   viewer_endpoint: string;
+}
+
+// Raw captures: close_session has arrived behind this many recorded frames. The map may
+// still be catching up.
+export interface CloseAckMessage {
+  type: 'close_ack';
+  session_id: string;
+  received_frames: number;
 }
 
 export interface PointBatchAckMessage {
@@ -337,6 +348,7 @@ export interface SessionRebuiltMessage {
 
 export type ServerMessage =
   | SessionAckMessage
+  | CloseAckMessage
   | PointBatchAckMessage
   | ErrorMessage
   | ViewerSessionStateMessage

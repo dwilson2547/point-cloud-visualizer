@@ -1092,3 +1092,37 @@ test('deriveChunk reports new voxels since a version and a total a viewer can re
   assert.equal(fromDiskFiltered.total, 2);
   chunkStore.close();
 });
+
+test('a spin that sees far is stored, also when it needs more chunks than are kept in memory', () => {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-far-spin-'));
+  const sessionStore = new SessionStore();
+  const chunkStore = new ChunkStore({ rootDir, chunkSizeMeters: 1, maxDirtyChunks: 8 });
+  const session = sessionStore.createSession({
+    type: 'create_session', protocol_version: 1, session_id: 'far', publisher_id: 'far', started_at: '2026-12-23T00:00:00Z',
+    frame_id: 'map', units: 'meters',
+  });
+  const count = 1_000; // each point in a chunk of its own
+  for (let spin = 0; spin < 2; spin += 1) {
+    const common = { session_id: 'far', publisher_id: 'far', timestamp: '2026-12-23T00:00:01Z' };
+    sessionStore.applyPoseUpdate({
+      type: 'pose_update', ...common, sequence: 2 * spin + 1, pose: { translation_m: [0, 0, 0], rotation_xyzw: [0, 0, 0, 1] },
+    });
+    const payload = Buffer.alloc(count * POINT_STRIDE_BYTES);
+    for (let i = 0; i < count; i += 1) payload.writeFloatLE(i + 0.5, i * POINT_STRIDE_BYTES);
+    const accepted = sessionStore.preparePointBatch(
+      {
+        type: 'point_batch_header', ...common, sequence: 2 * spin + 2, pose_sequence: 2 * spin + 1, point_count: count,
+        point_format: POINT_FORMAT, encoding: 'binary_le', compression: 'none', stride_bytes: POINT_STRIDE_BYTES,
+        bounds_local: { min: [0.5, 0, 0], max: [count - 0.5, 0, 0] },
+      },
+      payload,
+    );
+    const { touchedKeys } = chunkStore.storeAcceptedBatchDurably(accepted, { ...session, lastSequence: 2 * spin + 2 });
+    assert.equal([...touchedKeys].length, count);
+    sessionStore.commitPointBatch(accepted);
+  }
+  chunkStore.flushSession('far');
+  assert.equal(chunkStore.getSessionLogSummary('far').dirtyChunks, 0);
+  chunkStore.close();
+  fs.rmSync(rootDir, { recursive: true, force: true });
+});

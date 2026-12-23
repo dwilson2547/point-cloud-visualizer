@@ -110,6 +110,13 @@ export function stageRegistry(): StageSpec[] {
   return [...VIRTUAL_STAGES, ...STAGES].sort((a, b) => a.order - b.order);
 }
 
+// The project's own Python, which has numpy. A bare `python3` is whichever comes first in the
+// PATH: with a conda environment active that was one without it.
+function scriptPython(): string {
+  const own = path.resolve('clients/kiss-icp/.venv/bin/python');
+  return process.env.ODOM_WORKER_PYTHON ?? (fs.existsSync(own) ? own : 'python3');
+}
+
 // How the script's ray grid must match the server's fuse grid for serve-time
 // masking (clean-session-rays.py --out-mask contract).
 const FUSE_VOXEL_SIZE = 0.04;
@@ -307,7 +314,7 @@ export class PipelineRuns {
       '--out-json',
       summaryPath,
     ];
-    const child = spawn('python3', args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(scriptPython(), args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
     child.stdout.on('data', () => {
       /* progress text: the summary JSON is the parse target */
@@ -357,7 +364,7 @@ export class PipelineRuns {
       '--out-ply',
       plyPath,
     ];
-    const child = spawn('python3', args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(scriptPython(), args, { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => {

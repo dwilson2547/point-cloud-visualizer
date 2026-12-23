@@ -8,7 +8,8 @@
 //
 // It follows the two recordings on disk and never writes to them, so the recordings are
 // complete whatever happens here, and scripts/join-walk makes the full map from them
-// afterwards. This one is thinned, and when the machine falls behind it leaves pairs out.
+// afterwards. When the machine falls behind, this map comes later: what is still to do waits
+// in the recordings, and no spin is left out. It shows every fifth point (--keep-one-in).
 //
 // Usage (deploy/pcv-live-join.service):
 //   node dist/src/live-join.js [--data-a ~/pcv-live/8080] [--data-b ~/pcv-live/8081] \
@@ -25,7 +26,7 @@ import { HeadJoiner, headCapture, joinedOdometryOptions, type HeadCapture, type 
 import { DEFAULT_CALIBRATION, calibrationNamed, lasersFor, type HeadCalibration } from './head-calibration.js';
 import { ImuRecordFramer } from './imu-framer.js';
 import { IMU_KIND_GYRO, decodeImuRecord } from './imu-log.js';
-import { CatchUp, LidarClocks, LivePairer } from './live-pairing.js';
+import { LidarClocks, LivePairer } from './live-pairing.js';
 import { MapPublisher, type PlacedCloud } from './map-publisher.js';
 import { OdomWorker } from './odom-worker.js';
 import { IMU_RECORD_BYTES, RAW_FRAME_KIND_IMU, RAW_FRAME_KIND_PACKET, type Pose } from './protocol.js';
@@ -56,8 +57,8 @@ export interface JoinWorkers {
 }
 
 export interface LiveMap {
-  send(cloud: PlacedCloud, onStored?: () => void): boolean;
-  readonly leftOut: number;
+  // Resolves when there is room for the next one; the caller waits for that.
+  send(cloud: PlacedCloud, onStored?: () => void): Promise<void>;
 }
 
 // The rest of this walk cannot be joined live. Its recording is not affected.
@@ -80,13 +81,12 @@ export interface LiveJoinOptions {
 export interface LiveJoinCounts {
   joined: number;
   aAlone: number;
-  leftOut: number; // pairs that were not registered, to catch up
   notDeskewed: number;
 }
 
 // One walk, from its first packets until it is over.
 export class LiveJoin {
-  readonly counts: LiveJoinCounts = { joined: 0, aAlone: 0, leftOut: 0, notDeskewed: 0 };
+  readonly counts: LiveJoinCounts = { joined: 0, aAlone: 0, notDeskewed: 0 };
   private readonly clocks = new LidarClocks();
   private readonly pairer = new LivePairer();
   private readonly imuFramer = new ImuRecordFramer();
@@ -104,7 +104,6 @@ export class LiveJoin {
   private mapLagMs: number | null = null;
   private inputEnded = false;
   private finishing = false;
-  private readonly catchUp = new CatchUp();
   // Since the last report, for the time a pair takes in each step.
   private spent = { pairs: 0, gyroMs: 0, joinMs: 0, registerMs: 0 };
   private registeredMs = 0;
@@ -153,15 +152,14 @@ export class LiveJoin {
   }
 
   private report(): string {
-    const { joined, aAlone, leftOut, notDeskewed } = this.counts;
+    const { joined, aAlone, notDeskewed } = this.counts;
     const lag = this.mapLagMs === null ? '' : `, map ${(this.mapLagMs / 1000).toFixed(1)} s behind`;
     const { pairs, gyroMs, joinMs, registerMs } = this.spent;
     const each = (ms: number): string => (ms / Math.max(1, pairs)).toFixed(0);
     this.spent = { pairs: 0, gyroMs: 0, joinMs: 0, registerMs: 0 };
     return (
       `${this.options.name}: ${joined} spins from both lidars, ${aAlone} from A alone, ` +
-      `${leftOut} left out to catch up, ${notDeskewed} without gyro correction, ` +
-      `${this.options.map.leftOut} not in the map${lag}; ms per spin: ` +
+      `${notDeskewed} without gyro correction${lag}; ms per spin: ` +
       `${each(gyroMs)} gyro wait, ${each(joinMs)} correct and join, ${each(registerMs)} register`
     );
   }
@@ -264,10 +262,6 @@ export class LiveJoin {
         await sleep(READ_EVERY_MS / 2);
         continue;
       }
-      if (!this.catchUp.takes(this.pairer.ready(differenceUs, Date.now()))) {
-        this.counts.leftOut += 1;
-        continue;
-      }
       const fromMs = performance.now();
       await this.gyroFor(pair, offsetAUs);
       const correctedFromMs = performance.now();
@@ -286,15 +280,15 @@ export class LiveJoin {
         t0Us: cloud.t0Us,
         durationUs: cloud.durationUs,
       });
-      this.published = Promise.all([result, this.published]).then(([registered]) => {
-        this.registering -= 1;
+      this.published = Promise.all([result, this.published]).then(async ([registered]) => {
         const nowMs = performance.now();
         this.spent.registerMs += nowMs - Math.max(givenMs, this.registeredMs);
         this.registeredMs = nowMs;
-        this.registeredOne?.();
         const pose: Pose = { translation_m: registered.translationM, rotation_xyzw: registered.rotationXyzw };
         this.options.onPose?.(pose, pair);
-        this.publish(pose, registered.deskewed, pair.a.arrivalUs);
+        await this.publish(pose, registered.deskewed, pair.a.arrivalUs);
+        this.registering -= 1;
+        this.registeredOne?.();
       });
       // Reported where it is waited for: here, or at the end of the walk.
       this.published.catch(() => this.registeredOne?.());
@@ -326,10 +320,10 @@ export class LiveJoin {
     return aheadUs < range / 2;
   }
 
-  private publish(pose: Pose, points: Float32Array, arrivalUs: number): void {
+  private async publish(pose: Pose, points: Float32Array, arrivalUs: number): Promise<void> {
     const thinned = keepOneIn(points, this.options.keepOneIn ?? DEFAULT_KEEP_ONE_IN, this.clouds);
     this.clouds += 1;
-    this.options.map.send({ points: thinned, pose }, () => {
+    await this.options.map.send({ points: thinned, pose }, () => {
       this.mapLagMs = Date.now() - arrivalUs / 1000;
     });
   }
@@ -354,12 +348,9 @@ export function keepOneIn(points: Float32Array, n: number, turn: number): Float3
   return kept;
 }
 
-// Picking up a walk that has been going for longer than this (some 5 s of it) starts at now:
-// going through all of it again would keep the map behind for minutes.
-const FROM_START_BYTES = 5_000_000;
-
+// From its first frame, also when the walk has been going for a while.
 function openTail(filePath: string): JournalTail {
-  return new JournalTail(filePath, { fromEnd: fs.statSync(filePath).size > FROM_START_BYTES });
+  return new JournalTail(filePath);
 }
 
 function assemblerFor(tail: JournalTail, calibration = DEFAULT_CALIBRATION): SpinAssembler {
@@ -482,10 +473,6 @@ async function main(): Promise<void> {
     const name = liveMapName(walk, new Set((await sessionsOf(options.server)).map((s) => s.sessionId)));
     if (stopping) break;
     const map = new MapPublisher(`${options.server.replace(/^http/, 'ws')}/ws/ingest`, name);
-    const newerWalk = setInterval(() => {
-      const newest = growingWalk(logA, Date.now(), done);
-      if (newest && newest > walk) current?.finish();
-    }, 1_000);
     try {
       current = new LiveJoin({
         name,
@@ -497,6 +484,8 @@ async function main(): Promise<void> {
         extrinsic: options.extrinsic,
         isOver: async (silentMs) => {
           if (silentMs > GIVE_UP_MS) return true;
+          const newest = growingWalk(logA, Date.now(), done);
+          if (newest && newest > walk) return true; // everything of this one has been read
           try {
             return (await sessionsOf(options.server)).some((s) => s.sessionId === `${walk}-a` && s.closed);
           } catch {
@@ -512,7 +501,6 @@ async function main(): Promise<void> {
       console.error(`${name}: no live joined map from here on: ${error.message}. The recording goes on.`);
       done.add(walk);
     } finally {
-      clearInterval(newerWalk);
       current = null;
       await map.close();
     }

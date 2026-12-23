@@ -28,6 +28,9 @@ fi
 sudo install -m 644 "$here/pcv-edge-ctl.service" /etc/systemd/system/
 sed -e "s|@USER@|$USER|" -e "s|@REPO@|$repo|" "$here/pcv-forwarder.service" \
   | sudo tee /etc/systemd/system/pcv-forwarder.service >/dev/null
+# Room for the forwarders' UDP buffers: the default, 0.2 MB, loses packets when they are held up for 0.1 s.
+echo "net.core.rmem_max = 8388608" | sudo tee /etc/sysctl.d/60-pcv-udp-buffer.conf >/dev/null
+sudo sysctl -q -p /etc/sysctl.d/60-pcv-udp-buffer.conf
 sudo systemctl daemon-reload
 sudo systemctl enable pcv-edge-ctl.service
 sudo systemctl restart pcv-edge-ctl.service

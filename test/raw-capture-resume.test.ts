@@ -110,9 +110,15 @@ test('a raw capture resumes after a disconnect, appending to the same journal', 
   }
   const resumedAck = await secondMessages.nextJson();
   assert.equal(resumedAck.type, 'point_batch_ack');
-  assert.equal(resumedAck.accepted_points, 5 * 384);
+  // The spin that was under way (2 packets) goes on with what comes now (2 more).
+  assert.equal(resumedAck.accepted_points, 4 * 384);
 
-  // One journal, whole capture: frames from both connections, in order.
+  // One journal, whole capture: frames from both connections, in order. The spin was done
+  // before the last packets came, so wait until the server has had those too.
+  await new Promise((resolve) => {
+    second.once('pong', resolve);
+    second.ping();
+  });
   const journal = readRawJournal(path.join(dataDir, 'log', 'resume-capture.raw'));
   assert.equal(journal.frames.length, 2 * SPIN_AZIMUTHS.length);
 
