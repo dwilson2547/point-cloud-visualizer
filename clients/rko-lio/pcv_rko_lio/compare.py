@@ -3,8 +3,11 @@
     python -m pcv_rko_lio.compare --data-dir ~/pcv-live/8080 <walk>-joined-4 <walk>-rko
 
 - return error: how far the odometry's idea of "end seen from start" is from the real one. The real
-  one comes from matching the last spins straight onto the first, without anything in between. It
-  needs a walk that ends where it began, in view of the same walls; with no good match it is left out.
+  one comes from matching the last spins straight onto the first, without anything in between. The
+  rig has to be parked for those 2 s at both ends, in view of the same walls: the spins are stacked as
+  they are, because the odometry's own poses wander by up to 10 cm even then, and would move the
+  "real" end with them. With no good match it is left out.
+- wander at rest: how far the poses of those parked spins lie apart, the worse of the two ends.
 - cells: 5 cm cells filled per 1,000 points. Walls drawn twice or blurred fill more.
 - wall: how thick flat surfaces are (median over 25 cm cubes, one standard deviation).
 - path: 1 s averages, so that jitter between spins does not count as distance. Jitter is how far
@@ -17,7 +20,7 @@ both or neither. The last three numbers all change with what is in the map.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 import struct
@@ -158,12 +161,27 @@ class Score:
     true_end_to_start_m: float  # by that match
     return_error_m: float
     return_error_deg: float
+    rest_wander_m: float  # only of a walk that came back: otherwise it was moving at the end
     cells_per_1000: float
     wall_mm: float
 
 
 # Share of the last spins' points that must land on a wall of the first ones for the return to count.
-GOOD_MATCH = 0.6
+# Two real returns gave 0.59-0.70; matches with other places in the walk 0.03-0.15, and with a place
+# around the corner from the start 0.29 (2026-12-22).
+GOOD_MATCH = 0.5
+
+
+def mean_pose(poses: list[np.ndarray]) -> np.ndarray:
+    pose = np.eye(4)
+    pose[:3, :3] = Rotation.from_matrix([p[:3, :3] for p in poses]).mean().as_matrix()
+    pose[:3, 3] = np.mean([p[:3, 3] for p in poses], axis=0)
+    return pose
+
+
+def wander(poses: list[np.ndarray]) -> float:
+    at = np.array([p[:3, 3] for p in poses])
+    return float(np.linalg.norm(at[:, None] - at[None], axis=2).max())
 
 
 def score(spins: Iterable[Spin], parked: int = 20) -> Score:
@@ -180,13 +198,9 @@ def score(spins: Iterable[Spin], parked: int = 20) -> Score:
     if len(poses) < 2 * parked:
         raise ValueError(f"{len(poses)} spins; at least {2 * parked} are needed")
 
-    def cloud(some: list[Spin], origin: np.ndarray) -> np.ndarray:
-        back = np.linalg.inv(origin)
-        return np.concatenate([p @ (back @ t)[:3, :3].T + (back @ t)[:3, 3] for t, p in some])
-
-    begin, end = first[0][0], last[-1][0]
-    claimed = np.linalg.inv(begin) @ end
-    true, share = match(cloud(last, end), cloud(first, begin), claimed)
+    begin, end = [t for t, _ in first], [t for t, _ in last]
+    claimed = np.linalg.inv(mean_pose(begin)) @ mean_pose(end)
+    true, share = match(np.concatenate([p for _, p in last]), np.concatenate([p for _, p in first]), claimed)
     error = np.linalg.inv(true) @ claimed
     good = share >= GOOD_MATCH
     nan = float("nan")
@@ -205,6 +219,7 @@ def score(spins: Iterable[Spin], parked: int = 20) -> Score:
         true_end_to_start_m=float(np.linalg.norm(true[:3, 3])) if good else nan,
         return_error_m=float(np.linalg.norm(error[:3, 3])) if good else nan,
         return_error_deg=float(np.degrees(Rotation.from_matrix(error[:3, :3]).magnitude())) if good else nan,
+        rest_wander_m=max(wander(begin), wander(end)) if good else nan,
         cells_per_1000=cells,
         wall_mm=1000 * wall,
     )
@@ -214,6 +229,7 @@ ROWS = [
     ("spins", "spins", "{:.0f}"),
     ("return error", "return_error_m", "{:.3f} m"),
     ("return error, angle", "return_error_deg", "{:.2f} deg"),
+    ("wander at rest", "rest_wander_m", "{:.3f} m"),
     ("end to start, by the odometry", "end_to_start_m", "{:.3f} m"),
     ("end to start, really", "true_end_to_start_m", "{:.3f} m"),
     ("last spins fitting the first", "match_share", "{:.0%}"),
@@ -229,8 +245,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("sessions", nargs="+")
     parser.add_argument("--data-dir", type=Path, default=Path.home() / "pcv-live" / "8080")
+    parser.add_argument("--json", action="store_true", help="one JSON object per session, for programs")
     args = parser.parse_args()
     scores = [score(read_log(args.data_dir / "log" / f"{name}.log")) for name in args.sessions]
+    if args.json:
+        for s in scores:
+            print(json.dumps({name: None if v != v else v for name, v in asdict(s).items()}))
+        return
     print("| | " + " | ".join(args.sessions) + " |\n|---|" + "---|" * len(scores))
     for label, name, form in ROWS:
         values = [getattr(s, name) for s in scores]

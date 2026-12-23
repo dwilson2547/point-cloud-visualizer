@@ -24,6 +24,7 @@ import {
 import { MapPublisher, type PlacedCloud } from '../src/map-publisher.js';
 import { IMU_RECORD_BYTES, type Pose } from '../src/protocol.js';
 import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
+import { REFERENCE_DIR, skipWithout } from './recordings.js';
 
 const PACKETS_PER_SPIN = 30;
 const PACKET_US = 100_000 / PACKETS_PER_SPIN;
@@ -404,11 +405,11 @@ test('stops at once when told to while it is asking the server for the walk', as
 });
 
 // The whole of it with a real walk and the real workers, as the services run it.
-const walk = 'data/captures/walk-2026-12-20-221715/walk-2026-12-20-221715';
+const walk = path.join(REFERENCE_DIR, 'house');
 const python = 'clients/kiss-icp/.venv/bin/python';
 test(
   'two recording servers and the live join make one map of a real walk',
-  { skip: !(fs.existsSync(`${walk}-a.raw`) && fs.existsSync(python)) && 'needs the walk of 2026-12-20 and the Python workers' },
+  { skip: skipWithout(`${walk}-a.raw`, `${walk}-b.raw`, python) },
   async (t) => {
     const [dataA, dataB] = [tempDir(t), tempDir(t)];
     const [portA, portB] = [await reservePort(), await reservePort()];

@@ -12,6 +12,8 @@
     "dev": "tsx watch src/server.ts",
     "start": "node dist/src/server.js",
     "test": "tsx --test test/**/*.test.ts",
+    "e2e": "scripts/e2e.sh",
+    "e2e:full": "scripts/e2e.sh --full",
     "bench:ingest": "tsx scripts/bench-ingest.ts",
     "meter:viewer": "tsx scripts/viewer-meter.ts",
     "forward:vlp16": "tsx src/vlp16-forwarder.ts"

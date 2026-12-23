@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { reservePort, startServer, stopServer } from './helpers.js';
 import { replayMergedDual } from '../scripts/replay-merged-dual.js';
+import { skipWithout } from './recordings.js';
 
 // Merged-dual replay: the end-to-end regression for the dual-head pre-pipeline
 // (scripts/replay-merged-dual.ts). Replays a real dual capture window (walk4,
@@ -25,7 +26,7 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const JOURNAL_A = path.join(ROOT, 'data', 'log', 'dual-room-walk4-2026-12-14-a.raw');
 const JOURNAL_B = path.join(ROOT, 'data', 'log', 'dual-room-walk4-2026-12-14-b.raw');
 const SKIP =
-  process.env.SKIP_DUAL === '1' || !fs.existsSync(JOURNAL_A) || !fs.existsSync(JOURNAL_B);
+  process.env.SKIP_DUAL === '1' || skipWithout(JOURNAL_A, JOURNAL_B);
 
 test('merged dual replay produces a complete, room-scale-sane session', { skip: SKIP }, async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-merged-dual-'));

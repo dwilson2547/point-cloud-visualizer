@@ -8,7 +8,18 @@
 - `pcv_rko_lio.compare` scores maps of the same walk. It measures where the walk really ended, so the distance
   from the start no longer passes for drift.
 
+- `join-walk --voxel-size` sets KISS-ICP's matching voxels. The default is unchanged.
+
 Details: `docs/rko-lio.md`.
+
+### End-to-end tests
+
+- `npm run e2e` maps recorded walks with both pipelines and fails when a map gets worse. A missing recording is a
+  failure there, not a skip.
+- `compare` no longer lets the odometry's wander at rest move the "real" end of a walk.
+- `scripts/cut-recording.ts` cuts a short walk out of a long recording.
+
+Details: `docs/reference-walks.md`.
 
 ## [0.9.23] — 2026-12-21
 

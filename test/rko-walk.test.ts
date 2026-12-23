@@ -13,6 +13,7 @@ import { HeadJoiner, type TimedSpin } from '../src/dual-head-join.js';
 import { MEASURED_DUAL_HEAD_AB, NOMINAL_A_FROM_IMU_XYZW, extrinsicMatrix } from '../src/dual-head-extrinsics.js';
 import { RawJournalWriter, readRawJournal } from '../src/raw-journal.js';
 import { reservePort, startServer, stopServer } from './helpers.js';
+import { REFERENCE_DIR, skipWithout } from './recordings.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -143,14 +144,12 @@ test('MapWriter: no server is an error', async () => {
   await assert.rejects(MapWriter.open(`ws://127.0.0.1:${await reservePort()}`, 's'), /map server/);
 });
 
-// The real thing: real recordings, the real worker and a real server. Skipped where one is missing.
-// PCV_RKO_WALK points at a data folder pair and a walk: <PCV_LIVE folder>:<walk name>.
-const [live, walk] = (process.env.PCV_RKO_WALK ?? path.join(os.homedir(), 'pcv-live') + ':walk-2026-12-20-221715').split(':');
-const journalA = path.join(live, '8080', 'log', `${walk}-a.raw`);
-const journalB = path.join(live, '8081', 'log', `${walk}-b.raw`);
-const ready = fs.existsSync(journalA) && fs.existsSync(journalB) && fs.existsSync(path.join(ROOT, 'clients/rko-lio/.venv/bin/python'));
+// The real thing: a real recording, the real worker and a real server.
+const journalA = path.join(REFERENCE_DIR, 'house-a.raw');
+const journalB = path.join(REFERENCE_DIR, 'house-b.raw');
+const skip = skipWithout(journalA, journalB, path.join(ROOT, 'clients/rko-lio/.venv/bin/python'));
 
-test('a stretch of a real walk comes out whole, plausible and stored', { skip: !ready }, async () => {
+test('a stretch of a real walk comes out whole, plausible and stored', { skip }, async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-rko-'));
   const port = await reservePort();
   const server = await startServer(port, dataDir);
@@ -175,7 +174,7 @@ test('a stretch of a real walk comes out whole, plausible and stored', { skip: !
   }
 });
 
-test('--skip past the top of the hour stays on the IMU clock', { skip: !ready }, async () => {
+test('--skip past the top of the hour stays on the IMU clock', { skip }, async () => {
   // The same recording with the lidars' clocks moved so that they start over 15 s in.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcv-rko-hour-'));
   const HOUR_US = 3_600_000_000;
@@ -220,7 +219,7 @@ test('the command takes relative names from where it is run', () => {
   }
 });
 
-test('a recording without the IMU is refused before anything is stored', { skip: !ready }, async () => {
+test('a recording without the IMU is refused before anything is stored', { skip }, async () => {
   // B's recording: its forwarder has no IMU.
   await assert.rejects(rkoWalk({ journalA: journalB, journalB: journalA, output: { serverUrl: 'ws://127.0.0.1:1', sessionId: 'x' } }), /IMU/);
 });

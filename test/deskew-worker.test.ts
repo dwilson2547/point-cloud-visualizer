@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { DeskewWorker } from '../src/deskew-worker.js';
 import { deskewToCommonStart } from '../src/dual-head-join.js';
+import { skipWithout } from './recordings.js';
 
 // Deskew-only worker bridge (merged-dual pipeline): exercises the real
 // pcv_kiss_icp.odom_worker 'deskew' request end-to-end — the protocol round
@@ -33,7 +34,7 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const PY = fs.existsSync(path.join(ROOT, 'clients/kiss-icp/.venv/bin/python'))
   ? path.join(ROOT, 'clients/kiss-icp/.venv/bin/python')
   : undefined;
-const SKIP = !PY || process.env.SKIP_DUAL === '1';
+const SKIP = process.env.SKIP_DUAL === '1' || skipWithout(path.join(ROOT, 'clients/kiss-icp/.venv/bin/python'));
 
 test('deskew worker: constant-rate rotation, offset override, coverage fallback', { skip: SKIP }, async () => {
   const worker = new DeskewWorker({

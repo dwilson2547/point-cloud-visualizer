@@ -44,18 +44,33 @@ One walk, `walk-2026-12-20-221715`: 262 s through a house, the rig parked at bot
 0.02 m. Score a walk by the *return error* of `compare.py`, not by the distance from the start. It is good to about
 0.01 m and 1°.
 
+The scorer was corrected later on 2026-12-22: it took the parked poses from the odometry itself, which wander by up to
+0.13 m even at rest. The table directly below has the corrected numbers. The table of repeated runs was scored the old way;
+its slips of 0.2 m and more are far above the difference (0.01 m on this walk).
+
 Both engines at both voxel sizes, each a stored map made on the 5070 with the operator removed:
 
 | | KISS-ICP 0.25 m | RKO-LIO 0.25 m | KISS-ICP 0.10 m | RKO-LIO 0.10 m |
 |---|---|---|---|---|
 | map (`walk-2026-12-20-221715` + ...) | `-joined-4` | `-rko-2` | `-joined-5` | `-rko` |
-| return error | 0.016 m, 1.1° | 0.017 m, 0.7° | 0.029 m, 1.9° | 0.015 m, 1.7° |
+| return error | 0.021 m, 1.2° | 0.025 m, 0.8° | 0.030 m, 1.8° | 0.017 m, 1.8° |
 | wall thickness (one standard deviation) | 15.1 mm | 14.3 mm | 12.2 mm | 11.0 mm |
 | 5 cm cells per 1,000 points | 5.8 | 5.4 | 4.7 | 4.5 |
 | jitter | 7.0 mm | 8.1 mm | 3.1 mm | 4.1 mm |
 
 Same recording, operator cylinder, range limits and voxel size. What cannot be made the same: RKO-LIO deskews with its own motion
 estimate, pairs points up to a fixed 0.5 m where KISS-ICP adapts that distance, and leaves out the 5 spins before the IMU starts.
+
+A second walk, `walk1` of [`reference-walks.md`](reference-walks.md) (165 s, 7 m, parked at both ends), same settings:
+
+| | KISS-ICP 0.25 m | RKO-LIO 0.25 m | KISS-ICP 0.10 m | RKO-LIO 0.10 m |
+|---|---|---|---|---|
+| return error | 0.073 m, 2.5° | 0.022 m, 0.8° | 0.045 m, 2.9° | 0.001 m, 0.3° |
+| wander at rest | 0.13 m | 0.09 m | 0.03 m | 0.02 m |
+| wall thickness | 12.8 mm | 12.6 mm | 11.3 mm | 11.6 mm |
+
+RKO-LIO came back closer at both sizes. Two walks are still few: a 1° error put into the mount on purpose moved these return
+errors by 0.01-0.02 m, once for the better, so differences of that size mean nothing.
 
 **One good run says little.** Either engine now and then slips 6-10° in heading on this walk and comes back 0.2-0.4 m
 off. So each setting was run from up to five starts (all while parked), and with only every 2nd or 3rd spin of the moving

@@ -19,6 +19,7 @@ import {
 import { collectSpins, lidarClockOffset, pairSpins } from '../scripts/replay-merged-dual.js';
 import type { SpinPair } from '../src/dual-head-join.js';
 import { readRawJournal } from '../src/raw-journal.js';
+import { skipWithout } from './recordings.js';
 
 type Vec = [number, number, number];
 
@@ -106,7 +107,7 @@ test('loadExtrinsics reads a calibration file and refuses one without the rotati
 // and compare each range with what A itself measured in that direction.
 const LOG_DIR = path.resolve(import.meta.dirname, '..', 'data', 'log');
 const WALK = (sensor: string): string => path.join(LOG_DIR, `dual-room-walk4-2026-12-14-${sensor}.raw`);
-const NO_WALK = process.env.SKIP_DUAL === '1' || !fs.existsSync(WALK('a')) || !fs.existsSync(WALK('b'));
+const NO_WALK = process.env.SKIP_DUAL === '1' || skipWithout(WALK('a'), WALK('b'));
 
 const AZIMUTHS = 900;
 const direction = (x: number, y: number, z: number): { range: number; az: number; beam: number } => {

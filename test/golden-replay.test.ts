@@ -6,6 +6,7 @@ import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 
 import { batchHeadersFromLogBuffer, reservePort, startServer, stopServer } from './helpers.js';
+import { skipWithout } from './recordings.js';
 
 // Golden replay: the real end-to-end regression test.
 //
@@ -26,7 +27,7 @@ import { batchHeadersFromLogBuffer, reservePort, startServer, stopServer } from 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const JOURNAL = path.join(ROOT, 'data', 'log', 'vlp16-batterywalk3-2026-12-13.raw');
 const FIXTURE = path.join(ROOT, 'test', 'fixtures', 'golden-batterywalk-180-240.json');
-const SKIP = process.env.SKIP_GOLDEN === '1' || !fs.existsSync(JOURNAL) || !fs.existsSync(FIXTURE);
+const SKIP = process.env.SKIP_GOLDEN === '1' || skipWithout(JOURNAL, FIXTURE);
 
 interface GoldenPose {
   t: number[];

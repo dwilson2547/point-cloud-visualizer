@@ -44,6 +44,21 @@ def test_return_error_is_the_drift_not_the_distance_from_the_start():
     assert off.cells_per_1000 > exact.cells_per_1000
 
 
+def test_poses_that_wander_at_rest_do_not_move_the_real_end():
+    def wandering():
+        for i, (pose, points) in enumerate(there_and_back(0.0)):
+            pose = pose.copy()
+            if i >= 60:  # parked again, and the odometry drifts off by 10 cm
+                pose[0, 3] += 0.1 * (i - 60) / 19
+            yield pose, points
+
+    exact, off = score(there_and_back(0.0)), score(wandering())
+    assert off.true_end_to_start_m == pytest.approx(exact.true_end_to_start_m, abs=0.005)
+    assert off.return_error_m == pytest.approx(0.05, abs=0.015)  # the middle of the drift
+    assert off.rest_wander_m == pytest.approx(0.1, abs=0.005)
+    assert exact.rest_wander_m == pytest.approx(0, abs=1e-9)
+
+
 def test_a_walk_that_ends_elsewhere_gets_no_return_error():
     def one_way():
         for i in range(60):

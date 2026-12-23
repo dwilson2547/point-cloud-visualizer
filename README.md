@@ -60,6 +60,7 @@ shaped the current design are recorded in [`docs/decisions/`](docs/decisions/).
 - [`docs/phase-2-voxel-fusion-lod.md`](docs/phase-2-voxel-fusion-lod.md) — voxel fusion + LOD design
 - [`docs/vlp16-client.md`](docs/vlp16-client.md) — recommended Velodyne VLP-16 publisher setup
 - [`docs/vlp16-kiss-icp.md`](docs/vlp16-kiss-icp.md) — IMU-free moving VLP-16 trial with KISS-ICP
+- [`docs/reference-walks.md`](docs/reference-walks.md) — end-to-end tests on recorded walks: `npm run e2e`
 - [`docs/rko-lio.md`](docs/rko-lio.md) — RKO-LIO as a second way to map a recorded walk, and how it compares
 - [`docs/vlp16-moving-odometry.md`](docs/vlp16-moving-odometry.md) — ESP32/BMI088 + Point-LIO design
 - [`docs/vlp32-client.md`](docs/vlp32-client.md) — first-pass Velodyne VLP-32 publisher setup
