@@ -45,7 +45,7 @@ was in `TODO.md` since 2026-12-22.
 - `test/no-frame-lost.test.ts`: slow odometry, a connection replaced and cut, an odometry that dies, a link cut nine times while
   packets come in, and Stop without a server followed by `--deliver`. Every packet once and in order, every spin in the map.
 - Both lidars of this walk replayed into the 5070 at real speed: A 1,552 of 1,552 spins, B 1,553 of 1,553. In the morning they
-  had 1,068 and 1,163. The maps were done about 1 minute after the walk.
+  had 1,068 and 1,163. The maps were done 1 to 1.5 minutes after the walk.
 
 The walk joined afterwards, scored on the NUC (54 m, one full turn, operator removed, `plain`):
 

@@ -120,7 +120,8 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
 | **and the shorter gyro integration:** `walk-2026-12-20-221715` a (IMU) + b, 262 s, no viewer | a process each, unit's settings | 63 / 63 % | 0.17 → 0.23, 0.07 → 0.09 s, worst 1.8 s | 0 |
 | **and the shorter gyro integration:** the same, viewer on each | a process each, unit's settings | 75 / 77 % | 0.20 → 16, 0.08 → 4.0 s | 84 / 0 |
 
-- **With one lidar per process and no viewer open, the live map keeps up with a 262 s walk** (`61f6ee7`). With a
+- **With one lidar per process and no viewer open, the live map kept up with one 262 s walk, replayed** (`61f6ee7`), not with
+  every walk (next section). With a
   viewer on each it does so for about 3 minutes. The first step was that the server
   hands the odometry worker the next spin while it fuses the last one (`MAX_IN_FLIGHT_SPINS` in
   `src/raw-capture.ts`, 2026-12-20). Before that the two times added up (roughly 45 + 55 ms against a budget
@@ -134,8 +135,7 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
     from 3 to 6 ms for B (desktop, 3x speed). Everything else per spin stayed level.
 - **The poses are the same as before:** 45 s of `dual-room-walk2` b through the old and the new code gave 454
   spins each, all poses within 0.01 mm, as close as two runs of the old code are to each other.
-- Past 100 queued spins the server still drops spins from the live map, so a Wi-Fi dropout longer than about
-  10 s leaves gaps in it.
+- Until 2026-12-23 the server dropped spins from the live map past 100 queued ones. Now the map is late instead.
 - **The recording was complete in every run checked**, old code and new: each `.raw` journal held every frame
   sent, byte for byte. The map can be re-made with
   `scripts/replay-raw-capture.ts`.
@@ -149,3 +149,22 @@ last packet of a spin sent → that spin's `point_batch_ack`. Main = Node's main
   dropped 467, about a third. Since 2026-12-23 none are dropped
   ([why](issues/2026_12_23_data_dropped_when_behind.md)).
 - ⬜ Not measured: the NUC as the server.
+
+### Whether it keeps up depends on the walk (measured 2026-12-23)
+
+Two walks sent from the laptop at 1x to the same code (`44358e1`), a process per lidar, the unit's settings, no viewer:
+
+| | `walk-2026-12-20-221715` (262 s) | `walk-2026-12-23-112457` (155 s) |
+|---|---|---|
+| Spins per second, each lidar | 10 | 10 |
+| Points per spin, median of each fifth, A | 19,900 - 23,400 | 22,900 - 26,200 |
+| 25 cm voxels a spin fills, A | 333 - 606 | 690 - 1,109 |
+| Odometry worker, CPU per spin, A / B | 36 - 83 / 22 - 90 ms | 48 - 385 / 37 - 446 ms |
+| Server process, CPU per spin, A / B | 60 - 73 / 59 - 68 ms | 68 - 164 / 63 - 144 ms |
+| Result | kept up | behind after about 50 s, done about 80 s after the walk; no spin left out |
+
+A spin comes every 100 ms, so each of the two steps has at most that. The amount of data is the same; the space seen is
+larger. ⚠ hypothesis: that is the main cause. The walk was also faster, and the two were not tested apart.
+
+Real captures, before the server stopped dropping spins: `walk-2026-12-20-213546` (31 s) dropped none, `-212141` 467 (Wi-Fi
+down for 12 s), `-221715` 98 of A, `walk-2026-12-23-112457` 484 of A and 360 of B.
