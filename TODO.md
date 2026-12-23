@@ -2,6 +2,12 @@
 
 Open work only. What is done is in `CHANGELOG.md` and the docs. Checked against the code on 2026-12-22.
 
+
+## On hold: design review
+
+- [ ] The user is having the project reviewed and a design document written (2026-12-23). No new pipeline work before that.
+      Decided so far: NATS JetStream as the broker for raw packets, not installed yet (`docs/decisions/0011`).
+
 ## Next: which odometry (`docs/rko-lio.md`, `docs/reference-walks.md`)
 
 RKO-LIO at 0.10 m came out ahead on both walks so far. Neither has fast turns or a plain hallway, so nothing is decided and

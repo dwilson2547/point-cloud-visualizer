@@ -1,12 +1,12 @@
 ---
 kind: decision
-status: proposed
+status: accepted
 date: 2026-12-23T15:10:00-05:00
 depends_on: [0010]
 source: docs/issues/2026_12_23_data_dropped_when_behind.md
 ---
 
-# 0011 — Raw packets go through a message broker: NATS JetStream proposed
+# 0011 — Raw packets go through a message broker: NATS JetStream
 
 ## Context
 
@@ -53,8 +53,11 @@ so none is stored twice.
 - ⬜ The 3040 as the sender, and Wi-Fi dropouts. It still needs a disk buffer for those, whatever the broker.
 - ⬜ A full disk.
 
-## Proposed
+## Decision
 
-Forwarder → JetStream (one core) → separate consumers: one writes `~/pcv-recordings/<walk>/<lidar>.raw`, one per map. Mapping
+NATS JetStream is the broker (user, 2026-12-23: the best lightweight solution). **Not installed and not built.** How the
+pipeline around it looks is open: the user is having the whole project reviewed and a design document written first.
+
+One possible shape, not decided: forwarder → JetStream (one core) → separate consumers: one writes `~/pcv-recordings/<walk>/<lidar>.raw`, one per map. Mapping
 does not get faster by this. `src/lidar-mapper.ts` is the mapper without its input: it goes by the sensors' clocks only, so
 that a live map and one made afterwards should be the same (⬜ not tested).
