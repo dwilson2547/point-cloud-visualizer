@@ -44,12 +44,18 @@ One walk, `walk-2026-12-20-221715`: 262 s through a house, the rig parked at bot
 0.02 m. Score a walk by the *return error* of `compare.py`, not by the distance from the start. It is good to about
 0.01 m and 1°.
 
-| on the 5070 | KISS-ICP (`-joined-4`) | RKO-LIO (`-rko`) |
-|---|---|---|
-| voxels | 0.25 m | 0.10 m |
-| return error | 0.016 m, 1.1° | 0.015 m, 1.7° |
-| wall thickness (one standard deviation) | 15.1 mm | 11.0 mm |
-| 5 cm cells per 1,000 points | 5.8 | 4.5 |
+Both engines at both voxel sizes, each a stored map made on the 5070 with the operator removed:
+
+| | KISS-ICP 0.25 m | RKO-LIO 0.25 m | KISS-ICP 0.10 m | RKO-LIO 0.10 m |
+|---|---|---|---|---|
+| map (`walk-2026-12-20-221715` + ...) | `-joined-4` | `-rko-2` | `-joined-5` | `-rko` |
+| return error | 0.016 m, 1.1° | 0.017 m, 0.7° | 0.029 m, 1.9° | 0.015 m, 1.7° |
+| wall thickness (one standard deviation) | 15.1 mm | 14.3 mm | 12.2 mm | 11.0 mm |
+| 5 cm cells per 1,000 points | 5.8 | 5.4 | 4.7 | 4.5 |
+| jitter | 7.0 mm | 8.1 mm | 3.1 mm | 4.1 mm |
+
+Same recording, operator cylinder, range limits and voxel size. What cannot be made the same: RKO-LIO deskews with its own motion
+estimate, pairs points up to a fixed 0.5 m where KISS-ICP adapts that distance, and leaves out the 5 spins before the IMU starts.
 
 **One good run says little.** Either engine now and then slips 6-10° in heading on this walk and comes back 0.2-0.4 m
 off. So each setting was run from up to five starts (all while parked), and with only every 2nd or 3rd spin of the moving
@@ -57,17 +63,17 @@ part, which is like moving two or three times as fast between spins:
 
 | | all spins: runs without a slip | every 2nd or 3rd spin | wall thickness |
 |---|---|---|---|
-| KISS-ICP, 0.25 m (what `join-walk` uses) | 4 of 5 | 4 of 4 | 14-15 mm |
+| KISS-ICP, 0.25 m (`join-walk`'s default) | 4 of 5 | 4 of 4 | 14-15 mm |
 | KISS-ICP, 0.15 m | 0 of 4 | 2 of 4 | 12-13 mm |
 | **KISS-ICP, 0.10 m** | 5 of 5 (0.03 m off) | 4 of 4 | 12 mm |
-| RKO-LIO, 0.25 m | 5 of 5 | not run | 14-15 mm |
+| RKO-LIO, 0.25 m | 5 of 5 | 4 of 4 | 14-15 mm |
 | RKO-LIO, 0.20 m | 1 of 5 | not run | 13 mm |
 | RKO-LIO, 0.15 m | 5 of 5 | 2 of 4 | 12 mm |
-| **RKO-LIO, 0.10 m** (the default here) | 4 of 4 (0.01 m off) | 4 of 4 | 11 mm |
+| **RKO-LIO, 0.10 m** (the default here) | 5 of 5 (0.01 m off) | 4 of 4 | 11 mm |
 | RKO-LIO's own defaults (1 m, thinned twice) | 0 of 1, lost completely | | |
 
 - Most of the gain is the finer voxels, not the engine. KISS-ICP with 0.10 m does nearly as well.
-  `join-walk` still uses 0.25 m.
+  `join-walk` still uses 0.25 m; `--voxel-size 0.1` changes it.
 - At 0.10 m RKO-LIO took about half of KISS-ICP's time in the same test on the laptop.
 - This is one calm walk. RKO-LIO should gain most in fast turns and plain hallways, and there is no recording of that yet.
 - With 0.20 m voxels, RKO-LIO drifts between 155 and 175 s, on the straight 8 m through the house, and the heading
