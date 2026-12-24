@@ -16,12 +16,11 @@ Do not take this on trust. Each finding says where its evidence comes from:
 The core model is right and should be built: a capture is the immutable raw archive, a map run is one SLAM pass over it,
 and stages hang off a map run, all nested on disk under `maps/<map_run_id>/`. It fixes a confirmed problem.
 
-The design should change in five places before it is built. Finding 1 is decided and changes only how the live map is
-presented. Findings 2 and 3 change what slice A does. Findings 4 and 5 are gaps the design does not cover.
+The design should change in five places before it is built. Finding 1 is a wording fix. Findings 2 and 3 change what slice A does. Findings 4 and 5 are gaps the design does not cover.
 
 | # | Finding | What it changes |
 |---|---|---|
-| 1 | The live 0.25 m map is known to drift, and the design does not say so | Decided: 0.25 m live is accepted. The design must present it as a preview |
+| 1 | The live 0.25 m map is known to drift, and the design does not say so | Wording only. 0.25 m live is decided and the design already treats it as a preview |
 | 2 | `RIG_PLACED` cannot be the store for ray geometry with several maps per walk | Subjects, deletion, where ray-clean reads from |
 | 3 | Step 6 verifies on two archives that each hold their walk twice | A prerequisite before step 6 |
 | 4 | The offline refine path does not exist yet, and its lifecycle is not designed | New work in `pcv-mapper` and the scene server |
@@ -55,12 +54,14 @@ does not mention that 0.25 m was moved away from because it drifts.
 converted to Rust, as the alternative to buying faster hardware. If 0.10 m cannot keep up live, the workaround is this
 design: a 0.25 m live preview, then a 0.10 m refine from the archive.
 
-That settles the setting. It leaves three things for the design:
+The design already says this: its goal is a 0.25 m live preview, a 0.10 m refine afterwards, and switching between
+them (design lines 21-23), and its default map is the most recent completed run (line 107). An earlier version of this
+review presented the setting as an open decision. That was a misreading of the design, not a gap in it.
 
-- Say that the live map is a preview that is known to drift, and cite the note above. As written, the design reads as if
-  0.25 m were only a speed trade-off.
-- Treat the refine as the map of record. Once a refine is done it is the one the viewer opens, and the live map is
-  labelled as a preview.
+What is left for the design is small:
+
+- Say that the live map is known to drift, and cite the note above. The design calls it a preview but gives only speed
+  as the reason, so a reader cannot tell that the live map's geometry is not to be trusted.
 - Correct the CPU name to J4105.
 
 Still open, and not blocking: 0.10 m has never been timed on a live capture. The 1.04x is from one replay.
@@ -174,6 +175,9 @@ The design reads as if refine is a new flag on an existing mode. It is new work.
 - **From the code:** a run has one `parent_run_id` (`pipeline.rs:135`, request field at `:163`). One parent per run is a
   tree. The design's own example needs more: a mesh of cleaned walls needs the mask and the label set. The design does not
   say whether a stage walks up its ancestors to find each kind of input, or takes several inputs.
+- **From project docs:** the earlier UI design already asked for more than one upstream. `docs/pipeline-studio-ui-design.md`
+  (2026-12-15) has run records carrying "upstream run ids" (line 67) and a "stale" state for a run whose upstream was
+  re-run (lines 52-53, 136). The DAG design has neither. Whether the viewer implements "stale" today was not checked.
 - **From the code:** a parent id that is not found is ignored, and the stage runs on the unmasked map with no error:
   `parent_id.as_deref().and_then(|pid| sess.masks.get(pid))` at `pipeline.rs:505`, `:662` and `:705`.
 - The design makes that easy to hit. Routes without `map_run_id` default to "the most recent completed map run". If a
