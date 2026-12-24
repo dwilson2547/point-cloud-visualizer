@@ -44,7 +44,7 @@ not yet measured is explicitly marked `⚠ unverified` with the check required t
 
 | Role | Host | CPU | RAM | Storage | Network |
 |---|---|---|---|---|---|
-| **Edge capture rig** | Dell Wyse 3040 (`3040tc-1`) | Atom x5-Z8350 (4c/4t, SSE4.2, no AVX) | 1.8 GiB (1.5 GiB free) | 16 GB eMMC (read-only/no continuous writes) + 469 GB USB3 SSD (`/mnt/pcv-buffer`) | GbE `lidar-a` (`192.168.1.100/32`), USB NIC `lidar-b` (`192.168.2.100/32`), USB 5 GHz Wi-Fi (`wlxd8ec5e0233a0`) |
+| **Edge capture rig** | Dell Wyse 3040 (`3040tc-1`) | Atom x5-Z8350 (4c/4t, SSE4.2, no AVX) | 1.8 GiB (1.5 GiB free) | 16 GB eMMC (read-only/no continuous writes) + 469 GB USB3 SSD (`/mnt/pcv-buffer`) | GbE `lidar-a` (`192.168.1.100/32`), USB NIC `lidar-b` (`192.168.2.100/32`), USB 5 GHz Wi-Fi (`<usb-wifi-iface>`) |
 | **Server node** | Dell Wyse 5070 (`5070n1`) | Celeron J4105 (4c/4t, 2.5 GHz, SSE4.2, no AVX) | 7.6 GiB (6.9 GiB free) | 512 GB M.2 SATA SSD | GbE `enp1s0` (primary), Intel 9260 5 GHz Wi-Fi (backup) |
 | **Optional offline worker** | Skull Canyon NUC (`sls`) | Core i7-6770HQ (4c/8t, 2.6 GHz) | 15 GiB | SSD | GbE |
 
@@ -269,7 +269,7 @@ All parameters live in `/etc/pcv/forwarder.toml` with `PCV_*` environment-variab
 ### Time alignment & extrinsics (server-owned)
 
 - **Client stays dumb:** The 3040 never runs clock-offset math, never decodes UDP packets, and never applies extrinsics. It only stamps `CLOCK_MONOTONIC` receive times (`rx_offset_us`).
-- **Server-owned rig config:** `pcv-mapper` owns `X_AB`, `A←IMU`, per-lidar factory laser tables (`plain` / `heights`), and **optional per-sensor transport latency offsets** (`lidar_a_time_offset_us`, `lidar_b_time_offset_us`, `imu_time_offset_us`, default `0`) to account for systematic arrival skew such as Lidar B traversing the USB 2.0 NIC (`enxa0cec812adfa`) vs Lidar A on onboard PCIe GbE (`enp1s0`). `pcv-mapper` applies `t_sensor = rx_t - transport_offset_us` when solving inter-sensor clock offsets from raw frames.
+- **Server-owned rig config:** `pcv-mapper` owns `X_AB`, `A←IMU`, per-lidar factory laser tables (`plain` / `heights`), and **optional per-sensor transport latency offsets** (`lidar_a_time_offset_us`, `lidar_b_time_offset_us`, `imu_time_offset_us`, default `0`) to account for systematic arrival skew such as Lidar B traversing the USB 2.0 NIC (`<usb-nic-iface>`) vs Lidar A on onboard PCIe GbE (`enp1s0`). `pcv-mapper` applies `t_sensor = rx_t - transport_offset_us` when solving inter-sensor clock offsets from raw frames.
 
 ### Consumer contract
 

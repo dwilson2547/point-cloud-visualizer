@@ -203,6 +203,19 @@ impl MapperPipeline {
     fn drain_pending_pairs(&mut self, flush_all: bool) -> Result<Vec<PlacedCloud>> {
         let mut out = Vec::new();
         let Some(offset_us) = self.ensure_worker()? else {
+            if self.pending_pairs.len() >= 15 {
+                self.stats.imu_missing_warnings += 1;
+                if self.stats.imu_missing_warnings <= 5
+                    || self.stats.imu_missing_warnings % 50 == 0
+                {
+                    tracing::warn!(
+                        capture_id = %self.capture_id,
+                        pending_spins = self.pending_pairs.len(),
+                        warnings = self.stats.imu_missing_warnings,
+                        "IMU_MISSING: no IMU data received yet — odometry has not started"
+                    );
+                }
+            }
             return Ok(out);
         };
 

@@ -62,6 +62,7 @@ struct AppState {
     pipeline: Arc<PipelineManager>,
     data_dir: PathBuf,
     max_fuse_us: Arc<AtomicU64>,
+    pending_acks: Arc<tokio::sync::Mutex<Vec<jetstream::Message>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,7 +243,7 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
                 deliver_policy: jetstream::consumer::DeliverPolicy::All,
                 ack_policy: jetstream::consumer::AckPolicy::Explicit,
                 ack_wait: Duration::from_secs(60),
-                max_ack_pending: 64,
+                max_ack_pending: 256,
                 ..Default::default()
             },
         )
@@ -284,6 +285,16 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
             )
         };
 
+        if fuse_res.skipped_duplicate {
+            tracing::debug!(
+                capture_id = %cloud.capture_id,
+                spin_seq = cloud.spin_seq,
+                "skipping already-fused PlacedCloud spin_seq"
+            );
+            let _ = msg.ack().await;
+            continue;
+        }
+
         state.max_fuse_us.fetch_max(fuse_res.fuse_us, Ordering::Relaxed);
 
         // Push live overlay + dirty-chunk-only updates to viewers watching this session.
@@ -319,7 +330,9 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
             );
         }
 
-        let _ = msg.ack().await;
+        // Defer JetStream ack until the background checkpointer persists the dirty chunks
+        // and updated summary.json to disk.
+        state.pending_acks.lock().await.push(msg);
     }
 
     Ok(())
@@ -358,26 +371,44 @@ async fn main() -> Result<()> {
         pipeline,
         data_dir: cli.data_dir.clone(),
         max_fuse_us: Arc::new(AtomicU64::new(0)),
+        pending_acks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
     };
 
     // Background async checkpointer (no .log batch log — compact .pcvc chunk snapshots only).
+    // Acks queued JetStream messages only after their fused chunks are durably written to disk.
     let ckpt_state = state.clone();
     let ckpt_interval = Duration::from_secs(cli.checkpoint_secs.max(1));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(ckpt_interval);
         loop {
             ticker.tick().await;
+            let to_ack = {
+                let mut q = ckpt_state.pending_acks.lock().await;
+                std::mem::take(&mut *q)
+            };
             let tasks = ckpt_state.store.write().unwrap().drain_dirty_checkpoints();
             if tasks.is_empty() {
+                for m in to_ack {
+                    let _ = m.ack().await;
+                }
                 continue;
             }
             let dir = ckpt_state.data_dir.clone();
             match tokio::task::spawn_blocking(move || write_checkpoints_to_disk(&dir, &tasks)).await
             {
                 Ok(Ok(bytes)) => {
-                    tracing::debug!(bytes_written = bytes, "checkpointed dirty voxel chunks");
+                    tracing::debug!(
+                        bytes_written = bytes,
+                        acked = to_ack.len(),
+                        "checkpointed dirty voxel chunks"
+                    );
+                    for m in to_ack {
+                        let _ = m.ack().await;
+                    }
                 }
-                Ok(Err(e)) => tracing::error!("checkpoint write error: {e}"),
+                Ok(Err(e)) => {
+                    tracing::error!("checkpoint write error (leaving {} msgs unacked): {e}", to_ack.len());
+                }
                 Err(e) => tracing::error!("checkpoint join error: {e}"),
             }
         }

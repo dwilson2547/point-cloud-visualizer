@@ -97,10 +97,69 @@ pub fn read_v1_raw(path: &Path, lidar_source: SensorSource) -> Result<V1JournalD
         }
     }
 
+    reorder_lidar_frames(&mut frames);
+
     Ok(V1JournalData {
         imu_offset_us,
         frames,
     })
+}
+
+/// Repair out-of-order VLP-16 packets recorded by the v1 forwarder by sorting each
+/// lidar's packets according to their internal 32-bit microsecond clock (unwrapping
+/// 3600 s hourly rollovers) and mapping them back onto the sorted arrival-time slots.
+fn reorder_lidar_frames(frames: &mut [V1TimedFrame]) {
+    const HOUR_US: i64 = 3_600_000_000;
+    const HALF_HOUR_US: i64 = HOUR_US / 2;
+
+    let mut lidar_indices = Vec::new();
+    let mut wall_slots = Vec::new();
+    let mut keyed: Vec<(i64, usize, Bytes)> = Vec::new();
+
+    // Find a reference sensor timestamp from the first valid VLP-16 packet.
+    let mut prev_unwrapped: Option<i64> = None;
+
+    for (idx, f) in frames.iter().enumerate() {
+        if f.source == SensorSource::Imu || f.payload.len() < 1206 {
+            continue;
+        }
+        let raw_ts = u32::from_le_bytes([
+            f.payload[1200],
+            f.payload[1201],
+            f.payload[1202],
+            f.payload[1203],
+        ]) as i64;
+        let unwrapped = match prev_unwrapped {
+            None => raw_ts,
+            Some(prev) => {
+                let mut cand = (prev / HOUR_US) * HOUR_US + raw_ts;
+                if cand - prev > HALF_HOUR_US {
+                    cand -= HOUR_US;
+                } else if prev - cand > HALF_HOUR_US {
+                    cand += HOUR_US;
+                }
+                cand
+            }
+        };
+        prev_unwrapped = Some(unwrapped);
+        lidar_indices.push(idx);
+        wall_slots.push(f.wall_us);
+        keyed.push((unwrapped, idx, f.payload.clone()));
+    }
+
+    if keyed.len() <= 1 {
+        return;
+    }
+
+    wall_slots.sort_unstable();
+    keyed.sort_by_key(|(ts, orig_idx, _)| (*ts, *orig_idx));
+
+    for ((&dst_idx, &slot_wall), (_, _, payload)) in
+        lidar_indices.iter().zip(wall_slots.iter()).zip(keyed.into_iter())
+    {
+        frames[dst_idx].wall_us = slot_wall;
+        frames[dst_idx].payload = payload;
+    }
 }
 
 /// Merge `a.raw` + `b.raw` by `wall_us` and chunk into `batch_ms` `RawBatch`es.
@@ -164,4 +223,50 @@ pub fn build_batches_from_v1_dir(
     }
 
     Ok((imu_offset, batches))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_vlp16_pkt(ts_us: u32) -> Bytes {
+        let mut buf = vec![0u8; 1206];
+        buf[1200..1204].copy_from_slice(&ts_us.to_le_bytes());
+        Bytes::from(buf)
+    }
+
+    fn pkt_ts(f: &V1TimedFrame) -> u32 {
+        u32::from_le_bytes([
+            f.payload[1200],
+            f.payload[1201],
+            f.payload[1202],
+            f.payload[1203],
+        ])
+    }
+
+    #[test]
+    fn reorders_shuffled_vlp16_packets_across_hourly_rollover() {
+        let mut frames = vec![
+            V1TimedFrame {
+                wall_us: 1000,
+                source: SensorSource::LidarB,
+                payload: fake_vlp16_pkt(3_599_999_000),
+            },
+            V1TimedFrame {
+                wall_us: 2000,
+                source: SensorSource::LidarB,
+                payload: fake_vlp16_pkt(1_000), // rolled over, arrived early
+            },
+            V1TimedFrame {
+                wall_us: 3000,
+                source: SensorSource::LidarB,
+                payload: fake_vlp16_pkt(3_599_999_500), // arrived late
+            },
+        ];
+        reorder_lidar_frames(&mut frames);
+        let ts: Vec<u32> = frames.iter().map(pkt_ts).collect();
+        let walls: Vec<u64> = frames.iter().map(|f| f.wall_us).collect();
+        assert_eq!(ts, vec![3_599_999_000, 3_599_999_500, 1_000]);
+        assert_eq!(walls, vec![1000, 2000, 3000]);
+    }
 }

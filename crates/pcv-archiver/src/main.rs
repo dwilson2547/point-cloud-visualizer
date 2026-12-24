@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::BufWriter;
+use std::io::{BufReader, BufWriter, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use futures_util::StreamExt;
 use pcv_proto::v2::{
     archive_record, capture_meta, ArchiveRecord, CaptureMeta, RawBatch, SensorSource,
 };
-use pcv_proto::write_length_delimited;
+use pcv_proto::{read_raw_frame, write_length_delimited};
 use prost::Message;
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -45,6 +45,7 @@ struct CompleteMarker {
     imu_frames: u64,
     udp_drops_a: u64,
     udp_drops_b: u64,
+    channel_drops: u64,
     pbseq_bytes: u64,
 }
 
@@ -54,6 +55,8 @@ struct CaptureWriter {
     writer: BufWriter<File>,
     last_fsync: Instant,
     seen_seqs: BTreeSet<u64>,
+    seen_start: bool,
+    seen_stop: bool,
     expected_total_batches: Option<u64>,
     final_seq: Option<u64>,
     complete_written: bool,
@@ -62,6 +65,8 @@ struct CaptureWriter {
     imu_frames: u64,
     udp_drops_a: u64,
     udp_drops_b: u64,
+    channel_drops: u64,
+    pending_acks: Vec<jetstream::Message>,
 }
 
 impl CaptureWriter {
@@ -70,50 +75,151 @@ impl CaptureWriter {
         fs::create_dir_all(&dir)
             .with_context(|| format!("creating capture dir {}", dir.display()))?;
         let pbseq_path = dir.join("rig.pbseq");
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
             .open(&pbseq_path)
             .with_context(|| format!("opening {}", pbseq_path.display()))?;
+
+        // Scan existing rig.pbseq to rebuild seen_seqs/counters and truncate any torn tail.
+        let mut seen_seqs = BTreeSet::new();
+        let mut seen_start = false;
+        let mut seen_stop = false;
+        let mut expected_total_batches = None;
+        let mut final_seq = None;
+        let mut lidar_a_frames = 0u64;
+        let mut lidar_b_frames = 0u64;
+        let mut imu_frames = 0u64;
+        let mut udp_drops_a = 0u64;
+        let mut udp_drops_b = 0u64;
+        let mut channel_drops = 0u64;
+
+        let file_len = file.metadata()?.len();
+        let mut valid_end = 0u64;
+        if file_len > 0 {
+            let mut reader = BufReader::with_capacity(256 * 1024, &file);
+            loop {
+                match read_raw_frame(&mut reader) {
+                    Ok(None) => break,
+                    Ok(Some(bytes)) => match ArchiveRecord::decode(bytes.as_slice()) {
+                        Ok(rec) => {
+                            valid_end += 4 + bytes.len() as u64;
+                            match rec.record {
+                                Some(archive_record::Record::Batch(b)) => {
+                                    if seen_seqs.insert(b.batch_seq) {
+                                        for f in &b.frames {
+                                            match SensorSource::try_from(f.source) {
+                                                Ok(SensorSource::LidarA) => lidar_a_frames += 1,
+                                                Ok(SensorSource::LidarB) => lidar_b_frames += 1,
+                                                Ok(SensorSource::Imu) => imu_frames += 1,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(archive_record::Record::Meta(m)) => match m.event {
+                                    Some(capture_meta::Event::Start(_)) => seen_start = true,
+                                    Some(capture_meta::Event::Stop(s)) => {
+                                        seen_stop = true;
+                                        expected_total_batches = Some(s.final_seq + 1);
+                                        final_seq = Some(s.final_seq);
+                                        udp_drops_a = s.udp_drops_a;
+                                        udp_drops_b = s.udp_drops_b;
+                                        channel_drops = s.channel_drops;
+                                    }
+                                    None => {}
+                                },
+                                None => {}
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                capture_id = %capture_id,
+                                valid_end,
+                                file_len,
+                                "truncating corrupt protobuf tail in rig.pbseq: {e}"
+                            );
+                            break;
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(
+                            capture_id = %capture_id,
+                            valid_end,
+                            file_len,
+                            "truncating torn tail in rig.pbseq: {e}"
+                        );
+                        break;
+                    }
+                }
+            }
+            if valid_end < file_len {
+                file.set_len(valid_end)?;
+                file.sync_data()?;
+            }
+            file.seek(SeekFrom::Start(valid_end))?;
+            tracing::info!(
+                capture_id = %capture_id,
+                recovered_batches = seen_seqs.len(),
+                valid_end,
+                "recovered existing rig.pbseq state on open"
+            );
+        }
+
+        let complete_written = dir.join("COMPLETE.json").exists();
+
         Ok(Self {
             capture_id: capture_id.to_string(),
             dir,
             writer: BufWriter::with_capacity(256 * 1024, file),
             last_fsync: Instant::now(),
-            seen_seqs: BTreeSet::new(),
-            expected_total_batches: None,
-            final_seq: None,
-            complete_written: false,
-            lidar_a_frames: 0,
-            lidar_b_frames: 0,
-            imu_frames: 0,
-            udp_drops_a: 0,
-            udp_drops_b: 0,
+            seen_seqs,
+            seen_start,
+            seen_stop,
+            expected_total_batches,
+            final_seq,
+            complete_written,
+            lidar_a_frames,
+            lidar_b_frames,
+            imu_frames,
+            udp_drops_a,
+            udp_drops_b,
+            channel_drops,
+            pending_acks: Vec::new(),
         })
     }
 
-    fn append_record(&mut self, rec: &ArchiveRecord, fsync_interval: Duration) -> Result<()> {
+    fn append_record(
+        &mut self,
+        rec: &ArchiveRecord,
+        fsync_interval: Duration,
+        msg: Option<jetstream::Message>,
+    ) -> Result<Vec<jetstream::Message>> {
         write_length_delimited(&mut self.writer, rec)?;
-        if self.last_fsync.elapsed() >= fsync_interval {
-            self.flush_and_sync()?;
+        if let Some(m) = msg {
+            self.pending_acks.push(m);
         }
-        Ok(())
+        if self.last_fsync.elapsed() >= fsync_interval {
+            return self.flush_and_sync();
+        }
+        Ok(Vec::new())
     }
 
-    fn flush_and_sync(&mut self) -> Result<()> {
+    fn flush_and_sync(&mut self) -> Result<Vec<jetstream::Message>> {
         use std::io::Write;
         self.writer.flush()?;
         self.writer.get_ref().sync_data()?;
         self.last_fsync = Instant::now();
-        Ok(())
+        Ok(std::mem::take(&mut self.pending_acks))
     }
 
-    fn maybe_finalize(&mut self) -> Result<()> {
+    fn maybe_finalize(&mut self) -> Result<Vec<jetstream::Message>> {
         if self.complete_written {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some(expected) = self.expected_total_batches else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let contiguous = if expected == 0 {
             true
@@ -123,10 +229,10 @@ impl CaptureWriter {
                 && self.seen_seqs.last().copied() == Some(expected - 1)
         };
         if !contiguous {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
-        self.flush_and_sync()?;
+        let acks = self.flush_and_sync()?;
         let pbseq_bytes = fs::metadata(self.dir.join("rig.pbseq"))
             .map(|m| m.len())
             .unwrap_or(0);
@@ -142,6 +248,7 @@ impl CaptureWriter {
             imu_frames: self.imu_frames,
             udp_drops_a: self.udp_drops_a,
             udp_drops_b: self.udp_drops_b,
+            channel_drops: self.channel_drops,
             pbseq_bytes,
         };
         let marker_path = self.dir.join("COMPLETE.json");
@@ -155,10 +262,11 @@ impl CaptureWriter {
             lidar_a = self.lidar_a_frames,
             lidar_b = self.lidar_b_frames,
             imu = self.imu_frames,
+            channel_drops = self.channel_drops,
             pbseq_bytes,
             "capture verified contiguous and COMPLETE.json written"
         );
-        Ok(())
+        Ok(acks)
     }
 }
 
@@ -177,33 +285,70 @@ impl ArchiverState {
         Ok(self.captures.get_mut(capture_id).unwrap())
     }
 
-    fn handle_meta(&mut self, meta: CaptureMeta) -> Result<()> {
+    fn handle_meta(
+        &mut self,
+        meta: CaptureMeta,
+        msg: Option<jetstream::Message>,
+    ) -> Result<Vec<jetstream::Message>> {
         let capture_id = meta.capture_id.clone();
         let fsync_interval = self.fsync_interval;
         let w = self.get_or_open(&capture_id)?;
+
+        // Deduplicate Start/Stop metadata across archiver restarts.
+        match &meta.event {
+            Some(capture_meta::Event::Start(_)) => {
+                if w.seen_start {
+                    tracing::debug!(capture_id = %capture_id, "skipping duplicate CaptureStart");
+                    return Ok(msg.into_iter().collect());
+                }
+                w.seen_start = true;
+            }
+            Some(capture_meta::Event::Stop(_)) => {
+                if w.seen_stop {
+                    tracing::debug!(capture_id = %capture_id, "skipping duplicate CaptureStop");
+                    let mut acks = w.maybe_finalize()?;
+                    if let Some(m) = msg {
+                        acks.push(m);
+                    }
+                    return Ok(acks);
+                }
+                w.seen_stop = true;
+            }
+            None => {}
+        }
+
         let rec = ArchiveRecord {
             record: Some(archive_record::Record::Meta(meta.clone())),
         };
-        w.append_record(&rec, fsync_interval)?;
+        let mut acks = w.append_record(&rec, fsync_interval, msg)?;
         if let Some(capture_meta::Event::Stop(stop)) = meta.event {
             w.expected_total_batches = Some(stop.final_seq + 1);
             w.final_seq = Some(stop.final_seq);
             w.udp_drops_a = stop.udp_drops_a;
             w.udp_drops_b = stop.udp_drops_b;
-            w.flush_and_sync()?;
-            w.maybe_finalize()?;
+            w.channel_drops = stop.channel_drops;
+            acks.extend(w.flush_and_sync()?);
+            acks.extend(w.maybe_finalize()?);
         }
-        Ok(())
+        Ok(acks)
     }
 
-    fn handle_batch(&mut self, batch: RawBatch) -> Result<()> {
+    fn handle_batch(
+        &mut self,
+        batch: RawBatch,
+        msg: Option<jetstream::Message>,
+    ) -> Result<Vec<jetstream::Message>> {
         let capture_id = batch.capture_id.clone();
         let seq = batch.batch_seq;
         let fsync_interval = self.fsync_interval;
         let w = self.get_or_open(&capture_id)?;
         if !w.seen_seqs.insert(seq) {
             tracing::debug!(capture_id = %capture_id, seq, "skipping duplicate batch seq");
-            return Ok(());
+            let mut acks = w.maybe_finalize()?;
+            if let Some(m) = msg {
+                acks.push(m);
+            }
+            return Ok(acks);
         }
         for f in &batch.frames {
             match SensorSource::try_from(f.source) {
@@ -217,9 +362,19 @@ impl ArchiverState {
         let rec = ArchiveRecord {
             record: Some(archive_record::Record::Batch(batch)),
         };
-        w.append_record(&rec, fsync_interval)?;
-        w.maybe_finalize()?;
-        Ok(())
+        let mut acks = w.append_record(&rec, fsync_interval, msg)?;
+        acks.extend(w.maybe_finalize()?);
+        Ok(acks)
+    }
+
+    fn flush_due(&mut self) -> Result<Vec<jetstream::Message>> {
+        let mut acks = Vec::new();
+        for w in self.captures.values_mut() {
+            if !w.pending_acks.is_empty() && w.last_fsync.elapsed() >= self.fsync_interval {
+                acks.extend(w.flush_and_sync()?);
+            }
+        }
+        Ok(acks)
     }
 }
 
@@ -306,11 +461,13 @@ async fn main() -> Result<()> {
                 Ok(meta) => {
                     let res = {
                         let mut st = state_meta.lock().await;
-                        st.handle_meta(meta)
+                        st.handle_meta(meta, Some(msg))
                     };
                     match res {
-                        Ok(()) => {
-                            let _ = msg.ack().await;
+                        Ok(acks) => {
+                            for m in acks {
+                                let _ = m.ack().await;
+                            }
                         }
                         Err(e) => tracing::error!("failed archiving meta: {e}"),
                     }
@@ -331,11 +488,13 @@ async fn main() -> Result<()> {
                 Ok(batch) => {
                     let res = {
                         let mut st = state_raw.lock().await;
-                        st.handle_batch(batch)
+                        st.handle_batch(batch, Some(msg))
                     };
                     match res {
-                        Ok(()) => {
-                            let _ = msg.ack().await;
+                        Ok(acks) => {
+                            for m in acks {
+                                let _ = m.ack().await;
+                            }
                         }
                         Err(e) => tracing::error!("failed archiving batch: {e}"),
                     }
@@ -348,6 +507,29 @@ async fn main() -> Result<()> {
         }
     });
 
+    // Periodic fsync + ack task so buffered batches are durably flushed and acked
+    // even if incoming traffic pauses.
+    let state_flush = state.clone();
+    let flush_period = Duration::from_millis((cli.fsync_ms / 2).max(50));
+    let flush_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(flush_period);
+        loop {
+            ticker.tick().await;
+            let res = {
+                let mut st = state_flush.lock().await;
+                st.flush_due()
+            };
+            match res {
+                Ok(acks) => {
+                    for m in acks {
+                        let _ = m.ack().await;
+                    }
+                }
+                Err(e) => tracing::error!("periodic archiver fsync failed: {e}"),
+            }
+        }
+    });
+
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
         _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT received; shutting down"),
@@ -356,11 +538,128 @@ async fn main() -> Result<()> {
 
     meta_task.abort();
     raw_task.abort();
+    flush_task.abort();
 
-    let mut st = state.lock().await;
-    for w in st.captures.values_mut() {
-        let _ = w.flush_and_sync();
+    let mut final_acks = Vec::new();
+    {
+        let mut st = state.lock().await;
+        for w in st.captures.values_mut() {
+            if let Ok(acks) = w.flush_and_sync() {
+                final_acks.extend(acks);
+            }
+        }
+    }
+    for m in final_acks {
+        let _ = m.ack().await;
     }
     tracing::info!("pcv-archiver exited cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use pcv_proto::v2::{CaptureStart, CaptureStop, RawFrame};
+
+    fn make_batch(capture_id: &str, seq: u64) -> RawBatch {
+        RawBatch {
+            capture_id: capture_id.into(),
+            batch_seq: seq,
+            wall_start_us: 1000 * seq,
+            frames: vec![RawFrame {
+                source: SensorSource::LidarA as i32,
+                rx_offset_us: 0,
+                payload: Bytes::from(vec![0xAB; 1206]),
+            }],
+        }
+    }
+
+    #[test]
+    fn restart_rebuilds_seen_seqs_truncates_torn_tail_and_rejects_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cid = "walk-restart-test";
+
+        // First run: archive Start + batches 0, 1, 2 and flush.
+        {
+            let mut st = ArchiverState {
+                recordings_dir: tmp.path().to_path_buf(),
+                fsync_interval: Duration::from_secs(60),
+                captures: HashMap::new(),
+            };
+            st.handle_meta(
+                CaptureMeta {
+                    capture_id: cid.into(),
+                    event: Some(capture_meta::Event::Start(CaptureStart {
+                        wall_start_us: 100,
+                        rig_id: "rig01".into(),
+                        calibration_profile: "plain".into(),
+                        extrinsics_json: Bytes::from_static(b"{}"),
+                    })),
+                },
+                None,
+            )
+            .unwrap();
+            for seq in 0..3 {
+                st.handle_batch(make_batch(cid, seq), None).unwrap();
+            }
+            st.captures.get_mut(cid).unwrap().flush_and_sync().unwrap();
+        }
+
+        // Append 17 garbage bytes to simulate a torn write on crash.
+        let pbseq = tmp.path().join(cid).join("rig.pbseq");
+        {
+            use std::io::Write;
+            let mut f = OpenOptions::new().append(true).open(&pbseq).unwrap();
+            f.write_all(&[0xFF; 17]).unwrap();
+        }
+
+        // Second run (after restart): replay batches 0..3 (duplicates!) + new batch 3 + Stop.
+        {
+            let mut st = ArchiverState {
+                recordings_dir: tmp.path().to_path_buf(),
+                fsync_interval: Duration::from_secs(60),
+                captures: HashMap::new(),
+            };
+            for seq in 0..4 {
+                st.handle_batch(make_batch(cid, seq), None).unwrap();
+            }
+            st.handle_meta(
+                CaptureMeta {
+                    capture_id: cid.into(),
+                    event: Some(capture_meta::Event::Stop(CaptureStop {
+                        wall_stop_us: 5000,
+                        final_seq: 3,
+                        udp_drops_a: 1,
+                        udp_drops_b: 2,
+                        channel_drops: 3,
+                    })),
+                },
+                None,
+            )
+            .unwrap();
+        }
+
+        // Verify rig.pbseq has EXACTLY 4 unique batches (not 7!) and no torn tail.
+        let f = File::open(&pbseq).unwrap();
+        let mut r = BufReader::new(f);
+        let mut batch_seqs = Vec::new();
+        while let Some(bytes) = read_raw_frame(&mut r).unwrap() {
+            let rec = ArchiveRecord::decode(bytes.as_slice()).unwrap();
+            if let Some(archive_record::Record::Batch(b)) = rec.record {
+                batch_seqs.push(b.batch_seq);
+            }
+        }
+        assert_eq!(batch_seqs, vec![0, 1, 2, 3]);
+
+        // Verify COMPLETE.json exists and reports channel_drops + accurate lidar_a_frames.
+        let marker: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(tmp.path().join(cid).join("COMPLETE.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker["verified_contiguous"], true);
+        assert_eq!(marker["total_batches"], 4);
+        assert_eq!(marker["lidar_a_frames"], 4);
+        assert_eq!(marker["channel_drops"], 3);
+    }
 }

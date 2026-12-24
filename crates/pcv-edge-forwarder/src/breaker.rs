@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use pcv_spool::{DiskSpool, SpoolEntry, SpoolError};
+use pcv_spool::{DiskSpool, SpoolEntry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakerState {
@@ -26,6 +26,7 @@ pub struct BreakerStats {
     pub spooled_entries: u64,
     pub retry_attempts: u64,
     pub trips_to_open: u64,
+    pub dropped_no_spool: u64,
 }
 
 /// Abstract publish target so the breaker can be tested deterministically
@@ -51,19 +52,20 @@ pub trait AckPublisher {
 pub struct ReliablePublisher {
     cfg: BreakerConfig,
     state: BreakerState,
-    spool: DiskSpool,
+    spool: Option<DiskSpool>,
     recent_outcomes: VecDeque<bool>, // true = success, false = failure
     opened_at: Instant,
     pub stats: BreakerStats,
 }
 
 impl ReliablePublisher {
-    pub fn new(cfg: BreakerConfig, spool: DiskSpool) -> Self {
-        let initial_state = if spool.is_empty() {
-            BreakerState::Closed
-        } else {
-            // Unacked entries from a prior run: drain oldest-first before live publishes.
-            BreakerState::HalfOpen
+    pub fn new(cfg: BreakerConfig, spool: Option<DiskSpool>) -> Self {
+        let initial_state = match &spool {
+            Some(sp) if !sp.is_empty() => {
+                // Unacked entries from a prior run: drain oldest-first before live publishes.
+                BreakerState::HalfOpen
+            }
+            _ => BreakerState::Closed,
         };
         let cap = cfg.fail_window.max(1);
         Self {
@@ -76,39 +78,69 @@ impl ReliablePublisher {
         }
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> BreakerState {
         self.state
     }
 
-    pub fn spool_is_empty(&self) -> bool {
-        self.spool.is_empty()
+    #[cfg(test)]
+    pub fn has_spool(&self) -> bool {
+        self.spool.is_some()
     }
 
-    pub fn flush_spool(&mut self) -> Result<(), SpoolError> {
-        self.spool.flush()
+    pub fn spool_is_empty(&self) -> bool {
+        self.spool.as_ref().map_or(true, |sp| sp.is_empty())
+    }
+
+    pub fn flush_spool(&mut self) {
+        if let Some(sp) = self.spool.as_mut() {
+            if let Err(e) = sp.flush() {
+                tracing::error!("SSD spool flush error — degrading to live-only mode: {e}");
+                self.spool = None;
+                self.state = BreakerState::Closed;
+            }
+        }
+    }
+
+    fn spool_push_or_degrade(&mut self, entry: SpoolEntry) {
+        let Some(sp) = self.spool.as_mut() else {
+            self.stats.dropped_no_spool += 1;
+            tracing::warn!(
+                msg_id = %entry.msg_id,
+                dropped = self.stats.dropped_no_spool,
+                "live-only degraded mode (no SSD spool): dropping unpublishable batch"
+            );
+            return;
+        };
+        match sp.push(entry) {
+            Ok(_) => {
+                self.stats.spooled_entries += 1;
+            }
+            Err(e) => {
+                tracing::error!("SSD spool write error — degrading to live-only mode: {e}");
+                self.spool = None;
+                self.state = BreakerState::Closed;
+                self.stats.dropped_no_spool += 1;
+            }
+        }
     }
 
     /// Submit a new live entry in strict FIFO order.
-    pub async fn submit<P: AckPublisher>(
-        &mut self,
-        publisher: &P,
-        entry: SpoolEntry,
-    ) -> Result<(), SpoolError> {
+    pub async fn submit<P: AckPublisher>(&mut self, publisher: &P, entry: SpoolEntry) {
         // Never bypass non-empty spool — preserve strict FIFO!
-        if self.state != BreakerState::Closed || !self.spool.is_empty() {
-            self.spool.push(entry)?;
-            self.stats.spooled_entries += 1;
-            return Ok(());
+        if self.spool.is_some() && (self.state != BreakerState::Closed || !self.spool_is_empty()) {
+            self.spool_push_or_degrade(entry);
+            return;
         }
 
-        // CLOSED state: attempt live publish with up to `max_retries` attempts.
+        // CLOSED state (or degraded live-only mode): attempt live publish with retries.
         let attempts = self.cfg.max_retries.max(1);
         for attempt in 1..=attempts {
             match publisher.publish_with_ack(&entry).await {
                 Ok(()) => {
                     self.record_outcome(true);
                     self.stats.published_live += 1;
-                    return Ok(());
+                    return;
                 }
                 Err(err) => {
                     if attempt < attempts {
@@ -130,36 +162,40 @@ impl ReliablePublisher {
             }
         }
 
-        // All retries exhausted: spool the entry and update breaker state.
+        // All retries exhausted: spool the entry (or count drop if no spool) and update breaker state.
         self.record_outcome(false);
-        self.spool.push(entry)?;
-        self.stats.spooled_entries += 1;
+        self.spool_push_or_degrade(entry);
 
-        if self.failure_count() >= self.cfg.open_failures {
-            self.trip_open();
-        } else {
-            // Even before the failure window reaches `open_failures`, we have an
-            // entry in the spool so we must drain oldest-first (`HalfOpen`) before
-            // sending any newer live batch.
-            self.state = BreakerState::HalfOpen;
+        if self.spool.is_some() {
+            if self.failure_count() >= self.cfg.open_failures {
+                self.trip_open();
+            } else {
+                // Even before the failure window reaches `open_failures`, we have an
+                // entry in the spool so we must drain oldest-first (`HalfOpen`) before
+                // sending any newer live batch.
+                self.state = BreakerState::HalfOpen;
+            }
         }
-        Ok(())
     }
 
-    /// Drive spool drain / half-open probing. Call regularly from the event loop.
-    /// Drains up to `max_batch` entries per tick so the event loop stays responsive.
-    pub async fn tick_drain<P: AckPublisher>(
-        &mut self,
-        publisher: &P,
-        max_batch: usize,
-    ) -> Result<usize, SpoolError> {
-        self.spool.flush_if_due()?;
+    /// Drive spool drain / half-open probing. Call regularly from the publisher task.
+    /// Drains up to `max_batch` entries per tick.
+    pub async fn tick_drain<P: AckPublisher>(&mut self, publisher: &P, max_batch: usize) -> usize {
+        let Some(sp) = self.spool.as_mut() else {
+            return 0;
+        };
+        if let Err(e) = sp.flush_if_due() {
+            tracing::error!("SSD spool flush_if_due error — degrading to live-only mode: {e}");
+            self.spool = None;
+            self.state = BreakerState::Closed;
+            return 0;
+        }
 
         match self.state {
-            BreakerState::Closed => return Ok(0),
+            BreakerState::Closed => return 0,
             BreakerState::Open => {
                 if self.opened_at.elapsed() < self.cfg.probe_interval {
-                    return Ok(0);
+                    return 0;
                 }
                 self.state = BreakerState::HalfOpen;
                 tracing::info!("circuit breaker OPEN -> HALF_OPEN (probing)");
@@ -169,17 +205,39 @@ impl ReliablePublisher {
 
         let mut drained = 0usize;
         while drained < max_batch {
-            let Some(oldest) = self.spool.peek_oldest()?.cloned() else {
-                // Spool is 100% empty — safe to close breaker!
-                self.state = BreakerState::Closed;
-                self.recent_outcomes.clear();
-                tracing::info!("spool empty — circuit breaker HALF_OPEN -> CLOSED");
-                break;
+            let peek_res = match self.spool.as_mut() {
+                Some(sp) => sp.peek_oldest().map(|opt| opt.cloned()),
+                None => break,
+            };
+            let oldest = match peek_res {
+                Ok(Some(e)) => e,
+                Ok(None) => {
+                    // Spool is 100% empty — safe to close breaker!
+                    self.state = BreakerState::Closed;
+                    self.recent_outcomes.clear();
+                    tracing::info!("spool empty — circuit breaker HALF_OPEN -> CLOSED");
+                    break;
+                }
+                Err(e) => {
+                    tracing::error!("SSD spool read error — degrading to live-only mode: {e}");
+                    self.spool = None;
+                    self.state = BreakerState::Closed;
+                    break;
+                }
             };
 
             match publisher.publish_with_ack(&oldest).await {
                 Ok(()) => {
-                    self.spool.ack_oldest()?;
+                    if let Some(sp) = self.spool.as_mut() {
+                        if let Err(e) = sp.ack_oldest() {
+                            tracing::error!(
+                                "SSD spool ack error — degrading to live-only mode: {e}"
+                            );
+                            self.spool = None;
+                            self.state = BreakerState::Closed;
+                            break;
+                        }
+                    }
                     self.record_outcome(true);
                     self.stats.published_from_spool += 1;
                     drained += 1;
@@ -197,13 +255,13 @@ impl ReliablePublisher {
         }
 
         // Check if we drained the very last item on this tick
-        if self.state == BreakerState::HalfOpen && self.spool.is_empty() {
+        if self.state == BreakerState::HalfOpen && self.spool_is_empty() {
             self.state = BreakerState::Closed;
             self.recent_outcomes.clear();
             tracing::info!("spool empty — circuit breaker HALF_OPEN -> CLOSED");
         }
 
-        Ok(drained)
+        drained
     }
 
     fn record_outcome(&mut self, ok: bool) {
@@ -293,21 +351,21 @@ mod tests {
                 open_failures: 1,
                 probe_interval: Duration::from_millis(20),
             },
-            spool,
+            Some(spool),
         );
 
         let mock = MockPublisher::new(true);
 
         // 0..3 publish live while healthy
         for seq in 0..3 {
-            rp.submit(&mock, entry(seq)).await.unwrap();
+            rp.submit(&mock, entry(seq)).await;
         }
         assert_eq!(rp.state(), BreakerState::Closed);
 
         // Outage starts: 3..8 must spool and trip breaker to OPEN
         mock.healthy.store(false, Ordering::SeqCst);
         for seq in 3..8 {
-            rp.submit(&mock, entry(seq)).await.unwrap();
+            rp.submit(&mock, entry(seq)).await;
         }
         assert_eq!(rp.state(), BreakerState::Open);
         assert!(!rp.spool_is_empty());
@@ -316,22 +374,54 @@ mod tests {
         mock.healthy.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(25)).await;
         // Drain 2 items -> still HALF_OPEN because spool not empty
-        assert_eq!(rp.tick_drain(&mock, 2).await.unwrap(), 2);
+        assert_eq!(rp.tick_drain(&mock, 2).await, 2);
         assert_eq!(rp.state(), BreakerState::HalfOpen);
 
         // Live #8 arrives mid-drain: MUST go to spool tail, NOT jump ahead of #5..7!
-        rp.submit(&mock, entry(8)).await.unwrap();
+        rp.submit(&mock, entry(8)).await;
 
         // Finish draining -> breaker closes automatically
-        rp.tick_drain(&mock, 100).await.unwrap();
+        rp.tick_drain(&mock, 100).await;
         assert_eq!(rp.state(), BreakerState::Closed);
         assert!(rp.spool_is_empty());
 
         // Live #9 goes directly again
-        rp.submit(&mock, entry(9)).await.unwrap();
+        rp.submit(&mock, entry(9)).await;
 
         let got = mock.received.lock().unwrap().clone();
         let expected: Vec<String> = (0..10).map(|s| format!("c1:batch:{s}")).collect();
         assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn streams_live_without_spool_and_recovers_after_outage() {
+        let mut rp = ReliablePublisher::new(
+            BreakerConfig {
+                max_retries: 1,
+                fail_window: 5,
+                open_failures: 1,
+                probe_interval: Duration::from_millis(10),
+            },
+            None,
+        );
+        assert!(!rp.has_spool());
+
+        let mock = MockPublisher::new(true);
+        rp.submit(&mock, entry(0)).await;
+        assert_eq!(rp.stats.published_live, 1);
+
+        // Outage drops without crashing
+        mock.healthy.store(false, Ordering::SeqCst);
+        rp.submit(&mock, entry(1)).await;
+        assert_eq!(rp.stats.dropped_no_spool, 1);
+
+        // Recovery resumes live streaming immediately
+        mock.healthy.store(true, Ordering::SeqCst);
+        rp.submit(&mock, entry(2)).await;
+        assert_eq!(rp.stats.published_live, 2);
+        assert_eq!(
+            mock.received.lock().unwrap().clone(),
+            vec!["c1:batch:0", "c1:batch:2"]
+        );
     }
 }

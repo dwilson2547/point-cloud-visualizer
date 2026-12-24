@@ -88,13 +88,23 @@ async fn main() -> Result<()> {
     );
 
     // 1. Open buffered disk spool first (even if NATS is down at startup).
-    let spool = DiskSpool::open(SpoolConfig {
+    // If the SSD is absent or unwritable, degrade to live-only streaming rather than aborting.
+    let spool = match DiskSpool::open(SpoolConfig {
         dir: cfg.spool_dir.clone(),
         ram_buf_bytes: cfg.spool_ram_buf_mb * 1024 * 1024,
         flush_pct: cfg.spool_flush_pct,
         flush_interval: Duration::from_millis(cfg.spool_flush_ms),
         segment_max_bytes: 32 * 1024 * 1024,
-    })?;
+    }) {
+        Ok(sp) => Some(sp),
+        Err(e) => {
+            tracing::error!(
+                spool_dir = %cfg.spool_dir.display(),
+                "SSD spool unavailable — running in DEGRADED live-only mode: {e}"
+            );
+            None
+        }
+    };
 
     // 2. Connect to NATS (with retry-friendly options so startup doesn't die if server is down).
     let nats_opts = async_nats::ConnectOptions::new()
@@ -116,6 +126,38 @@ async fn main() -> Result<()> {
         },
         spool,
     );
+
+    // Spawn a dedicated publisher/spool-drain task so slow NATS acks or SSD fsyncs
+    // never stall the sensor frame_rx ingestion loop.
+    let (pub_tx, mut pub_rx) = mpsc::channel::<SpoolEntry>(256);
+    let pub_task = tokio::spawn(async move {
+        let mut drain_tick = tokio::time::interval(Duration::from_millis(50));
+        drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                maybe_entry = pub_rx.recv() => {
+                    match maybe_entry {
+                        Some(entry) => reliable.submit(&publisher, entry).await,
+                        None => break,
+                    }
+                }
+                _ = drain_tick.tick() => {
+                    reliable.tick_drain(&publisher, 16).await;
+                }
+            }
+        }
+        // Give up to 5 seconds to drain any remaining spooled messages before exiting.
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while !reliable.spool_is_empty() && Instant::now() < drain_deadline {
+            reliable.tick_drain(&publisher, 64).await;
+            if !reliable.spool_is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        reliable.flush_spool();
+        let spool_empty = reliable.spool_is_empty();
+        (reliable.stats, spool_empty)
+    });
 
     // 3. Bind sensor sockets (dual UDP + IMU TCP listener).
     let t0 = Instant::now();
@@ -184,26 +226,21 @@ async fn main() -> Result<()> {
             extrinsics_json: Bytes::from_static(b"{}"),
         })),
     };
-    reliable
-        .submit(
-            &publisher,
-            SpoolEntry {
-                subject: meta_subj.clone(),
-                msg_id: meta_msg_id(&capture_id, "start"),
-                payload: Bytes::from(start_meta.encode_to_vec()),
-            },
-        )
-        .await?;
+    let _ = pub_tx
+        .send(SpoolEntry {
+            subject: meta_subj.clone(),
+            msg_id: meta_msg_id(&capture_id, "start"),
+            payload: Bytes::from(start_meta.encode_to_vec()),
+        })
+        .await;
 
-    // 6. Main batching + circuit-breaker loop.
+    // 6. Main batching loop (never blocks on NATS or SSD).
     let mut seq: u64 = 0;
     let mut batch_frames: Vec<RawFrame> = Vec::with_capacity(256);
     let mut batch_start_mono_us: Option<u64> = None;
     let mut batch_bytes: usize = 0;
     let mut batch_tick = tokio::time::interval(Duration::from_millis(cfg.batch_ms));
     batch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut drain_tick = tokio::time::interval(Duration::from_millis(50));
-    drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut stats_tick = tokio::time::interval(Duration::from_secs(5));
 
     let stop_at = cli.duration_secs.map(|s| Instant::now() + Duration::from_secs(s));
@@ -236,43 +273,37 @@ async fn main() -> Result<()> {
                 });
                 if batch_bytes >= cfg.batch_max_bytes {
                     flush_batch(
-                        &mut reliable,
-                        &publisher,
+                        &pub_tx,
+                        &counters,
                         &capture_id,
                         &batch_subj,
                         &mut seq,
                         &mut batch_frames,
                         &mut batch_start_mono_us,
                         &mut batch_bytes,
-                    ).await?;
+                    );
                 }
             }
             _ = batch_tick.tick() => {
                 if !batch_frames.is_empty() {
                     flush_batch(
-                        &mut reliable,
-                        &publisher,
+                        &pub_tx,
+                        &counters,
                         &capture_id,
                         &batch_subj,
                         &mut seq,
                         &mut batch_frames,
                         &mut batch_start_mono_us,
                         &mut batch_bytes,
-                    ).await?;
+                    );
                 }
-            }
-            _ = drain_tick.tick() => {
-                reliable.tick_drain(&publisher, 16).await?;
             }
             _ = stats_tick.tick() => {
                 let udp_drops_a = read_proc_udp_drops(&[port_a]).saturating_sub(initial_drops_a);
                 let udp_drops_b = read_proc_udp_drops(&[port_b]).saturating_sub(initial_drops_b);
                 tracing::info!(
                     seq,
-                    state = ?reliable.state(),
-                    live = reliable.stats.published_live,
-                    from_spool = reliable.stats.published_from_spool,
-                    spooled = reliable.stats.spooled_entries,
+                    pub_q_cap = pub_tx.capacity(),
                     a_pkts = counters.lidar_a_pkts.load(Ordering::Relaxed),
                     b_pkts = counters.lidar_b_pkts.load(Ordering::Relaxed),
                     imu = counters.imu_records.load(Ordering::Relaxed),
@@ -297,35 +328,34 @@ async fn main() -> Result<()> {
         });
         if batch_bytes >= cfg.batch_max_bytes {
             flush_batch(
-                &mut reliable,
-                &publisher,
+                &pub_tx,
+                &counters,
                 &capture_id,
                 &batch_subj,
                 &mut seq,
                 &mut batch_frames,
                 &mut batch_start_mono_us,
                 &mut batch_bytes,
-            )
-            .await?;
+            );
         }
     }
     if !batch_frames.is_empty() {
         flush_batch(
-            &mut reliable,
-            &publisher,
+            &pub_tx,
+            &counters,
             &capture_id,
             &batch_subj,
             &mut seq,
             &mut batch_frames,
             &mut batch_start_mono_us,
             &mut batch_bytes,
-        )
-        .await?;
+        );
     }
 
     let final_seq = seq.saturating_sub(1);
     let udp_drops_a = read_proc_udp_drops(&[port_a]).saturating_sub(initial_drops_a);
     let udp_drops_b = read_proc_udp_drops(&[port_b]).saturating_sub(initial_drops_b);
+    let channel_drops = counters.channel_drops.load(Ordering::Relaxed);
     let stop_meta = CaptureMeta {
         capture_id: capture_id.clone(),
         event: Some(capture_meta::Event::Stop(CaptureStop {
@@ -333,57 +363,52 @@ async fn main() -> Result<()> {
             final_seq,
             udp_drops_a,
             udp_drops_b,
+            channel_drops,
         })),
     };
-    reliable
-        .submit(
-            &publisher,
-            SpoolEntry {
-                subject: meta_subj,
-                msg_id: meta_msg_id(&capture_id, "stop"),
-                payload: Bytes::from(stop_meta.encode_to_vec()),
-            },
-        )
-        .await?;
+    let _ = pub_tx
+        .send(SpoolEntry {
+            subject: meta_subj,
+            msg_id: meta_msg_id(&capture_id, "stop"),
+            payload: Bytes::from(stop_meta.encode_to_vec()),
+        })
+        .await;
 
-    // Give up to 5 seconds to drain any remaining spooled messages before exiting.
-    let drain_deadline = Instant::now() + Duration::from_secs(5);
-    while !reliable.spool_is_empty() && Instant::now() < drain_deadline {
-        reliable.tick_drain(&publisher, 64).await?;
-        if !reliable.spool_is_empty() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    reliable.flush_spool()?;
+    // Close publisher channel and wait for publisher task to flush/drain.
+    drop(pub_tx);
+    let (pub_stats, spool_empty) = pub_task.await?;
 
     tracing::info!(
         capture_id = %capture_id,
         total_batches = seq,
-        live = reliable.stats.published_live,
-        from_spool = reliable.stats.published_from_spool,
-        spooled = reliable.stats.spooled_entries,
-        spool_empty = reliable.spool_is_empty(),
+        live = pub_stats.published_live,
+        from_spool = pub_stats.published_from_spool,
+        spooled = pub_stats.spooled_entries,
+        dropped_no_spool = pub_stats.dropped_no_spool,
+        spool_empty,
         udp_drops_a,
         udp_drops_b,
+        channel_drops,
         "pcv-edge-forwarder exited cleanly"
     );
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn flush_batch(
-    reliable: &mut ReliablePublisher,
-    publisher: &NatsJetStreamPublisher,
+fn flush_batch(
+    pub_tx: &mpsc::Sender<SpoolEntry>,
+    counters: &SensorCounters,
     capture_id: &str,
     batch_subj: &str,
     seq: &mut u64,
     batch_frames: &mut Vec<RawFrame>,
     batch_start_mono_us: &mut Option<u64>,
     batch_bytes: &mut usize,
-) -> Result<()> {
+) {
     let cur_seq = *seq;
     *seq += 1;
     let frames = std::mem::take(batch_frames);
+    let frame_count = frames.len() as u64;
     let wall_start_us = batch_start_mono_us.take().unwrap_or(0);
     *batch_bytes = 0;
 
@@ -399,6 +424,14 @@ async fn flush_batch(
         msg_id: batch_msg_id(capture_id, cur_seq),
         payload: Bytes::from(batch.encode_to_vec()),
     };
-    reliable.submit(publisher, entry).await?;
-    Ok(())
+    if pub_tx.try_send(entry).is_err() {
+        counters
+            .channel_drops
+            .fetch_add(frame_count, Ordering::Relaxed);
+        tracing::warn!(
+            seq = cur_seq,
+            frames = frame_count,
+            "publisher queue full; dropped batch frames"
+        );
+    }
 }

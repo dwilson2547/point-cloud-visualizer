@@ -355,6 +355,7 @@ pub struct FuseResult {
     pub touched_keys: Vec<ChunkKey>,
     pub accepted_points: usize,
     pub fuse_us: u64,
+    pub skipped_duplicate: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -437,6 +438,21 @@ impl VoxelStore {
             .entry(session_id.to_string())
             .or_insert_with(|| SessionData::new(session_id.to_string()));
 
+        // Idempotency guard: if a restarted mapper replays PlacedClouds past NATS's
+        // duplicate window, never fuse the same spin_seq twice.
+        if session
+            .summary
+            .last_pose_sequence
+            .is_some_and(|last| spin_seq <= last)
+        {
+            return FuseResult {
+                touched_keys: Vec::new(),
+                accepted_points: 0,
+                fuse_us: t0.elapsed().as_micros() as u64,
+                skipped_duplicate: true,
+            };
+        }
+
         let inv_chunk = 1.0 / self.chunk_size_m;
         let inv_voxel = 1.0 / self.ladder.fuse_voxel_m;
         let voxels_per_axis = (self.chunk_size_m / self.ladder.fuse_voxel_m).round() as i32;
@@ -504,6 +520,7 @@ impl VoxelStore {
             touched_keys: touched_set.into_iter().collect(),
             accepted_points: accepted,
             fuse_us,
+            skipped_duplicate: false,
         }
     }
 
@@ -751,4 +768,46 @@ pub fn dir_size_bytes(path: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS};
+
+    #[test]
+    fn duplicate_spin_seq_is_skipped_even_after_checkpoint_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut pts = Vec::new();
+        for v in [1.0f32, 2.0, 3.0, 100.0] {
+            pts.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut store =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        let r0 = store.fuse_placed_cloud("s1", 0, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        assert!(!r0.skipped_duplicate);
+        assert_eq!(r0.accepted_points, 1);
+
+        // Re-fusing spin_seq 0 in memory must be skipped.
+        let r0_dup = store.fuse_placed_cloud("s1", 0, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        assert!(r0_dup.skipped_duplicate);
+        assert_eq!(r0_dup.accepted_points, 0);
+
+        // Checkpoint to disk, reload fresh store, and re-fuse spin_seq 0 -> still skipped!
+        let tasks = store.drain_dirty_checkpoints();
+        write_checkpoints_to_disk(tmp.path(), &tasks).unwrap();
+
+        let mut reloaded =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        reloaded.load_from_disk(tmp.path()).unwrap();
+        let r0_after = reloaded.fuse_placed_cloud("s1", 0, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        assert!(r0_after.skipped_duplicate);
+        assert_eq!(reloaded.sessions["s1"].summary.point_batches, 1);
+
+        // Next spin_seq 1 fuses normally.
+        let r1 = reloaded.fuse_placed_cloud("s1", 1, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        assert!(!r1.skipped_duplicate);
+        assert_eq!(reloaded.sessions["s1"].summary.point_batches, 2);
+    }
 }

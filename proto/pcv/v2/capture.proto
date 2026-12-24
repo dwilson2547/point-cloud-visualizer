@@ -24,10 +24,11 @@ message CaptureStart {
 }
 
 message CaptureStop {
-  uint64 wall_stop_us = 1;
-  uint64 final_seq    = 2;
-  uint64 udp_drops_a  = 3;
-  uint64 udp_drops_b  = 4;
+  uint64 wall_stop_us  = 1;
+  uint64 final_seq     = 2;
+  uint64 udp_drops_a   = 3;
+  uint64 udp_drops_b   = 4;
+  uint64 channel_drops = 5;
 }
 
 // Published on rig.<capture_id>.batch (~100 ms / ~184 KB per message for dual VLP-16)

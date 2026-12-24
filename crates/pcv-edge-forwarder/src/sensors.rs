@@ -37,7 +37,17 @@ pub fn bind_udp_socket(bind_addr: &str, rcvbuf_bytes: usize) -> Result<UdpSocket
         tracing::warn!(bind = bind_addr, requested = rcvbuf_bytes, "set_recv_buffer_size failed: {e}");
     }
     let actual = sock.recv_buffer_size().unwrap_or(0);
-    tracing::info!(bind = bind_addr, rcvbuf_bytes = actual, "bound UDP sensor socket");
+    if actual < rcvbuf_bytes {
+        tracing::warn!(
+            bind = bind_addr,
+            requested = rcvbuf_bytes,
+            actual,
+            "kernel capped UDP SO_RCVBUF below requested size — set net.core.rmem_max >= {} in /etc/sysctl.d/60-pcv-udp-buffer.conf",
+            rcvbuf_bytes
+        );
+    } else {
+        tracing::info!(bind = bind_addr, rcvbuf_bytes = actual, "bound UDP sensor socket");
+    }
 
     sock.bind(&addr.into())
         .with_context(|| format!("binding UDP {bind_addr}"))?;

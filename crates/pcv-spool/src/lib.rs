@@ -11,6 +11,20 @@ use thiserror::Error;
 const SEGMENT_PREFIX: &str = "seg-";
 const SEGMENT_SUFFIX: &str = ".spool";
 const CURSOR_FILE: &str = "cursor.json";
+const MAX_RECORD_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// IEEE 802.3 CRC32 (pure Rust, no external dependency).
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
 
 #[derive(Debug, Error)]
 pub enum SpoolError {
@@ -33,8 +47,8 @@ pub struct SpoolEntry {
 
 impl SpoolEntry {
     fn encoded_len(&self) -> usize {
-        // u32 total_len | u16 subj_len | u16 msg_id_len | subj | msg_id | payload
-        4 + 2 + 2 + self.subject.len() + self.msg_id.len() + self.payload.len()
+        // u32 body_len | u32 crc32 | u16 subj_len | u16 msg_id_len | subj | msg_id | payload
+        4 + 4 + 2 + 2 + self.subject.len() + self.msg_id.len() + self.payload.len()
     }
 
     fn write_to<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -53,39 +67,55 @@ impl SpoolEntry {
             .try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "msg_id too long"))?;
 
+        let mut body = Vec::with_capacity(body_len);
+        body.extend_from_slice(&subj_len.to_le_bytes());
+        body.extend_from_slice(&id_len.to_le_bytes());
+        body.extend_from_slice(self.subject.as_bytes());
+        body.extend_from_slice(self.msg_id.as_bytes());
+        body.extend_from_slice(&self.payload);
+        let checksum = crc32(&body);
+
         w.write_all(&body_len_u32.to_le_bytes())?;
-        w.write_all(&subj_len.to_le_bytes())?;
-        w.write_all(&id_len.to_le_bytes())?;
-        w.write_all(self.subject.as_bytes())?;
-        w.write_all(self.msg_id.as_bytes())?;
-        w.write_all(&self.payload)?;
+        w.write_all(&checksum.to_le_bytes())?;
+        w.write_all(&body)?;
         Ok(())
     }
 
     fn read_from<R: Read>(r: &mut R) -> io::Result<Option<(Self, u64)>> {
-        let mut len_buf = [0u8; 4];
+        let mut hdr = [0u8; 8];
         let mut read = 0;
-        while read < 4 {
-            match r.read(&mut len_buf[read..])? {
+        while read < 8 {
+            match r.read(&mut hdr[read..])? {
                 0 if read == 0 => return Ok(None),
                 0 => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        "truncated spool entry length",
+                        "truncated spool entry header",
                     ));
                 }
                 n => read += n,
             }
         }
-        let body_len = u32::from_le_bytes(len_buf) as usize;
-        if body_len < 4 {
+        let body_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let expected_crc = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if body_len < 4 || body_len > MAX_RECORD_BODY_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "spool body shorter than header",
+                format!("invalid spool body_len={body_len}"),
             ));
         }
         let mut body = vec![0u8; body_len];
         r.read_exact(&mut body)?;
+
+        let actual_crc = crc32(&body);
+        if actual_crc != expected_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "spool record CRC32 mismatch (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+                ),
+            ));
+        }
 
         let subj_len = u16::from_le_bytes([body[0], body[1]]) as usize;
         let id_len = u16::from_le_bytes([body[2], body[3]]) as usize;
@@ -106,7 +136,7 @@ impl SpoolEntry {
                 msg_id,
                 payload,
             },
-            (4 + body_len) as u64,
+            (8 + body_len) as u64,
         )))
     }
 }
@@ -206,11 +236,28 @@ impl DiskSpool {
             cursor.offset = 0;
         }
 
+        // Validate and truncate any torn/corrupt tail on the last existing segment
+        // so crash recovery never leaves half a record on disk.
+        if let Some(&last_id) = seg_ids.last() {
+            let last_path = segment_path(&cfg.dir, last_id);
+            let start_off = if last_id == cursor.segment_id {
+                cursor.offset
+            } else {
+                0
+            };
+            let valid_end = repair_segment_tail(&last_path, start_off)?;
+            if valid_end <= start_off && last_id == cursor.segment_id {
+                // Entire remaining unread portion was a torn tail; remove empty segment.
+                let _ = fs::remove_file(&last_path);
+                seg_ids.pop();
+                cursor.offset = 0;
+            }
+        }
+
+        // Always start a brand-new segment for writes on open so new captures
+        // never append behind an existing segment from a prior process.
         let (next_write_seg, write_seg_size) = if let Some(&last) = seg_ids.last() {
-            let sz = fs::metadata(segment_path(&cfg.dir, last))
-                .map(|m| m.len())
-                .unwrap_or(0);
-            (last, sz)
+            (last + 1, 0)
         } else {
             (cursor.segment_id, 0)
         };
@@ -343,10 +390,15 @@ impl DiskSpool {
                     // Segment fully consumed — remove file and advance to next segment.
                     self.retire_front_segment()?;
                 }
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                    // Torn tail at EOF after a crash: retire segment and move on.
-                    tracing::warn!("truncating torn tail in {}: {}", path.display(), e);
-                    self.retire_front_segment()?;
+                Err(source)
+                    if source.kind() == io::ErrorKind::UnexpectedEof
+                        || source.kind() == io::ErrorKind::InvalidData =>
+                {
+                    // Never silently delete a segment with corrupt data; surface the error.
+                    return Err(SpoolError::Corrupt {
+                        path,
+                        reason: source.to_string(),
+                    });
                 }
                 Err(source) => {
                     return Err(SpoolError::Io { path, source });
@@ -418,6 +470,57 @@ impl DiskSpool {
 
 fn segment_path(dir: &Path, id: u64) -> PathBuf {
     dir.join(format!("{SEGMENT_PREFIX}{id:08}{SEGMENT_SUFFIX}"))
+}
+
+/// Scan a segment from `start_offset` to EOF and truncate any torn or corrupt tail
+/// back to the last valid whole record. Returns the resulting valid file length.
+fn repair_segment_tail(path: &Path, start_offset: u64) -> Result<u64, SpoolError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|source| SpoolError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let file_len = file
+        .metadata()
+        .map_err(|source| SpoolError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    let mut pos = start_offset.min(file_len);
+    file.seek(SeekFrom::Start(pos)).map_err(|source| SpoolError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    loop {
+        match SpoolEntry::read_from(&mut file) {
+            Ok(Some((_, consumed))) => {
+                pos += consumed;
+            }
+            Ok(None) => return Ok(pos),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    valid_end = pos,
+                    original_len = file_len,
+                    "truncating torn/corrupt spool tail on open: {e}"
+                );
+                file.set_len(pos).map_err(|source| SpoolError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                file.sync_data().map_err(|source| SpoolError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                return Ok(pos);
+            }
+        }
+    }
 }
 
 fn parse_segment_id(name: &str) -> Option<u64> {
@@ -507,5 +610,63 @@ mod tests {
             reopened.ack_oldest().unwrap();
         }
         assert!(reopened.is_empty());
+    }
+
+    #[test]
+    fn power_cut_torn_tail_does_not_corrupt_next_capture() {
+        let tmp = tempdir().unwrap();
+        let cfg = SpoolConfig {
+            dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let entry = |i: u32, fill: u8| SpoolEntry {
+            subject: "rig.w.batch".into(),
+            msg_id: format!("w:{i}"),
+            payload: Bytes::from(vec![fill; 180_000]),
+        };
+
+        {
+            let mut sp = DiskSpool::open(cfg.clone()).unwrap();
+            for i in 0..3 {
+                sp.push(entry(i, 7)).unwrap();
+            }
+            sp.flush().unwrap();
+        }
+
+        // Simulate power cut mid-record: chop 90 KB off the last record.
+        let seg = segment_path(tmp.path(), 0);
+        let len = fs::metadata(&seg).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(len - 90_000)
+            .unwrap();
+
+        // Next capture opens the spool offline and appends 3 new records.
+        let mut sp = DiskSpool::open(cfg).unwrap();
+        for i in 10..13 {
+            sp.push(entry(i, 42)).unwrap();
+        }
+        sp.flush().unwrap();
+
+        // Must recover w:0 and w:1 intact, drop torn w:2 cleanly, and preserve all of w:10..13!
+        let mut got = Vec::new();
+        while let Some(e) = sp.peek_oldest().unwrap().cloned() {
+            let expected_fill = if e.msg_id.starts_with("w:1") && e.msg_id.len() == 4 {
+                42
+            } else {
+                7
+            };
+            assert!(
+                e.payload.len() == 180_000 && e.payload.iter().all(|&b| b == expected_fill),
+                "corrupt payload for {}",
+                e.msg_id
+            );
+            got.push(e.msg_id);
+            sp.ack_oldest().unwrap();
+        }
+        assert_eq!(got, vec!["w:0", "w:1", "w:10", "w:11", "w:12"]);
+        assert!(sp.is_empty());
     }
 }

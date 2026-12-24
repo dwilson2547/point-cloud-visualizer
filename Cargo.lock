@@ -1031,6 +1031,7 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "async-nats",
+ "bytes",
  "chrono",
  "clap",
  "futures-util",
@@ -1038,6 +1039,7 @@ dependencies = [
  "prost",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
