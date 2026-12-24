@@ -1,0 +1,21 @@
+[Unit]
+Description=PCV v2 Native Voxel Store & WebSocket Viewer Server
+After=network-online.target pcv-nats.service
+Wants=network-online.target pcv-nats.service
+
+[Service]
+Type=simple
+User=daniel
+Group=daniel
+Environment=PCV_NATS_URL=nats://127.0.0.1:4222
+Environment=PCV_SCENE_LISTEN=0.0.0.0:8088
+Environment=PCV_SCENE_DATA_DIR=/home/daniel/pcv-scene-v2
+Environment=PCV_PUBLIC_DIR=/home/daniel/workspace/tools/point-cloud-visualizer/public
+Environment=PCV_CHECKPOINT_SECS=10
+ExecStart=/usr/local/bin/pcv-scene-server
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
