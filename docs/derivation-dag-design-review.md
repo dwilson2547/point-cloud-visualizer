@@ -58,12 +58,33 @@ The design already says this: its goal is a 0.25 m live preview, a 0.10 m refine
 them (design lines 21-23). An earlier version of this review presented the setting as an open decision. That was a
 misreading of the design, not a gap in it.
 
-**Not decided by Daniel: which map a session opens by default.** The design introduces a `default_map_run_id`, "most
-recent completed MapRun, or `live-0.25m` during live capture" (line 107). Daniel has not defined a default. Two earlier
-versions of this review got this wrong: one recommended making the refine the default, and the next listed the design's
-rule as if it were part of his decision. It is a proposal from the design, and it needs his answer before it is built.
-Note that "most recent completed" is not the same as "the 0.10 m map": any later map run with other parameters would
-become the default. Finding 5 covers what this rule does to routes that leave `map_run_id` out.
+**Decided by Daniel, 2026-12-24: the default is the latest run on the session.** The design's `default_map_run_id`
+(line 107) is accepted. In the normal case that is the 0.10 m pass once it completes. Earlier versions of this review
+got the source of this wrong: one recommended it as the reviewer's own idea, and the next listed it as part of the
+0.25 m decision. It came from the design, and Daniel has now confirmed it.
+
+**Daniel's stated vision, for the design to follow:**
+
+- Live recording and reconstruction first.
+- Then a series of optional derivation pipelines that the user chains together to get a more refined result.
+- Later: segmentation, then wall, floor and ceiling reconstruction and detection, and eventually automated annotations.
+- In the UI, sessions are foldable elements. Selecting a session opens it to show all the derivations inside it, and the
+  latest one is displayed. Selecting a different session closes the old one and opens the new one while it loads.
+
+**Reviewer's reading, to confirm with Daniel, not stated by him:**
+
+- "The latest one" covers every derivation in the session, map runs and stage runs alike, not only map runs. So after a
+  refine and a cleanup chain, opening the session shows the refined map with the last cleanup mask applied. The design's
+  line 107 names only the latest map run.
+- "Latest" means the latest run that completed and has something to display. A failed or still-running run, or an
+  export, does not become what is shown.
+
+**What this changes in the design:**
+
+- Section 6 has a map run selector as a dropdown or pills at the top of the pipeline rail. Daniel's description puts
+  the derivations inside the session's own foldable entry in the session list.
+- The default decides what is displayed when a session is opened. It should not decide what a write acts on. Finding 5
+  still applies: a request that starts or deletes a run names its map run explicitly.
 
 What is left for the design is small:
 
@@ -226,7 +247,6 @@ The design reads as if refine is a new flag on an existing mode. It is new work.
 
 ## Suggested order
 
-1. Daniel decides whether a session has a default map at all, and if so which one (finding 1).
-2. Repair the doubled archives and make replay safe against them (finding 3).
-3. Revise the design for findings 1, 2, 4 and 5.
-4. Build slice A against the revised design.
+1. Repair the doubled archives and make replay safe against them (finding 3).
+2. Revise the design for findings 1, 2, 4 and 5.
+3. Build slice A against the revised design.
