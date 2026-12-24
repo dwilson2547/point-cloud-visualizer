@@ -1,6 +1,6 @@
 ---
 kind: design
-status: proposed
+status: accepted
 date: 2026-12-23
 supersedes: [docs/architecture.md, docs/decisions/0009, docs/decisions/0010]
 depends_on: [docs/decisions/0011]
@@ -29,8 +29,10 @@ not yet measured is explicitly marked `⚠ unverified` with the check required t
 4. **Live and offline mapping run the exact same code on the exact same stream.** Offline re-runs
    differ only by consumer parameters (e.g., finer voxel size or loop closure), never by a separate
    pipeline.
-5. **No TypeScript/Node in the high-rate server or edge data plane.** Compiled native binaries only
-   (Go or Rust, plus C++ `rko_lio`). JavaScript/TypeScript stays strictly in the browser viewer (`public/`).
+5. **No TypeScript/Node in the high-rate server or edge data plane.** Compiled **Rust** binaries
+   for the data plane (`edge-forwarder`, `archiver`, `mapper`, `scene-server`) plus C++ `rko_lio`
+   for odometry. Python stays where it is thin glue (`pcv-edge-ctl`, `rko_lio` wrapper, `alignment/`);
+   JavaScript/TypeScript stays strictly in the browser viewer (`public/`).
 6. **Single source of truth on disk.** Raw batched sensor streams are the durable archive. Voxel chunks
    and poses are derived/checkpointed outputs — eliminate the 28.4 GB/hr duplicate `.log` batch log.
 
@@ -77,19 +79,35 @@ All benchmarks below were run directly on `3040tc-1` and `5070n1` using the real
 
 ---
 
-## 3. Language & Runtime Decisions
+## 3. Language & Runtime Decisions (Locked: Rust)
 
-| Component | Recommended Language | Rationale (Evidence-Backed) |
+### Go vs. Rust head-to-head on `5070n1` (measured 2026-12-23)
+
+300 spins (30 s @ 10 Hz), 2 m chunks × 4 cm voxels + 1 Hz Q8 serialization, compiled for Celeron J4105
+(`GOAMD64=v2` with `go1.27.5` using value-type maps; `-O -C target-feature=+sse4.2` with `rustc 1.100.1`
+using `FxHash`):
+
+| Sensor Scale (300 spins, 1 thread) | Metric | Go | Rust | Rust Advantage |
+|---|---|---|---|---|
+| **Dual VLP-16** (43,277 pts/spin, 11.9M voxels) | Wall / p50 / max / RSS | 9.24 s / 21.7 ms / 179.0 ms / 699 MB | **7.49 s / 19.8 ms / 100.3 ms / 533 MB** | 19% faster, 24% less RAM, 44% lower max |
+| **Dual VLP-32C** (120,000 pts/spin, 29.4M voxels) | Wall / p50 / max / RSS | 28.68 s / 64.3 ms / 545.7 ms / 1,651 MB | **24.62 s / 65.5 ms / 356.6 ms / 1,319 MB** | 14% faster, 20% less RAM, 35% lower max |
+| **Dual 64-beam** (200,000 pts/spin, 49.2M voxels) | Wall / p50 / max / RSS | 48.16 s / 106.8 ms / 1,059.6 ms / 2,718 MB | **40.98 s / 108.5 ms / 597.3 ms / 2,194 MB** | 15% faster, 19% less RAM, 44% lower max |
+
+**Decision (user, 2026-12-23): Rust is locked in for the v2 data plane.** Upgrading to VLP-32Cs or
+64-beam lidars later will not require a rewrite: Rust delivers 19–24% lower RAM on large voxel heaps,
+zero GC tail spikes, compile-time safe multi-core chunk sharding when single-thread fusion exceeds
+100 ms/spin, and zero-overhead C++ FFI (`cxx`) if `rko_lio` is ever linked in-process.
+
+| Component | Language / Stack | Rationale (Evidence-Backed) |
 |---|---|---|
 | **Broker** | `nats-server` (official Go binary) | Proven 4.9% CPU / 38 MB RAM on 5070 at full rate with `sync_interval: always`. Zero custom code. |
-| **Edge Forwarder (3040)** | **Go** (primary) or Rust | Single static `linux/amd64` binary (zero Node/nvm, zero Debian/Ubuntu glibc mismatch). Official `nats.go` client (same language as `nats-server`). Goroutines + channels make UDP receive, 40 ms batching, SSD spooling, and NATS reconnect trivial and rock-solid. |
-| **Archiver (5070)** | **Go** (same binary/module as server) | Trivial durable JetStream pull consumer writing compressed/raw capture archives to `~/pcv-recordings/`. |
-| **Scene & Viewer Server (5070)** | **Go** (or Rust) | Native compiled voxel fusion takes ~9–18 ms/spin on 5070 (<20% of 1 core, vs 130–300 ms in Node). Goroutines isolate voxel fusion, async disk checkpointing, and WebSocket viewer fan-out so viewers and disk flushes can never stall mapping. |
-| **Odometry Engine** | **C++ `rko_lio`** (via existing thin worker or CGo/C++ wrapper) | Already verified on 5070 at 71.6 ms/spin (`0.25 m`, 1 thread) with 0.09 m return error. Do not rewrite LiDAR-inertial odometry. Keep a clean stdin/stdout or Unix-socket binary RPC boundary so KISS-ICP or future LIO engines remain swappable. |
-| **Edge Control & IMU** | **Existing `pcv-edge-ctl` (Python) + ESP32 firmware (C++)** | Already working and clean. Keep untouched. |
-| **Web Viewer** | **JavaScript + Three.js (`public/`)** | Runs in the browser; keep existing LOD/EDL renderer and fix the `connect` button duplicate-listener bug. |
-
-**Why Go over Rust as the primary recommendation:** `nats-server` and `nats.go` are first-class Go; cross-compiling static binaries for both Debian 13 (3040) and Ubuntu 24.04 (5070) is `CGO_ENABLED=0 go build`; and ~12–18 ms/spin voxel fusion leaves >80% headroom on 1 core of the 5070. If zero-GC latency or direct C++ `rko_lio` FFI is later desired, Rust is the alternative — the NATS wire contract makes every service independently replaceable.
+| **Edge Forwarder (3040)** | **Rust** (`tokio`, `async-nats`) | Single native binary compiled with `-C target-feature=+sse4.2` (no AVX; glibc 2.39 build runs on both Ubuntu 24.04 5070 and Debian 13 3040, or `x86_64-unknown-linux-musl` static). Tiny RAM on 1.8 GiB 3040, zero GC, zero Node/nvm. |
+| **Archiver (5070)** | **Rust** (`tokio`, `async-nats`) | Durable JetStream pull consumer writing sequential `rig.pcv2` archives to `~/pcv-recordings/`. |
+| **Mapper Host (5070 / `sls`)** | **Rust** (`tokio`, `async-nats`) | Native VLP-16/32 decode, spin assembly, clock pairing, `X_AB` extrinsics, body filter; drives `rko_lio`. |
+| **Scene & Viewer Server (5070)** | **Rust** (`tokio`, `axum`, `FxHashMap`) | 4 cm voxel fusion (~9 ms/spin dual VLP-16; shardable across cores for VLP-32C/64-beam), async background checkpointing, HTTP + WS `/ws/view` fan-out. |
+| **Odometry Engine** | **C++ `rko_lio`** (via existing thin Python worker, upgradeable to `cxx` FFI) | Verified on 5070 at 71.6 ms/spin (`0.25 m`, 1 thread) with 0.09 m return error. Do not rewrite LIO. |
+| **Edge Control & IMU** | **Existing `pcv-edge-ctl` (Python) + ESP32 firmware (C++)** | Working and clean; keep untouched. |
+| **Web Viewer** | **JavaScript + Three.js (`public/`)** | Runs in the browser; keep LOD/EDL renderer and fix `connect` button duplicate-listener bug. |
 
 ---
 
@@ -203,29 +221,28 @@ Repeated frame records (until end of payload):
 
 Do **not** surgically hack `src/server.ts` in place. Build v2 cleanly alongside (or on a `v2` branch / `v2/` workspace) and cut over once hardware acceptance gates pass, then delete v1 cruft.
 
-### Clean v2 layout
+### Clean v2 layout (Cargo workspace)
 
 ```
 point-cloud-visualizer/
+├── Cargo.toml                    # Rust workspace root (binaries + shared crates)
 ├── docs/
 │   ├── DESIGN-V2.md              # This spec (authoritative)
 │   └── ...                       # Hardware & calibration docs kept
-├── proto/                        # Shared binary envelope & RPC definitions
-├── cmd/
-│   ├── edge-forwarder/           # Single Wyse 3040 binary (UDP A+B + IMU -> NATS + SSD spool)
-│   ├── archiver/                 # NATS -> ~/pcv-recordings/<id>/rig.pcv2
-│   ├── mapper/                   # NATS/file -> decode + pair + body-filter + rko_lio -> PlacedCloud
-│   └── scene-server/             # 4 cm async voxel store + HTTP + WS /ws/view
-├── internal/
-│   ├── envelope/                 # PCV2 40 ms batch encoder/decoder
-│   ├── vlp16/                    # VLP-16 packet decoder + spin assembler (ported from src/spin-assembler.ts)
-│   ├── head/                     # Extrinsics X_AB, calibration plain/heights, clock pairing, body filter
-│   ├── spool/                    # Segment-file disk spool for 3040 Wi-Fi dropouts
-│   └── voxelstore/               # 2 m chunk × 4 cm voxel accumulator + async checkpoint + Q8 LOD encoder
+├── crates/
+│   ├── pcv-proto/                # PCV2 40 ms binary envelope + metadata schema
+│   ├── pcv-vlp16/                # VLP-16 packet decoder + spin assembler (extensible to VLP-32/64)
+│   ├── pcv-head/                 # Extrinsics X_AB, calibration plain/heights, clock pairing, body filter
+│   ├── pcv-spool/                # Segment-file disk spool for 3040 Wi-Fi dropouts
+│   ├── pcv-voxelstore/           # 2 m chunk × 4 cm voxel accumulator + async checkpoint + Q8 LOD encoder
+│   ├── pcv-edge-forwarder/       # Wyse 3040 binary (UDP A+B + IMU -> NATS + SSD spool)
+│   ├── pcv-archiver/             # NATS -> ~/pcv-recordings/<id>/rig.pcv2
+│   ├── pcv-mapper/               # NATS/file -> decode + pair + body-filter + rko_lio -> PlacedCloud
+│   └── pcv-scene-server/         # 4 cm async voxel store + axum HTTP + WS /ws/view
 ├── odometry/
 │   └── rko-lio/                  # Existing clients/rko-lio worker (unchanged C++ core)
 ├── alignment/                    # Existing offline loop-closure sidecar (adapted to read v2 poses/archive)
-├── edge/pcv-edge-ctl/            # Existing BLE + IMU serial daemon (updated to launch 1× edge-forwarder)
+├── edge/pcv-edge-ctl/            # Existing BLE + IMU serial daemon (updated to launch 1× pcv-edge-forwarder)
 ├── firmware/                     # Existing ESP32-S3 BNO085 streamer (unchanged)
 ├── public/                       # Existing Three.js viewer (fix connect-button listener leak)
 └── deploy/
@@ -249,30 +266,30 @@ point-cloud-visualizer/
 
 Each phase must pass its concrete hardware gate before starting the next phase.
 
-### Phase 0 — Broker & Edge Forwarder (`nats-server` + `cmd/edge-forwarder` + `cmd/archiver`)
+### Phase 0 — Broker & Edge Forwarder (`nats-server` + `pcv-edge-forwarder` + `pcv-archiver`)
 - Install `nats-server` on `5070n1` (`pcv-nats.service`, `sync_interval: always`).
-- Build single `edge-forwarder` binary (UDP `:2368` + `:2369` + IMU TCP `:8765`, 40 ms `PCV2` batching, `/mnt/pcv-buffer` spool, `Nats-Msg-Id` dedup) and `archiver` binary.
+- Build Rust `pcv-edge-forwarder` binary (UDP `:2368` + `:2369` + IMU TCP `:8765`, 40 ms `PCV2` batching, `/mnt/pcv-buffer` spool, `Nats-Msg-Id` dedup) and `pcv-archiver` binary.
 - **Acceptance gate:** Real 3-minute dual-lidar + IMU capture from `3040tc-1` over Wi-Fi with a forced 30 s Wi-Fi drop mid-capture. Verify **0 UDP drops**, **0 missing frames**, exact byte-level ordering in `~/pcv-recordings/<id>/rig.pcv2`, 3040 CPU <15%, eMMC writes unchanged.
 
-### Phase 1 — Unified Dual-Sensor Mapper (`cmd/mapper`)
-- Port VLP-16 decode, spin assembly, `X_AB` extrinsics, clock pairing, and body filter to `internal/vlp16` + `internal/head` with unit tests verified bit-for-bit against recorded `walk-2026-12-23-112457` and `walk-2026-12-20-221715`.
-- Wire `cmd/mapper` to consume `RIG_RAW` (or `rig.pcv2`) and drive 1× `rko_lio` worker.
+### Phase 1 — Unified Dual-Sensor Mapper (`pcv-mapper`)
+- Port VLP-16 decode, spin assembly, `X_AB` extrinsics, clock pairing, and body filter to `crates/pcv-vlp16` + `crates/pcv-head` with unit tests verified bit-for-bit against recorded `walk-2026-12-23-112457` and `walk-2026-12-20-221715`.
+- Wire `pcv-mapper` to consume `RIG_RAW` (or `rig.pcv2`) and drive 1× `rko_lio` worker.
 - **Acceptance gate:** Replay `walk-2026-12-23-112457` through NATS on `5070n1` at 1× real time. Verify `0.25 m` completes with <1 s lag and return error ≤ 0.05 m; verify killing and restarting `pcv-mapper` mid-walk loses **0 spins**.
 
-### Phase 2 — Native Scene & Viewer Server (`cmd/scene-server` + `public/`)
-- Build native `internal/voxelstore` (2 m chunks × 4 cm voxels, async background checkpointing, Q8 LOD delta encoding, serve-time observation filter — no `.log` batch log).
-- Serve existing `public/` Three.js viewer over HTTP + `WS /ws/view` (keep wire format compatible with `public/viewer.js`, fix `connect` button duplicate-listener bug, replace O(map) `refreshLiveBases` with dirty-chunk-only tracking).
+### Phase 2 — Native Scene & Viewer Server (`pcv-scene-server` + `public/`)
+- Build native `crates/pcv-voxelstore` (2 m chunks × 4 cm voxels, async background checkpointing, Q8 LOD delta encoding, serve-time observation filter — no `.log` batch log).
+- Serve existing `public/` Three.js viewer over `axum` HTTP + `WS /ws/view` (keep wire format compatible with `public/viewer.js`, fix `connect` button duplicate-listener bug, replace O(map) `refreshLiveBases` with dirty-chunk-only tracking).
 - **Acceptance gate:** Replay `walk-2026-12-23-112457` at 1× on `5070n1` with **2 browser viewers open** for the full 155 s walk. Verify fusion stays <15 ms/spin, viewers stay responsive past 3+ minutes, total 5070 CPU <2.0 cores, and disk usage drops by >70% vs v1 (no 28.4 GB/hr `.log`).
 
 ### Phase 3 — Edge Integration & Cutover
-- Update `edge/pcv-edge-ctl/pcv-capture.sh` to launch the single `edge-forwarder` binary (no port 8081 detection, no dual processes, no `measure-deskew-offset` blocking capture start if clock offset is computed in `pcv-mapper`).
+- Update `edge/pcv-edge-ctl/pcv-capture.sh` to launch the single `pcv-edge-forwarder` binary (no port 8081 detection, no dual processes, no `measure-deskew-offset` blocking capture start if clock offset is computed in `pcv-mapper`).
 - Disable `pcv-server@8080` and `pcv-server@8081`, enable v2 systemd units, run full live house walk + phone Start/Stop test.
 
 ---
 
 ## 9. Agent Operating Rules for This Project
 
-1. **Investigate ≠ Implement.** When the user asks to investigate, benchmark, or compare options, run isolated spikes in `/tmp` or `/dev/shm` and report hard numbers. Never modify `src/`, `cmd/`, `deploy/`, or `edge/` until the user approves the choice.
+1. **Investigate ≠ Implement.** When the user asks to investigate, benchmark, or compare options, run isolated spikes in `/tmp` or `/dev/shm` and report hard numbers. Never modify `src/`, `crates/`, `deploy/`, or `edge/` until the user approves the choice.
 2. **Evidence before claims.** Every performance, memory, or hardware-capability claim must cite a tool run on the actual target machine (`3040tc-1`, `5070n1`, or `sls`) or be explicitly tagged `⚠ unverified`.
 3. **Never write custom infrastructure for solved problems.** No custom pub/sub brokers, no custom reliable-delivery protocols when NATS JetStream provides them out of the box.
 4. **No single-sensor workarounds on a dual-sensor rig.** Both lidars and the IMU always enter the same capture session and the same mapper.
