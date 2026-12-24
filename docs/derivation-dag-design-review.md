@@ -55,8 +55,15 @@ converted to Rust, as the alternative to buying faster hardware. If 0.10 m canno
 design: a 0.25 m live preview, then a 0.10 m refine from the archive.
 
 The design already says this: its goal is a 0.25 m live preview, a 0.10 m refine afterwards, and switching between
-them (design lines 21-23), and its default map is the most recent completed run (line 107). An earlier version of this
-review presented the setting as an open decision. That was a misreading of the design, not a gap in it.
+them (design lines 21-23). An earlier version of this review presented the setting as an open decision. That was a
+misreading of the design, not a gap in it.
+
+**Not decided by Daniel: which map a session opens by default.** The design introduces a `default_map_run_id`, "most
+recent completed MapRun, or `live-0.25m` during live capture" (line 107). Daniel has not defined a default. Two earlier
+versions of this review got this wrong: one recommended making the refine the default, and the next listed the design's
+rule as if it were part of his decision. It is a proposal from the design, and it needs his answer before it is built.
+Note that "most recent completed" is not the same as "the 0.10 m map": any later map run with other parameters would
+become the default. Finding 5 covers what this rule does to routes that leave `map_run_id` out.
 
 What is left for the design is small:
 
@@ -219,6 +226,7 @@ The design reads as if refine is a new flag on an existing mode. It is new work.
 
 ## Suggested order
 
-1. Repair the doubled archives and make replay safe against them (finding 3).
-2. Revise the design for findings 1, 2, 4 and 5.
-3. Build slice A against the revised design.
+1. Daniel decides whether a session has a default map at all, and if so which one (finding 1).
+2. Repair the doubled archives and make replay safe against them (finding 3).
+3. Revise the design for findings 1, 2, 4 and 5.
+4. Build slice A against the revised design.
