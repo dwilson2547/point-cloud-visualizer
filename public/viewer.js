@@ -235,7 +235,17 @@ function applyVisibility(showFrame) {
   if (timelineActive) {
     frame.visible = false;
     overlay.visible = false;
-    for (const entry of baseChunks.values()) entry.points.visible = !showFrame;
+    if (timelinePoses.length > 0) {
+      const curSpin = timelinePoses[Math.min(timelineIndex, timelinePoses.length - 1)].spinSeq;
+      if (showFrame) {
+        baseMaterial.uniforms.uMinSpin.value = curSpin;
+        baseMaterial.uniforms.uMaxSpin.value = curSpin;
+      } else {
+        baseMaterial.uniforms.uMinSpin.value = trimStartSeq ?? 0;
+        baseMaterial.uniforms.uMaxSpin.value = curSpin;
+      }
+    }
+    for (const entry of baseChunks.values()) entry.points.visible = true;
     return;
   }
   frame.visible = showFrame;
@@ -1522,7 +1532,9 @@ async function refreshTrimBadge() {
   }
   try {
     const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`);
-    sessionTrim = res.ok ? await res.json() : null;
+    const data = res.ok ? await res.json() : null;
+    sessionTrim =
+      data && (data.min_sequence != null || data.max_sequence != null) ? data : null;
   } catch {
     sessionTrim = null;
   }

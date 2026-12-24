@@ -273,6 +273,9 @@ impl Chunk {
             v.sz += wz;
             v.si += intensity;
             v.n = v.n.saturating_add(1);
+            if v.first_spin == 0 || spin_seq < v.first_spin {
+                v.first_spin = spin_seq;
+            }
             if spin_seq > v.last_spin {
                 v.last_spin = spin_seq;
             }
@@ -409,6 +412,10 @@ pub struct SessionData {
     pub summary: SessionSummary,
     pub chunks: FxHashMap<ChunkKey, Chunk>,
     pub trajectory: Vec<TrajectoryPose>,
+    /// Exact set of spin_seqs already fused into this session (reconstructed from
+    /// `trajectory.bin` on reload) so out-of-order JetStream redeliveries after a
+    /// crash are fused instead of dropped while true duplicates are still skipped.
+    pub fused_spins: FxHashSet<u64>,
     pub trajectory_dirty: bool,
     pub summary_dirty: bool,
     /// Loaded serve-time voxel masks keyed by `run_id`.
@@ -436,6 +443,7 @@ impl SessionData {
             },
             chunks: FxHashMap::default(),
             trajectory: Vec::new(),
+            fused_spins: FxHashSet::default(),
             trajectory_dirty: false,
             summary_dirty: true,
             masks: HashMap::new(),
@@ -589,13 +597,18 @@ impl VoxelStore {
             .entry(session_id.to_string())
             .or_insert_with(|| SessionData::new(session_id.to_string()));
 
-        // Idempotency guard: if a restarted mapper replays PlacedClouds past NATS's
-        // duplicate window, never fuse the same spin_seq twice.
-        if session
-            .summary
-            .last_pose_sequence
-            .is_some_and(|last| spin_seq <= last)
-        {
+        // Idempotency guard: skip exact spin_seqs that were already fused, while still
+        // accepting out-of-order JetStream redeliveries of uncheckpointed spins after a crash.
+        // For legacy v1 checkpoints without trajectory.bin, fall back to last_pose_sequence.
+        let already_fused = if !session.fused_spins.is_empty() {
+            session.fused_spins.contains(&spin_seq)
+        } else {
+            session
+                .summary
+                .last_pose_sequence
+                .is_some_and(|last| spin_seq <= last)
+        };
+        if already_fused {
             return FuseResult {
                 touched_keys: Vec::new(),
                 accepted_points: 0,
@@ -657,7 +670,7 @@ impl VoxelStore {
             }
         }
 
-        session.trajectory.push(TrajectoryPose {
+        let pose = TrajectoryPose {
             spin_seq: spin_u32,
             timestamp_us,
             tx: pose_t[0] as f32,
@@ -667,14 +680,33 @@ impl VoxelStore {
             qy: pose_q[1] as f32,
             qz: pose_q[2] as f32,
             qw: pose_q[3] as f32,
-        });
+        };
+        if session
+            .trajectory
+            .last()
+            .is_some_and(|last| last.spin_seq > spin_u32)
+        {
+            let pos = session
+                .trajectory
+                .partition_point(|p| p.spin_seq < spin_u32);
+            session.trajectory.insert(pos, pose);
+        } else {
+            session.trajectory.push(pose);
+        }
+        session.fused_spins.insert(spin_seq);
         session.trajectory_dirty = true;
 
         session.summary.last_seen_at = Utc::now();
         session.summary.point_batches += 1;
         session.summary.total_points += accepted as u64;
-        session.summary.last_sequence = spin_seq;
-        session.summary.last_pose_sequence = Some(spin_seq);
+        session.summary.last_sequence = session.summary.last_sequence.max(spin_seq);
+        session.summary.last_pose_sequence = Some(
+            session
+                .summary
+                .last_pose_sequence
+                .unwrap_or(0)
+                .max(spin_seq),
+        );
         session.summary_dirty = true;
 
         let fuse_us = t0.elapsed().as_micros() as u64;
@@ -905,10 +937,13 @@ impl VoxelStore {
             } else {
                 Vec::new()
             };
+            let fused_spins: FxHashSet<u64> =
+                trajectory.iter().map(|p| p.spin_seq as u64).collect();
             let mut sess = SessionData {
                 summary,
                 chunks: FxHashMap::default(),
                 trajectory,
+                fused_spins,
                 trajectory_dirty: false,
                 summary_dirty: false,
                 masks: HashMap::new(),
@@ -1137,5 +1172,47 @@ mod tests {
         assert_eq!(ch.voxels[0].first_spin, 0);
         assert_eq!(ch.voxels[0].last_spin, 0);
         assert_eq!(ch.voxels[0].n, 3);
+    }
+
+    #[test]
+    fn out_of_order_crash_redelivery_leaves_no_hole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_pt = |x: f32| {
+            let mut b = Vec::with_capacity(16);
+            b.extend_from_slice(&x.to_le_bytes());
+            b.extend_from_slice(&0.5f32.to_le_bytes());
+            b.extend_from_slice(&0.5f32.to_le_bytes());
+            b.extend_from_slice(&80.0f32.to_le_bytes());
+            b
+        };
+
+        // Phase 1: fuse spins 1..=5, checkpoint to disk, then fuse 6..=8 in memory and "crash".
+        {
+            let mut store = VoxelStore::new(2.0, 0.02, 4);
+            for s in 1..=5u64 {
+                store.fuse_placed_cloud("crash-walk", s, s * 100_000, [s as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.1 * s as f32));
+            }
+            let tasks = store.drain_dirty_checkpoints();
+            write_checkpoints_to_disk(tmp.path(), &tasks).unwrap();
+        }
+
+        // Phase 2: restart, reload checkpoint (has 1..=5). Broker delivers 9..=10 first,
+        // then redelivers 6..=8 after ack_wait, plus duplicate 3.
+        let mut reloaded = VoxelStore::new(2.0, 0.02, 4);
+        reloaded.load_from_disk(tmp.path()).unwrap();
+
+        for s in [9u64, 10, 6, 7, 8] {
+            let res = reloaded.fuse_placed_cloud("crash-walk", s, s * 100_000, [s as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.1 * s as f32));
+            assert!(!res.skipped_duplicate, "uncheckpointed spin {s} must not be dropped");
+        }
+        // True duplicate (already checkpointed spin 3) must still be skipped.
+        let dup = reloaded.fuse_placed_cloud("crash-walk", 3, 300_000, [3.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.3));
+        assert!(dup.skipped_duplicate);
+
+        let sess = &reloaded.sessions["crash-walk"];
+        assert_eq!(sess.summary.point_batches, 10);
+        assert_eq!(sess.summary.last_sequence, 10);
+        let seqs: Vec<u32> = sess.trajectory.iter().map(|p| p.spin_seq).collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 }

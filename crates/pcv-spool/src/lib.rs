@@ -225,15 +225,18 @@ impl DiskSpool {
             ReadCursor::default()
         };
 
+        let mut cursor_dirty = false;
         // Drop any segments strictly older than cursor.segment_id
         seg_ids.retain(|&id| id >= cursor.segment_id);
         if let Some(&first) = seg_ids.first() {
             if first > cursor.segment_id {
                 cursor.segment_id = first;
                 cursor.offset = 0;
+                cursor_dirty = true;
             }
-        } else {
+        } else if cursor.offset != 0 {
             cursor.offset = 0;
+            cursor_dirty = true;
         }
 
         // Validate and truncate any torn/corrupt tail on the last existing segment
@@ -247,10 +250,13 @@ impl DiskSpool {
             };
             let valid_end = repair_segment_tail(&last_path, start_off)?;
             if valid_end <= start_off && last_id == cursor.segment_id {
-                // Entire remaining unread portion was a torn tail; remove empty segment.
+                // Entire remaining unread portion was a torn tail; remove empty segment,
+                // advance past its segment id (never reuse it), and persist the reset cursor.
                 let _ = fs::remove_file(&last_path);
                 seg_ids.pop();
+                cursor.segment_id = last_id + 1;
                 cursor.offset = 0;
+                cursor_dirty = true;
             }
         }
 
@@ -262,7 +268,7 @@ impl DiskSpool {
             (cursor.segment_id, 0)
         };
 
-        Ok(Self {
+        let spool = Self {
             cfg,
             ram_buf: VecDeque::new(),
             ram_bytes: 0,
@@ -272,7 +278,11 @@ impl DiskSpool {
             disk_segments: seg_ids.into(),
             cursor,
             cached_peek: None,
-        })
+        };
+        if cursor_dirty {
+            spool.save_cursor()?;
+        }
+        Ok(spool)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -668,5 +678,53 @@ mod tests {
         }
         assert_eq!(got, vec!["w:0", "w:1", "w:10", "w:11", "w:12"]);
         assert!(sp.is_empty());
+    }
+
+    #[test]
+    fn stale_cursor_must_not_delete_the_next_capture() {
+        let tmp = tempdir().unwrap();
+        let cfg = SpoolConfig {
+            dir: tmp.path().to_path_buf(),
+            ..Default::default()
+        };
+        let e = |i: u32| SpoolEntry {
+            subject: "rig.w.batch".into(),
+            msg_id: format!("w:{i}"),
+            payload: Bytes::from(vec![7u8; 180_000]),
+        };
+        // Capture 1: three spooled, two delivered, then a power cut tears the third.
+        let mut sp = DiskSpool::open(cfg.clone()).unwrap();
+        for i in 0..3 {
+            sp.push(e(i)).unwrap();
+        }
+        sp.flush().unwrap();
+        for _ in 0..2 {
+            sp.peek_oldest().unwrap();
+            sp.ack_oldest().unwrap();
+        }
+        drop(sp);
+        let seg = segment_path(tmp.path(), 0);
+        let len = fs::metadata(&seg).unwrap().len();
+        OpenOptions::new()
+            .write(true)
+            .open(&seg)
+            .unwrap()
+            .set_len(len - 90_000)
+            .unwrap();
+        // Capture 2: offline the whole time, stopped cleanly.
+        let mut sp = DiskSpool::open(cfg.clone()).unwrap();
+        for i in 10..15 {
+            sp.push(e(i)).unwrap();
+        }
+        sp.flush().unwrap();
+        drop(sp);
+        // Capture 3 starts and must still see all of capture 2.
+        let mut sp = DiskSpool::open(cfg).unwrap();
+        let mut got = vec![];
+        while let Some(x) = sp.peek_oldest().unwrap().cloned() {
+            got.push(x.msg_id);
+            sp.ack_oldest().unwrap();
+        }
+        assert_eq!(got, ["w:10", "w:11", "w:12", "w:13", "w:14"]);
     }
 }

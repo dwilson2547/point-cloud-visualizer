@@ -196,7 +196,13 @@ impl CaptureWriter {
         fsync_interval: Duration,
         msg: Option<jetstream::Message>,
     ) -> Result<Vec<jetstream::Message>> {
-        write_length_delimited(&mut self.writer, rec)?;
+        let pre_len = self.writer.get_ref().metadata().map(|m| m.len()).ok();
+        if let Err(e) = write_length_delimited(&mut self.writer, rec) {
+            if let Some(len) = pre_len {
+                let _ = self.writer.get_ref().set_len(len);
+            }
+            return Err(e.into());
+        }
         if let Some(m) = msg {
             self.pending_acks.push(m);
         }
@@ -342,7 +348,7 @@ impl ArchiverState {
         let seq = batch.batch_seq;
         let fsync_interval = self.fsync_interval;
         let w = self.get_or_open(&capture_id)?;
-        if !w.seen_seqs.insert(seq) {
+        if w.seen_seqs.contains(&seq) {
             tracing::debug!(capture_id = %capture_id, seq, "skipping duplicate batch seq");
             let mut acks = w.maybe_finalize()?;
             if let Some(m) = msg {
@@ -350,11 +356,15 @@ impl ArchiverState {
             }
             return Ok(acks);
         }
+
+        let mut a_frames = 0u64;
+        let mut b_frames = 0u64;
+        let mut imu_frames = 0u64;
         for f in &batch.frames {
             match SensorSource::try_from(f.source) {
-                Ok(SensorSource::LidarA) => w.lidar_a_frames += 1,
-                Ok(SensorSource::LidarB) => w.lidar_b_frames += 1,
-                Ok(SensorSource::Imu) => w.imu_frames += 1,
+                Ok(SensorSource::LidarA) => a_frames += 1,
+                Ok(SensorSource::LidarB) => b_frames += 1,
+                Ok(SensorSource::Imu) => imu_frames += 1,
                 _ => {}
             }
         }
@@ -363,6 +373,10 @@ impl ArchiverState {
             record: Some(archive_record::Record::Batch(batch)),
         };
         let mut acks = w.append_record(&rec, fsync_interval, msg)?;
+        w.seen_seqs.insert(seq);
+        w.lidar_a_frames += a_frames;
+        w.lidar_b_frames += b_frames;
+        w.imu_frames += imu_frames;
         acks.extend(w.maybe_finalize()?);
         Ok(acks)
     }
@@ -661,5 +675,47 @@ mod tests {
         assert_eq!(marker["total_batches"], 4);
         assert_eq!(marker["lidar_a_frames"], 4);
         assert_eq!(marker["channel_drops"], 3);
+    }
+
+    #[test]
+    fn failed_write_must_not_be_certified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cid = "walk-err";
+        let mut st = ArchiverState {
+            recordings_dir: tmp.path().to_path_buf(),
+            fsync_interval: Duration::from_millis(0),
+            captures: HashMap::new(),
+        };
+        let ro = tmp.path().join("ro");
+        fs::write(&ro, b"").unwrap();
+        for seq in 0..5u64 {
+            if seq == 2 {
+                let w = st.captures.get_mut(cid).unwrap();
+                let bad = BufWriter::with_capacity(0, File::open(&ro).unwrap());
+                let good = std::mem::replace(&mut w.writer, bad);
+                assert!(st.handle_batch(make_batch(cid, 2), None).is_err());
+                st.captures.get_mut(cid).unwrap().writer = good;
+            }
+            // For batch 2 this is the redelivery after the failed write.
+            st.handle_batch(make_batch(cid, seq), None).unwrap();
+        }
+        let stop = CaptureStop {
+            wall_stop_us: 1,
+            final_seq: 4,
+            udp_drops_a: 0,
+            udp_drops_b: 0,
+            channel_drops: 0,
+        };
+        st.handle_meta(
+            CaptureMeta {
+                capture_id: cid.into(),
+                event: Some(capture_meta::Event::Stop(stop)),
+            },
+            None,
+        )
+        .unwrap();
+        drop(st);
+        let w = CaptureWriter::open(tmp.path(), cid).unwrap();
+        assert_eq!(w.seen_seqs.len(), 5);
     }
 }
