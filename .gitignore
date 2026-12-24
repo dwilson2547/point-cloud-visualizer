@@ -153,3 +153,6 @@ vite.config.ts.timestamp-*
 
 # Per-host sensor calibration (local only)
 vlp16-calibration.json
+
+# Rust build artifacts
+/target/

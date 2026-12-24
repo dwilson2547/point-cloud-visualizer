@@ -1,0 +1,64 @@
+syntax = "proto3";
+package pcv.v2;
+
+enum SensorSource {
+  SENSOR_SOURCE_UNSPECIFIED = 0;
+  LIDAR_A = 1;
+  LIDAR_B = 2;
+  IMU     = 3;
+}
+
+message CaptureMeta {
+  string capture_id = 1;
+  oneof event {
+    CaptureStart start = 2;
+    CaptureStop  stop  = 3;
+  }
+}
+
+message CaptureStart {
+  uint64 wall_start_us       = 1;
+  string rig_id              = 2;
+  string calibration_profile = 3; // e.g. "plain" or "heights"
+  bytes  extrinsics_json     = 4; // X_AB, A<-IMU, per-lidar factory cal, optional per-sensor transport time_offset_us
+}
+
+message CaptureStop {
+  uint64 wall_stop_us = 1;
+  uint64 final_seq    = 2;
+  uint64 udp_drops_a  = 3;
+  uint64 udp_drops_b  = 4;
+}
+
+// Published on rig.<capture_id>.batch (~100 ms / ~184 KB per message for dual VLP-16)
+message RawBatch {
+  string capture_id        = 1;
+  uint64 batch_seq         = 2; // monotonic 0, 1, 2, ...
+  uint64 wall_start_us     = 3; // 3040 CLOCK_MONOTONIC us when batch opened
+  repeated RawFrame frames = 4;
+}
+
+message RawFrame {
+  SensorSource source       = 1;
+  uint32       rx_offset_us = 2; // us since RawBatch.wall_start_us (3040 CLOCK_MONOTONIC)
+  bytes        payload      = 3; // unmodified 1206 B VLP-16 packet or N*20 B IMU records
+}
+
+// Wrapper for length-delimited .pbseq archive files (rig.pbseq)
+message ArchiveRecord {
+  oneof record {
+    CaptureMeta meta  = 1;
+    RawBatch    batch = 2;
+  }
+}
+
+// Emitted by pcv-mapper -> pcv-scene-server (packed bytes, never repeated Point)
+message PlacedCloud {
+  string          capture_id        = 1;
+  uint64          spin_seq          = 2;
+  uint64          timestamp_us      = 3;
+  repeated double pose_t            = 4; // [tx, ty, tz] metres
+  repeated double pose_q            = 5; // [qx, qy, qz, qw] unit quaternion
+  uint32          point_count       = 6;
+  bytes           points_xyzi_f32le = 7; // packed 16 B/point (x,y,z,intensity f32 LE)
+}

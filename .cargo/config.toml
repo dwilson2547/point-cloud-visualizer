@@ -1,0 +1,4 @@
+# Wyse 3040 (Atom x5-Z8350) and Wyse 5070 (Celeron J4105) support SSE4.2 and
+# AES-NI, NOT AVX/AVX2. Target SSE4.2 explicitly so binaries run on all hosts.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+sse4.2"]

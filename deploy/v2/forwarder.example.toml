@@ -1,0 +1,30 @@
+# PCV v2 Edge Forwarder configuration (/etc/pcv/forwarder.toml on Wyse 3040)
+# Any field can also be overridden by PCV_<UPPER_NAME> environment variables.
+
+nats_url = "nats://192.168.1.200:4222"
+rig_id = "rig01"
+
+lidar_a_bind = "0.0.0.0:2368"
+lidar_b_bind = "0.0.0.0:2369"
+imu_listen = "127.0.0.1:8765"
+sensor_check_timeout_ms = 5000
+
+# 10 msg/s steady-state cadence (100 ms) or 768 KB ceiling (< 1 MB NATS max_payload)
+batch_ms = 100
+batch_max_bytes = 786432
+
+# JetStream ack & circuit breaker
+ack_timeout_ms = 500
+max_retries = 3
+cb_fail_window = 10
+cb_open_failures = 3
+cb_probe_ms = 2000
+
+# Buffered USB3 SSD spool (never point at eMMC!)
+spool_dir = "/mnt/pcv-buffer/spool"
+spool_ram_buf_mb = 8
+spool_flush_pct = 50
+spool_flush_ms = 500
+
+# Kernel UDP socket receive buffer (8 MB per lidar)
+udp_rcvbuf_bytes = 8388608

@@ -1,0 +1,16 @@
+[Unit]
+Description=PCV v2 NATS JetStream Broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=daniel
+Group=daniel
+ExecStart=/usr/local/bin/nats-server -c /etc/pcv/nats-server.conf
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
