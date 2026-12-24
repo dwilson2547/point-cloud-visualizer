@@ -168,25 +168,76 @@ zero GC tail spikes, compile-time safe multi-core chunk sharding when single-thr
    - Storage: `file`, Retention: `limits` (e.g., `max_bytes: 50GB` or pruned by `pcv-archiver` once verified on disk), Deduplication window: `10m`.
    - Carries 40 ms batched raw sensor envelopes for one capture.
 
-### Binary batch envelope (`rig.<capture_id>.batch`)
+### Message contract: Protobuf (`proto3` + `prost`)
 
-Fixed little-endian framing, zero JSON parsing on the hot path:
+All cross-process and on-disk message contracts are defined in a single `proto/pcv/v2/capture.proto`
+source of truth (generated into Rust via `prost` in `crates/pcv-proto`, and into Python via `protoc`
+for `odometry/` and `alignment/`). No hand-rolled binary headers.
 
+```protobuf
+syntax = "proto3";
+package pcv.v2;
+
+enum SensorSource {
+  SENSOR_SOURCE_UNSPECIFIED = 0;
+  LIDAR_A = 1;
+  LIDAR_B = 2;
+  IMU     = 3;
+}
+
+message CaptureMeta {
+  string capture_id = 1;
+  oneof event {
+    CaptureStart start = 2;
+    CaptureStop  stop  = 3;
+  }
+}
+
+message CaptureStart {
+  uint64 wall_start_us = 1;
+  string rig_id        = 2;
+  string calibration_profile = 3; // e.g. "plain" or "heights"
+  bytes  extrinsics_json     = 4; // X_AB, A<-IMU, per-lidar factory cal
+}
+
+message CaptureStop {
+  uint64 wall_stop_us  = 1;
+  uint64 final_seq     = 2;
+  uint64 udp_drops_a   = 3;
+  uint64 udp_drops_b   = 4;
+}
+
+// Published on rig.<capture_id>.batch (~40 ms / ~73 KB per message)
+message RawBatch {
+  string capture_id    = 1;
+  uint64 batch_seq     = 2; // monotonic 0, 1, 2, ...
+  uint64 wall_start_us = 3; // 3040 monotonic/wall µs when batch opened
+  repeated RawFrame frames = 4;
+}
+
+message RawFrame {
+  SensorSource source       = 1;
+  uint32       rx_offset_us = 2; // µs since RawBatch.wall_start_us
+  bytes        payload      = 3; // unmodified 1206 B VLP-16 packet or N*20 B IMU records
+}
+
+// Emitted by pcv-mapper -> pcv-scene-server (packed bytes, never repeated Point)
+message PlacedCloud {
+  string capture_id        = 1;
+  uint64 spin_seq          = 2;
+  uint64 timestamp_us      = 3;
+  repeated double pose_t   = 4; // [tx, ty, tz] metres
+  repeated double pose_q   = 5; // [qx, qy, qz, qw] unit quaternion
+  uint32 point_count       = 6;
+  bytes  points_xyzi_f32le = 7; // packed 16 B/point (x,y,z,intensity f32 LE)
+}
 ```
-Header (24 bytes):
-  u32  magic           = 0x50435632 ('PCV2')
-  u16  version         = 1
-  u16  flags           = 0 (bit 0: zstd-compressed body, optional)
-  u64  batch_seq       = monotonic 0, 1, 2, ... per capture_id
-  u64  wall_start_us   = 3040 monotonic/wall µs when batch opened
 
-Repeated frame records (until end of payload):
-  u8   source_id       = 1 (lidar_a), 2 (lidar_b), 3 (imu)
-  u8   reserved        = 0
-  u16  payload_len     = 1206 (VLP-16 packet) or N*20 (IMU records)
-  u32  rx_offset_us    = µs since wall_start_us when received on 3040
-  u8[] payload         = exact unmodified sensor bytes
-```
+- **Overhead:** ~6 B per `RawFrame` (~360 B out of a 73 KB `RawBatch`, <0.5%); `prost` encodes/decodes
+  a 73 KB batch in microseconds with zero-copy `bytes::Bytes` buffers.
+- **Archives (`~/pcv-recordings/<capture_id>/rig.pbseq`):** Simple length-delimited (`u32 LE` + bytes)
+  stream of serialized `CaptureMeta` / `RawBatch` protobuf messages (standard protobuf length-delimited
+  format).
 
 ### Publish & deduplication contract
 
@@ -206,7 +257,7 @@ Repeated frame records (until end of payload):
 
 | Failure Mode | What Happens in v2 | Data Loss? | Recovery |
 |---|---|---|---|
-| **Wi-Fi drops mid-walk (seconds to minutes)** | `pcv-edge-forwarder` UDP goroutines keep draining `:2368` / `:2369` (8 MB `SO_RCVBUF`) and IMU TCP; batcher writes finished 40 ms envelopes to `/mnt/pcv-buffer/spool/<capture_id>/` (sequential segment files). | **0** (up to 445 GB SSD capacity) | On Wi-Fi reconnect, forwarder drains spooled segments in strict `batch_seq` order before resuming live publish. JetStream `Nats-Msg-Id` drops any duplicate sent right as the link broke. |
+| **Wi-Fi drops mid-walk (seconds to minutes)** | `pcv-edge-forwarder` Tokio UDP tasks keep draining `:2368` / `:2369` (8 MB `SO_RCVBUF`) and IMU TCP; batcher writes finished 40 ms `RawBatch` protobufs to `/mnt/pcv-buffer/spool/<capture_id>/` (sequential segment files). | **0** (up to 445 GB SSD capacity) | On Wi-Fi reconnect, forwarder drains spooled segments in strict `batch_seq` order before resuming live publish. JetStream `Nats-Msg-Id` drops any duplicate sent right as the link broke. |
 | **User hits Stop while out of Wi-Fi range** | Forwarder flushes final batch + `stop` meta to `/mnt/pcv-buffer/spool/<capture_id>/` and exits cleanly after optional wait. | **0** | Background drain daemon (or next capture startup) pushes remaining spooled captures to JetStream. |
 | **3040 SSD missing at boot or unplugged** | `/mnt/pcv-buffer` remains `chattr +i` on eMMC (existing setup). Forwarder refuses to write to eMMC, reports degraded status to `pcv-edge-ctl` / phone, streams live only while Wi-Fi is up. | Only if Wi-Fi also drops while SSD absent | Plug SSD back in; systemd mounts `/mnt/pcv-buffer`. |
 | **`pcv-mapper` lags behind (e.g. `0.10 m` on a fast walk)** | JetStream retains unacked messages on 5070 SSD. Forwarder and archiver are completely unaffected. | **0** | Mapper catches up smoothly after the walk; live viewer shows current progress + lag indicator. |
