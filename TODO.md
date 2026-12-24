@@ -1,72 +1,18 @@
-# TODO
+# TODO — point-cloud-visualizer (v2)
 
-Open work only. What is done is in `CHANGELOG.md` and the docs. Checked against the code on 2026-12-22.
+Open work for the v2 Rust + NATS JetStream + Derivation DAG system.
+Completed milestones live in [`CHANGELOG.md`](CHANGELOG.md).
 
+## Up Next
 
-## On hold: design review
-
-- [ ] The user is having the project reviewed and a design document written (2026-12-23). No new pipeline work before that.
-      Decided so far: NATS JetStream as the broker for raw packets, not installed yet (`docs/decisions/0011`).
-
-## Next: which odometry (`docs/rko-lio.md`, `docs/reference-walks.md`)
-
-RKO-LIO at 0.10 m came out ahead on both walks so far. Neither has fast turns or a plain hallway, so nothing is decided and
-no default has changed.
-
-- [ ] Record two or three more walks, one of them rough: fast turns, a plain hallway. Park the rig for at least 2 s at the
-      start and at the end, in the same place.
-- [ ] Run each through both engines at 0.10 and 0.25 m (`e2e/measure.ts`), and add a short cut of the rough one to
-      `npm run e2e`.
-- [ ] Then decide the engine and the voxel size. `join-walk` still matches with 0.25 m; 0.10 m gave walls 10-20 % thinner and
-      took about 1.5 times as long on the 5070.
-- [ ] The IMU's position is known from CAD and roughly confirmed, but using it made one map worse (`docs/rko-lio.md`, "Where the
-      IMU sits"). Take the angular acceleration over more gyro readings, and test on a walk with fast turns.
-- [ ] RKO-LIO at 0.10 m was the only setting that never slipped with a few spins missing (`docs/rko-lio.md`, "Spins left out"). See
-      whether that holds on the next walks.
-- [ ] Choose between the calibrations `plain` and `heights` on the next walks. `heights` gave slightly thinner walls on three
-      (`docs/dual-vlp16-head.md`).
-
-## Recordings that can lose data (`docs/phone-control.md`, `docs/recording-away-from-home.md`)
-
-- [ ] **Before the next walk:** install the new forwarder on the Wyse 3040 (`git pull`, then `edge/pcv-edge-ctl/install.sh` for
-      the longer stop time and the UDP buffer). Until then it can still shuffle or lose packets when the link breaks.
-- [ ] Then a real dropout of several minutes, and a Stop out of range followed by `--deliver`.
-
-## Live map on the 5070 (`docs/wyse-5070-server-node.md`)
-
-- [ ] One live map from both lidars (`src/live-join.ts`): replayed on the 5070 on 2026-12-23, not installed. It keeps up
-      at 0.25 m but turned 5 to 8° less than the full join. Find out why, then a real capture with the viewer open. Results and
-      steps in `docs/dual-vlp16-head.md`.
-- [ ] It falls behind after about 3 minutes with a viewer open (not without one, since `61f6ee7`): the viewer's map tile refresh
-      (`refreshLiveBases`) grows with the map. Replay the same walk for its full 262 s with a viewer on each server.
-- [ ] The live maps of each lidar fall behind by up to a minute on a fast walk (`docs/issues/2026_12_23_data_dropped_when_behind.md`).
-
-## Storage
-
-- [ ] A cleaner for finished captures (user's idea, 2026-12-20: keep the finished scene, wipe or archive the rest; not
-      decided). Measured on `walk-2026-12-20-221715`, both lidars, 262 s, GB per hour: batch logs (`.log`) 28.4, raw 6.8, map
-      chunks 3.4. The logs can go once the final map is made: a replay of the raw rebuilds them, but alignment reads them, so
-      not before. Raw, tested on 49 MB of B: `xz -6` leaves 43 %; with azimuth, distance and reflectivity stored separately and
-      distances as differences per laser, 28 % (gzip 32 %). Try the raw of a whole session and one replay from the archive
-      before anything is deleted.
-- [ ] The 5070 has the old recordings twice: `~/pcv-data/data.zip` (29 GB) and unpacked beside it (47 GB). The tests use the
-      unpacked ones. Compare them before deleting either.
-
-## Hosts and checks
-
-- [ ] Skull Canyon NUC as a spare worker: set up on 2026-12-22 (`ssh sls`), 2.3 times as fast as the 5070 on the house
-      walk. Nothing sends it jobs by itself yet: copy a recording with `scripts/recordings` and run there.
-- [ ] Wyse 3040: boot without the SSD. No failed units, nothing written under `/mnt/pcv-buffer`, and the SSD mounts when
-      plugged in afterwards.
-- [ ] Wyse 3040: pull the SSD while it is mounted, and check that the mount stops and the copy restarts on replug.
-- [ ] Phone page: join a second network from it, and open it with the phone offline.
-- [ ] `test/pipeline-runs.test.ts` fails where `python3` has no numpy (the laptop, 2026-12-22): `src/pipeline-runs.ts` starts the
-      plain `python3`. Give it a setting for the interpreter, as `ODOM_WORKER_PYTHON` is for the odometry.
-- [ ] Optional: DHCP reservations for the 5070 at home (`.126` cable, `.127` Wi-Fi), so the `5070n1` / `5070n1-wifi` SSH aliases
-      keep working. `5070n1.local` works without them.
-
-## Viewer
-
-- [ ] The **connect** button (under **advanced**) has a second copy of the pipeline panel's code inside its click handler
-      (`public/viewer.js`, since 0.9.17), so each click adds the panel's listeners and timers again. Found by reading; effect
-      in use not tested.
+- [ ] **Slice C — Derivation DAG UI polish & presets**
+  - Visual lineage / chain indicator in the Pipeline Rail showing `map -> clean -> floater -> planes -> clusters`.
+  - One-click preset button (e.g. "Standard Cleanup + Planes + Clusters") that queues the common chain on the active map.
+  - Optional 3D wireframe bounding boxes + cluster size/label hover tooltip in `public/viewer.js` using `artifacts/<run_id>.clusters.json`.
+- [ ] **Live capture end-to-end validation with multi-map layout**
+  - Run a fresh live walk from `3040tc-1` → `5070n1` to verify `pcv-archiver` (`rig.pbseq`) + `pcv-mapper` (`0.25 m` live) + `pcv-scene-server` (`maps/default/`) + offline `0.10 m` refine on a newly recorded session.
+- [ ] **Segmentation quality iterations (optional)**
+  - Evaluate `planes` + `clusters` on a `0.10 m` refined map and on outdoor/multi-floor walks.
+  - Consider merging co-planar wall fragments or splitting oversized furniture clusters (e.g. touching desk + chair) with surface-normal discontinuities or vertical slicing.
+- [ ] **Loop closure / offline pose graph (`alignment/`)**
+  - Wire `alignment/` as an optional map-level stage or post-refine pass if multi-room drift becomes visible on longer walks.

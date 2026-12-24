@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Derivation DAG: Multi-map refine, GPU timeline, normal-guided planes & DBSCAN object clustering (2026-12-24)
+
+- **GPU timeline scrubbing (`q8_chunk_v3`)**: added per-voxel `first_spin`/`last_spin` + `trajectory.bin` (`PCVT`) so scrubbing replays frame-by-frame on the GPU without re-streaming geometry.
+- **Slice A — Multi-map sessions & offline `0.10 m` refine**: sessions now hold multiple `maps/<map_run_id>/` directories alongside immutable `rig.pbseq` and per-map `placed.pbseq`. Live capture runs at `0.25 m` with headroom; `POST /sessions/:id/maps` runs `pcv-mapper --offline-pbseq` at `0.10 m` and the viewer switches maps in-place over WebSocket.
+- **Slice B — `.pcvl` label layers & GPU attribute streaming**: added `VoxelLabels` (`.pcvl` + `.json`), `chunk_labels` WebSocket frames (`2 B/pt` aligned 1:1 with `q8_chunk_v3`), GPU `aLabel` shader coloring/visibility, and `#label-bar` class chips.
+- **Normal-guided voxel region growing (`planes`)**: replaced initial global RANSAC (which produced 12 horizontal slices and 0 walls) with parallel 3×3 local PCA normals + curvature-ordered BFS + local 1 m² XY Z-envelope classification (`Floor`, `Wall`, `Ceiling`, `Plane`). Verified on `walk-2026-12-20-221715`: 2.08 s, 135 planes, 149.8K wall / 54.7K floor / 81.3K ceiling / 10.2K mid-height plane voxels.
+- **DBSCAN object clustering (`clusters`)**: chains from `planes` (inheriting ancestor masks), excludes `Floor`/`Wall`/`Ceiling` + `plane_margin_m` while keeping mid-height `Plane` surfaces (beds/tables/counters), and segments individual objects into `.pcvl` + `clusters.json` with 15-color GPU palette cycling. Verified on `walk-2026-12-20-221715`: 1.06 s, 84 object clusters.
+- **Repo cleanup**: removed retired v1 TypeScript server (`src/`, `test/`, `package.json`, `clients/kiss-icp/`, superseded v1 docs), rewrote `README.md` and `TODO.md` for v2, and added project-local `CLAUDE.md`.
+
 ### v2 Rust + NATS JetStream architecture & composable post-processing pipeline (2026-12-24)
 
 - Replaced the dual-server v1 ingest/viewer stack with a single Rust + NATS JetStream + Protobuf pipeline (`pcv-edge-forwarder` on `3040tc-1`; `pcv-nats`, `pcv-archiver`, `pcv-mapper`, and `pcv-scene-server` on `5070n1:8080`) featuring live dual-VLP-16 + BNO085 fusion, range-colored blue-to-yellow `q8_chunk_v2` streaming, and BLE phone app `/healthz` compatibility.
