@@ -171,7 +171,8 @@ So the shuffle damages the map around scan 619, but it does **not** cause the re
 
 The forwarder logged `rcvbuf_bytes=425984`, `net.core.rmem_max` was 212992, and `/etc/sysctl.d/60-pcv-udp-buffer.conf` was
 missing. `edge/pcv-edge-ctl/install.sh:36` writes that file, so the script was not run after the change. The design's failure
-table relies on 8 MB. Measured earlier in this review; the 3040 was offline when these notes were written.
+table relies on 8 MB. Measured earlier in this review. (Corrected 2026-12-24: this
+said the 3040 was offline when the notes were written. It was online; see `claude_review_2.md`.)
 
 **Fix:** run the install script, and have the forwarder warn loudly when it gets less than it asked for.
 
