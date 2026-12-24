@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### v2 Rust + NATS JetStream architecture & composable post-processing pipeline (2026-12-24)
+
+- Replaced the dual-server v1 ingest/viewer stack with a single Rust + NATS JetStream + Protobuf pipeline (`pcv-edge-forwarder` on `3040tc-1`; `pcv-nats`, `pcv-archiver`, `pcv-mapper`, and `pcv-scene-server` on `5070n1:8080`) featuring live dual-VLP-16 + BNO085 fusion, range-colored blue-to-yellow `q8_chunk_v2` streaming, and BLE phone app `/healthz` compatibility.
+- Added composable, chainable post-processing stages (`clean` 3D DDA ray-trace validation, `floater` neighborhood outlier cleanup, and binary `export` PLY) backed by serve-time `.pcvm` voxel masks and cached `ray_counts.pcvr` pass-through counts, with parent-run chaining and per-run layer toggles in the viewer Pipeline Rail.
+- Verified on Wyse 5070 (`5070n1`) against real walks: `walk-2026-12-23-112457` (1,548 spins, 8.17M rays: `clean` 8.94 s, chained `floater` 882 ms, `export` 163 ms) and `walk-2026-12-20-221715` (2,613 spins, 10.88M rays: `clean` 9.59 s, chained `floater` 392 ms, cached re-sweep 105 ms).
+
+Screenshot (post ray-trace + floater cleanup): `docs/screenshots/2026-12-24/v2-post-cleanup-re-construction.png`.
+
 ### No data is left out
 
 - A server that is behind reads on from the recording; the map is late instead of incomplete. A new connection continues the
