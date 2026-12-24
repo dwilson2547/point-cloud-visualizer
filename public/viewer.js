@@ -1852,7 +1852,8 @@ function renderRail() {
     if (stage.id === 'trim') cards.push(renderTrimCard(stage));
     else if (stage.id === 'align') cards.push(renderAlignCard(stage));
     else if (stage.kind === 'mask' || stage.id === 'clean') cards.push(renderMaskStageCard(stage));
-    else if (stage.kind === 'job') cards.push(renderJobCard(stage));
+    else if (stage.kind === 'labels') cards.push(renderLabelStageCard(stage));
+    else if (stage.kind === 'job' || stage.kind === 'geometry') cards.push(renderJobCard(stage));
   }
   railCards.innerHTML = cards.join('');
   wireStageCards();
@@ -2042,6 +2043,55 @@ function renderCleanBars(summary) {
     <div class="body">removed ${summary.removed_pct}% of ${compactPts(Number(summary.total_voxels) || 0)} voxels</div>`;
 }
 
+function renderLabelStageCard(stage) {
+  const runs = runsFor(stage.id);
+  const activeRun = runs.find((r) => r.status === 'running' || r.status === 'queued');
+  const doneRuns = runs.filter((r) => r.status === 'done');
+  const failedRun = runs.find((r) => r.status === 'failed');
+  const last = doneRuns[0] || failedRun || null;
+  const latestDone = doneRuns[0] || null;
+  const isViewingThisStage = Boolean(latestDone && activeLabelRunId && doneRuns.some((r) => r.id === activeLabelRunId));
+  const paramInputs = (stage.params || [])
+    .map(
+      (p) => `<div class="param-row"><label title="${escapeHtml(p.doc)}">${p.name}</label>
+        <input type="number" id="${stage.id}-param-${p.name}" min="${p.min ?? 0}" step="${p.step ?? 1}"
+          value="${last && last.params && Number.isFinite(last.params[p.name]) ? last.params[p.name] : p.default}" /></div>`,
+    )
+    .join('');
+  const summaryHtml = last && last.summary && last.summary.planes_found != null
+    ? `<div class="body">${last.summary.planes_found} planes · floor ${compactPts(last.summary.floor_voxels || 0)} · wall ${compactPts(last.summary.wall_voxels || 0)} · ceil ${compactPts(last.summary.ceiling_voxels || 0)}</div>`
+    : '';
+  const history = runs
+    .slice(0, 5)
+    .map((r) => {
+      const viewing = r.status === 'done' && activeLabelRunId === r.id;
+      const parentTag = r.parent_run_id ? ` ← ${r.parent_run_id.split('-')[0]}` : '';
+      return `<div class="run-item"><span class="meta">${escapeHtml(r.id)}${escapeHtml(parentTag)} · ${escapeHtml(r.status)}${
+        r.duration_ms ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : ''
+      }${r.summary && r.summary.planes_found != null ? ` · ${r.summary.planes_found}p` : ''}</span>${
+        r.status === 'done'
+          ? `<button data-label-use="${r.id}" class="${viewing ? 'on' : ''}" title="toggle GPU label colors">${viewing ? 'viewing' : 'view'}</button><button data-run-view="${r.id}" title="delete this run record">✕</button>`
+          : ''
+      }</div>`;
+    })
+    .join('');
+  const err = failedRun && failedRun.error ? `<div class="err">${escapeHtml(failedRun.error)}</div>` : '';
+  return `<div class="stage-card" id="card-${stage.id}">
+    <div class="card-head"><span class="num-badge">${stage.order}</span>
+      <span class="card-title">${stage.label}</span>${ribbonHtml(activeRun || last)}</div>
+    <div class="body">${renderParentSelect(stage.id)}${paramInputs}
+      <div class="param-row">
+        <button id="${stage.id}-run" class="primary">${activeRun ? 'running…' : doneRuns.length ? 're-run' : 'run'}</button>
+        <button id="${stage.id}-layer" data-label-layer="${latestDone ? latestDone.id : ''}" class="${isViewingThisStage ? 'on' : ''}" ${latestDone ? '' : 'disabled'}>labels ${isViewingThisStage ? 'on' : 'off'}</button>
+      </div>
+      ${summaryHtml}
+      ${activeRun ? '' : history ? `<div class="run-list">${history}</div>` : ''}
+      ${err}
+      ${!runs.length ? '<div class="empty">never run — defaults suggested</div>' : ''}
+    </div>
+  </div>`;
+}
+
 function renderJobCard(stage) {
   const runs = runsFor(stage.id);
   const activeRun = runs.find((r) => r.status === 'running' || r.status === 'queued');
@@ -2126,6 +2176,23 @@ function wireStageCards() {
       renderRail();
     });
   }
+  for (const btn of railCards.querySelectorAll('[data-label-layer], [data-label-use]')) {
+    btn.addEventListener('click', () => {
+      const runId = btn.dataset.labelLayer || btn.dataset.labelUse;
+      if (!runId) return;
+      if (activeLabelRunId === runId) {
+        setActiveLabelRun(null);
+        sendView();
+        renderRail();
+        if (lastSessions.length) renderSessions(lastSessions, Date.now());
+      } else {
+        const run = railRuns.find((r) => r.id === runId);
+        if (run) {
+          switchDerivation(currentSession, currentMapRunId, run.parent_run_id || null, run);
+        }
+      }
+    });
+  }
   for (const btn of railCards.querySelectorAll('[data-run-view]')) {
     btn.addEventListener('click', () => {
       const runId = btn.dataset.runView;
@@ -2133,6 +2200,10 @@ function wireStageCards() {
       if (activeMaskId === runId) {
         activeMaskId = null;
         rayCleanOn = false;
+        viewDirty = true;
+      }
+      if (activeLabelRunId === runId) {
+        setActiveLabelRun(null);
         viewDirty = true;
       }
       void railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs/${runId}${mapQuery()}`, { method: 'DELETE' })
@@ -2241,18 +2312,23 @@ async function fetchInstalledCorrections() {
 function pollRun(runId) {
   if (railPollTimer) clearTimeout(railPollTimer);
   const tick = async () => {
+    let finishedRun = null;
     try {
       const run = await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs/${runId}${mapQuery()}`);
       if (run.status === 'running') {
         railPollTimer = setTimeout(tick, 1500);
         return;
       }
+      finishedRun = run;
     } catch (error) {
       // run vanished (deleted) or server gone: stop polling quietly
     }
     railPollTimer = null;
     refreshRail();
     void refreshSessions();
+    if (finishedRun && finishedRun.status === 'done' && finishedRun.label_file) {
+      switchDerivation(currentSession, currentMapRunId, finishedRun.parent_run_id || null, finishedRun);
+    }
   };
   railPollTimer = setTimeout(tick, 1200);
   refreshRail();
