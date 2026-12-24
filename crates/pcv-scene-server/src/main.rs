@@ -78,6 +78,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let disk_bytes = dir_size_bytes(&state.data_dir);
     Json(serde_json::json!({
         "status": "ok",
+        "instance": "pcv-scene-server-v2",
+        "ingestFormats": ["nats-jetstream-v2"],
         "sessions": sessions,
         "active_viewers": active_viewers,
         "total_fused_batches": total_batches,
@@ -316,6 +318,7 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/health", get(health_handler))
+        .route("/healthz", get(health_handler))
         .route("/sessions", get(sessions_handler))
         .route("/sessions/{id}/finalize", post(finalize_session_handler))
         .route("/sessions/{id}/trim", get(empty_obj).delete(empty_obj))
