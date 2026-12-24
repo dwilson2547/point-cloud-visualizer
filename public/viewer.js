@@ -57,6 +57,8 @@ helperScene.add(new THREE.AxesHelper(1));
 // spacing 0 means "no known spacing" (the raw live overlay) → a fixed pixel size.
 // Colour is written as-is (the u8 values are already display sRGB) and alpha carries
 // log2 view depth for the EDL pass; 0 alpha means "no point here".
+const MAX_GPU_LABELS = 16;
+const defaultLabelPalette = Array.from({ length: MAX_GPU_LABELS }, () => new THREE.Vector3(0.4, 0.45, 0.55));
 const splatUniforms = {
   uProjScale: { value: 1 }, // drawing-buffer px per metre at 1 m depth
   uScale: { value: 1.4 },
@@ -65,15 +67,27 @@ const splatUniforms = {
   uFixedPx: { value: 2 },
   uMinSpin: { value: -1.0 },
   uMaxSpin: { value: 1e12 },
+  uLabelMode: { value: 0.0 },
+  uLabelPalette: { value: defaultLabelPalette },
+  uLabelVisible: { value: new Array(MAX_GPU_LABELS).fill(1.0) },
 };
 const SPLAT_VERTEX = /* glsl */ `
-  uniform float uProjScale, uScale, uMinPx, uMaxPx, uFixedPx, uSpacing, uMinSpin, uMaxSpin;
+  uniform float uProjScale, uScale, uMinPx, uMaxPx, uFixedPx, uSpacing, uMinSpin, uMaxSpin, uLabelMode;
+  uniform vec3 uLabelPalette[16];
+  uniform float uLabelVisible[16];
   attribute vec3 color;
   attribute float aFirstSpin;
+  attribute float aLabel;
   varying vec3 vColor;
   varying float vLogDepth;
   void main() {
     if (aFirstSpin < uMinSpin || aFirstSpin > uMaxSpin) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
+    int lid = int(clamp(floor(aLabel + 0.5), 0.0, 15.0));
+    if (uLabelMode > 0.5 && uLabelVisible[lid] < 0.5) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       gl_PointSize = 0.0;
       return;
@@ -84,7 +98,7 @@ const SPLAT_VERTEX = /* glsl */ `
     gl_PointSize = uSpacing > 0.0
       ? clamp(uScale * uSpacing * uProjScale / depth, uMinPx, uMaxPx)
       : uFixedPx;
-    vColor = color;
+    vColor = uLabelMode > 0.5 ? uLabelPalette[lid] : color;
     vLogDepth = log2(depth) + 16.0; // > 0 for any depth past 15 µm
   }
 `;
@@ -564,12 +578,15 @@ function attachBuffers(entry) {
   const posAttr = new THREE.BufferAttribute(entry.positions, 3);
   const colAttr = new THREE.BufferAttribute(entry.colors, 3, true);
   const spinAttr = new THREE.BufferAttribute(entry.firstSpins, 1);
+  const labelAttr = new THREE.BufferAttribute(entry.labels, 1);
   posAttr.setUsage(THREE.DynamicDrawUsage);
   colAttr.setUsage(THREE.DynamicDrawUsage);
   spinAttr.setUsage(THREE.DynamicDrawUsage);
+  labelAttr.setUsage(THREE.DynamicDrawUsage);
   geometry.setAttribute('position', posAttr);
   geometry.setAttribute('color', colAttr);
   geometry.setAttribute('aFirstSpin', spinAttr);
+  geometry.setAttribute('aLabel', labelAttr);
 }
 
 function updateBounds(chunkKey, entry) {
@@ -592,6 +609,8 @@ function ingestBaseChunk(header, buffer) {
     positions: new Float32Array(capacity * 3),
     colors: new Uint8Array(capacity * 3),
     firstSpins: new Float32Array(capacity),
+    labels: new Float32Array(capacity),
+    version: header.version ?? 0,
     count,
     capacity,
     box: new THREE.Box3().makeEmpty(),
@@ -620,25 +639,42 @@ function appendBaseChunk(header, buffer) {
     const positions = new Float32Array(capacity * 3);
     const colors = new Uint8Array(capacity * 3);
     const firstSpins = new Float32Array(capacity);
+    const labels = new Float32Array(capacity);
     positions.set(entry.positions.subarray(0, entry.count * 3));
     colors.set(entry.colors.subarray(0, entry.count * 3));
     firstSpins.set(entry.firstSpins.subarray(0, entry.count));
+    labels.set(entry.labels.subarray(0, entry.count));
     entry.positions = positions;
     entry.colors = colors;
     entry.firstSpins = firstSpins;
+    entry.labels = labels;
     entry.capacity = capacity;
     attachBuffers(entry);
   }
   decodePoints(buffer, added, entry.positions, entry.colors, entry.firstSpins, entry.count, header);
+  entry.version = header.version ?? entry.version;
   extendBox(entry.box, entry.positions, entry.count, needed);
   const geometry = entry.points.geometry;
   geometry.getAttribute('position').needsUpdate = true;
   geometry.getAttribute('color').needsUpdate = true;
   geometry.getAttribute('aFirstSpin').needsUpdate = true;
+  geometry.getAttribute('aLabel').needsUpdate = true;
   entry.count = needed;
   updateBounds(header.chunk_key, entry);
   basePointCount += added;
   stats.deltaBytes += buffer.byteLength;
+}
+
+function ingestChunkLabels(header, buffer) {
+  const entry = baseChunks.get(header.chunk_key);
+  if (!entry || header.point_count !== entry.count) return;
+  const src = new Uint16Array(buffer, 0, header.point_count);
+  for (let i = 0; i < header.point_count; i++) {
+    entry.labels[i] = src[i];
+  }
+  const attr = entry.points.geometry.getAttribute('aLabel');
+  if (attr) attr.needsUpdate = true;
+  markDirty();
 }
 
 function disposeBaseChunk(chunkKey) {
@@ -741,7 +777,13 @@ function connect(sessionId, mapRunId = null, maskId = null) {
     markDirty(); // new chunk/batch content: the next frame must show it
     if (typeof ev.data === 'string') {
       const msg = JSON.parse(ev.data);
-      if (msg.type === 'chunk_update' || msg.type === 'chunk_bootstrap' || msg.type === 'chunk_lod' || msg.type === 'chunk_delta') {
+      if (
+        msg.type === 'chunk_update' ||
+        msg.type === 'chunk_bootstrap' ||
+        msg.type === 'chunk_lod' ||
+        msg.type === 'chunk_delta' ||
+        msg.type === 'chunk_labels'
+      ) {
         pendingHeader = msg; // binary payload follows next
       } else if (msg.type === 'chunk_drop') {
         disposeBaseChunk(msg.chunk_key);
@@ -778,16 +820,84 @@ function connect(sessionId, mapRunId = null, maskId = null) {
       ingestBaseChunk(header, ev.data);
     } else if (header.type === 'chunk_delta') {
       appendBaseChunk(header, ev.data);
+    } else if (header.type === 'chunk_labels') {
+      ingestChunkLabels(header, ev.data);
     } else {
       ingestOverlay(header, ev.data); // chunk_update or chunk_bootstrap
     }
   };
 }
 
-function switchDerivation(sessionId, mapRunId, maskId = null) {
+let activeLabelRunId = null;
+const labelBarEl = document.getElementById('label-bar');
+
+function setActiveLabelRun(run) {
+  if (!run || !run.label_file) {
+    activeLabelRunId = null;
+    splatUniforms.uLabelMode.value = 0.0;
+    if (labelBarEl) {
+      labelBarEl.classList.remove('open');
+      labelBarEl.innerHTML = '';
+    }
+    markDirty();
+    return;
+  }
+  activeLabelRunId = run.id;
+  const classes = (run.summary && Array.isArray(run.summary.classes) && run.summary.classes) || [
+    { id: 0, name: 'Unlabeled', color: [100, 116, 139] },
+    { id: 1, name: 'Floor', color: [34, 197, 94] },
+    { id: 2, name: 'Wall', color: [59, 130, 246] },
+    { id: 3, name: 'Ceiling', color: [245, 158, 11] },
+    { id: 4, name: 'Plane', color: [168, 85, 247] },
+  ];
+  for (let i = 0; i < MAX_GPU_LABELS; i++) {
+    splatUniforms.uLabelVisible.value[i] = 1.0;
+  }
+  for (const c of classes) {
+    if (c.id >= 0 && c.id < MAX_GPU_LABELS && Array.isArray(c.color)) {
+      splatUniforms.uLabelPalette.value[c.id].set(c.color[0] / 255, c.color[1] / 255, c.color[2] / 255);
+    }
+  }
+  splatUniforms.uLabelMode.value = 1.0;
+  if (labelBarEl) {
+    labelBarEl.innerHTML = '';
+    for (const c of classes) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'label-chip';
+      const sw = document.createElement('span');
+      sw.className = 'label-swatch';
+      sw.style.background = `rgb(${c.color[0]},${c.color[1]},${c.color[2]})`;
+      chip.append(sw, document.createTextNode(c.name));
+      chip.addEventListener('click', () => {
+        const next = splatUniforms.uLabelVisible.value[c.id] > 0.5 ? 0.0 : 1.0;
+        splatUniforms.uLabelVisible.value[c.id] = next;
+        chip.classList.toggle('off', next < 0.5);
+        markDirty();
+      });
+      labelBarEl.append(chip);
+    }
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'label-chip';
+    clearBtn.textContent = '×';
+    clearBtn.title = 'Exit label view';
+    clearBtn.addEventListener('click', () => {
+      setActiveLabelRun(null);
+      sendView();
+      if (lastSessions.length) renderSessions(lastSessions, Date.now());
+    });
+    labelBarEl.append(clearBtn);
+    labelBarEl.classList.add('open');
+  }
+  markDirty();
+}
+
+function switchDerivation(sessionId, mapRunId, maskId = null, labelRun = null) {
   if (sessionId !== currentSession) {
     firstData = true; // recenter onto the new session's bounds
     sessionInput.value = sessionId;
+    setActiveLabelRun(labelRun);
     connect(sessionId, mapRunId, maskId);
     if (lastSessions.length) renderSessions(lastSessions, Date.now());
     return;
@@ -802,6 +912,7 @@ function switchDerivation(sessionId, mapRunId, maskId = null) {
   }
   activeMaskId = maskId || null;
   rayCleanOn = Boolean(activeMaskId);
+  setActiveLabelRun(labelRun);
   viewDirty = true;
   sendView();
   if (lastSessions.length) renderSessions(lastSessions, Date.now());
@@ -854,6 +965,7 @@ function sendView() {
         ray_clean: rayCleanOn,
         mask_id: activeMaskId,
       },
+      label_run_id: activeLabelRunId || undefined,
       // Live overlay: the server culls each batch to this view; the cap thins it further
       // for slow links (0 = uncapped). The live-frame modes need whole batches, so they
       // force the overlay on and skip the cull; the accumulated view honours the checkbox.
@@ -1262,8 +1374,12 @@ function renderSessions(sessions, nowMs) {
           for (const r of runs) {
             const rNode = document.createElement('div');
             const isMaskRun = Boolean(r.mask_file);
+            const isLabelRun = Boolean(r.label_file);
             const isRunActive =
-              sid === currentSession && mid === currentMapRunId && activeMaskId === r.id;
+              sid === currentSession &&
+              mid === currentMapRunId &&
+              ((isLabelRun && activeLabelRunId === r.id) ||
+                (isMaskRun && !activeLabelRunId && activeMaskId === r.id));
             rNode.className = 'tree-node stage-node' + (isRunActive ? ' active' : '');
             rNode.title = `run_id: ${r.id}${r.parent_run_id ? ` ← ${r.parent_run_id}` : ''}`;
 
@@ -1276,6 +1392,8 @@ function renderSessions(sessions, nowMs) {
             rMeta.className = 'node-meta';
             if (r.summary && r.summary.kept_voxels != null) {
               rMeta.textContent = compactPts(r.summary.kept_voxels);
+            } else if (r.summary && r.summary.planes_found != null) {
+              rMeta.textContent = `${r.summary.planes_found} planes`;
             } else if (r.summary && r.summary.file) {
               const a = document.createElement('a');
               a.href = `/exports/${encodeURIComponent(r.summary.file)}`;
@@ -1288,8 +1406,12 @@ function renderSessions(sessions, nowMs) {
             rNode.append(rLbl, rBadge, rMeta);
             rNode.addEventListener('click', (ev) => {
               ev.stopPropagation();
-              if (r.status !== 'done' || !isMaskRun) return;
-              switchDerivation(sid, mid, r.id);
+              if (r.status !== 'done') return;
+              if (isLabelRun) {
+                switchDerivation(sid, mid, r.parent_run_id || null, r);
+              } else if (isMaskRun) {
+                switchDerivation(sid, mid, r.id, null);
+              }
             });
             tree.append(rNode);
           }

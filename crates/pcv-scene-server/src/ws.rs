@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use pcv_voxelstore::{
-    build_frustum, encode_q4_overlay, select_chunk_level, ChunkKey, DerivedChunk, Frustum,
-    ObservationFilter, ServeFormat, ViewCamera, VoxelStore, DEFAULT_TARGET_PX, FORMAT_XYZI_Q4_V2,
-    STRIDE_XYZI_Q4_V2,
+    build_frustum, encode_q4_overlay, select_chunk_level, ChunkKey, DerivedChunk, DerivedLabels,
+    Frustum, ObservationFilter, ServeFormat, ViewCamera, VoxelStore, DEFAULT_TARGET_PX,
+    FORMAT_XYZI_Q4_V2, STRIDE_XYZI_Q4_V2,
 };
 
 pub static NEXT_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
@@ -36,6 +36,7 @@ pub struct ViewerHandle {
     pub lod_mode: bool,
     pub frustum: Option<Frustum>,
     pub filter: ObservationFilter,
+    pub label_run_id: Option<String>,
     pub overlay: bool,
     pub overlay_max_points: Option<usize>,
     pub overlay_unculled: bool,
@@ -78,6 +79,26 @@ impl ViewerHandle {
             self.held.insert(d.chunk_key, (d.level, d.version));
         }
         ok
+    }
+
+    pub fn send_labels(
+        &mut self,
+        session_id: &str,
+        map_run_id: &str,
+        label_run_id: &str,
+        dl: DerivedLabels,
+    ) -> bool {
+        let hdr = serde_json::json!({
+            "type": "chunk_labels",
+            "session_id": session_id,
+            "map_run_id": map_run_id,
+            "chunk_key": dl.chunk_key.as_wire_key(),
+            "level": dl.level,
+            "version": dl.version,
+            "label_run_id": label_run_id,
+            "point_count": dl.point_count,
+        });
+        self.try_send(ViewerOut::Pair(hdr.to_string(), dl.payload))
     }
 
     /// Push live `chunk_update` overlay + ONLY dirty chunks touched by this spin (no O(map) scan).
@@ -196,6 +217,9 @@ impl ViewerHandle {
         };
         let filter_changed = new_filter != self.filter;
         self.filter = new_filter;
+        let new_label_run_id = msg.label_run_id.filter(|s| !s.is_empty());
+        let label_changed = new_label_run_id != self.label_run_id;
+        self.label_run_id = new_label_run_id;
         if let Some(ov) = msg.overlay {
             self.overlay = ov;
         }
@@ -265,18 +289,29 @@ impl ViewerHandle {
                     }
                 })
             };
-            if let Some(derived) = store.derive_chunk(
-                &self.session_id,
-                &self.map_run_id,
+            let sid = self.session_id.clone();
+            let mid = self.map_run_id.clone();
+            let sent_chunk = if let Some(derived) = store.derive_chunk(
+                &sid,
+                &mid,
                 key,
                 level,
                 &self.filter,
                 since_ver,
                 self.format,
             ) {
-                let sid = self.session_id.clone();
-                let mid = self.map_run_id.clone();
-                self.send_derived(&sid, &mid, derived);
+                self.send_derived(&sid, &mid, derived)
+            } else {
+                false
+            };
+            if sent_chunk || label_changed {
+                if let Some(lid) = self.label_run_id.clone() {
+                    if let Some(dl) =
+                        store.derive_chunk_labels(&sid, &mid, key, level, &self.filter, &lid)
+                    {
+                        self.send_labels(&sid, &mid, &lid, dl);
+                    }
+                }
             }
         }
     }
@@ -308,6 +343,7 @@ pub struct ViewerViewMsg {
     pub near_m: f64,
     pub far_m: f64,
     filter: Option<ViewerFilterMsg>,
+    pub label_run_id: Option<String>,
     overlay: Option<bool>,
     overlay_max_points: Option<usize>,
     overlay_unculled: Option<bool>,
@@ -383,6 +419,7 @@ pub async fn handle_viewer_ws(
         lod_mode,
         frustum: None,
         filter: ObservationFilter::default(),
+        label_run_id: None,
         overlay: true,
         overlay_max_points: None,
         overlay_unculled: false,

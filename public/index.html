@@ -144,6 +144,20 @@
       .tree-node .del-btn:hover { color: #d4564b; }
       .stage-card a.download { color: #8fb7ff; }
       .stage-card .corrections-file { font-size: 11px; }
+      #label-bar {
+        position: fixed; bottom: 56px; left: 50%; transform: translateX(-50%);
+        display: none; gap: 6px; padding: 5px 10px; border-radius: 999px;
+        background: rgba(15, 23, 42, 0.88); border: 1px solid rgba(148, 163, 184, 0.25);
+        backdrop-filter: blur(8px); z-index: 25; align-items: center; font-size: 12px;
+      }
+      #label-bar.open { display: flex; }
+      .label-chip {
+        display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px;
+        border-radius: 999px; border: 1px solid rgba(148, 163, 184, 0.35);
+        background: rgba(30, 41, 59, 0.8); color: #e2e8f0; cursor: pointer; font-size: 11px;
+      }
+      .label-chip.off { opacity: 0.35; text-decoration: line-through; }
+      .label-swatch { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
     </style>
     <script type="importmap">
       { "imports": { "three": "./vendor/three.module.js" } }
@@ -151,6 +165,7 @@
   </head>
   <body>
     <div id="app"></div>
+    <div id="label-bar"></div>
     <div id="hud">
       <h1>point-cloud-visualizer</h1>
       <div class="row"><span class="k"><span id="dot" class="dot"></span>status</span><span class="v" id="status">connecting</span></div>

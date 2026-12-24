@@ -26,8 +26,8 @@ use serde_json::Value;
 use pcv_proto::v2::PlacedCloud;
 use pcv_proto::{placed_subject, read_length_delimited, NATS_STREAM_PLACED};
 use pcv_voxelstore::{
-    apply_floater_cleanup, apply_ray_threshold, export_ply, MapKey, RayCounts, RayTracer,
-    VoxelMask, VoxelStore,
+    apply_floater_cleanup, apply_ray_threshold, export_ply, segment_planes, MapKey, RayCounts,
+    RayTracer, VoxelLabels, VoxelMask, VoxelStore,
 };
 
 use crate::ws::{ViewerHandle, ViewerOut};
@@ -48,6 +48,8 @@ pub struct StageSpec {
     pub order: u32,
     pub label: &'static str,
     pub kind: &'static str,
+    pub input_kinds: &'static [&'static str],
+    pub output_kind: &'static str,
     pub chainable: bool,
     pub doc: &'static str,
     pub params: Vec<ParamSpec>,
@@ -60,6 +62,8 @@ pub fn registered_stages() -> Vec<StageSpec> {
             order: 1,
             label: "Ray-Trace Clean",
             kind: "mask",
+            input_kinds: &["map", "mask"],
+            output_kind: "mask",
             chainable: true,
             doc: "3D DDA ray-traversal validation: removes transient voxels shot through by later rays.",
             params: vec![
@@ -94,6 +98,8 @@ pub fn registered_stages() -> Vec<StageSpec> {
             order: 2,
             label: "Floater Cleanup",
             kind: "mask",
+            input_kinds: &["map", "mask"],
+            output_kind: "mask",
             chainable: true,
             doc: "Removes isolated floating voxels with fewer than min_neighbors surviving neighbors.",
             params: vec![
@@ -116,10 +122,64 @@ pub fn registered_stages() -> Vec<StageSpec> {
             ],
         },
         StageSpec {
-            id: "export",
+            id: "planes",
             order: 3,
+            label: "Planes (Floor / Wall / Ceiling)",
+            kind: "labels",
+            input_kinds: &["map", "mask"],
+            output_kind: "labels",
+            chainable: true,
+            doc: "RANSAC + PCA plane segmentation labeling Floor, Wall, Ceiling, and tilted planes (.pcvl + planes.json).",
+            params: vec![
+                ParamSpec {
+                    name: "distance_m",
+                    default: 0.08,
+                    min: 0.02,
+                    max: 0.50,
+                    step: 0.01,
+                    doc: "Point-to-plane inlier distance threshold in meters",
+                },
+                ParamSpec {
+                    name: "min_inliers",
+                    default: 500.0,
+                    min: 50.0,
+                    max: 10000.0,
+                    step: 50.0,
+                    doc: "Minimum voxels required to accept a detected plane",
+                },
+                ParamSpec {
+                    name: "max_planes",
+                    default: 12.0,
+                    min: 1.0,
+                    max: 32.0,
+                    step: 1.0,
+                    doc: "Maximum number of planes to extract sequentially",
+                },
+                ParamSpec {
+                    name: "iterations",
+                    default: 400.0,
+                    min: 50.0,
+                    max: 2000.0,
+                    step: 50.0,
+                    doc: "RANSAC sample hypotheses evaluated per plane",
+                },
+                ParamSpec {
+                    name: "vertical_tol_deg",
+                    default: 20.0,
+                    min: 5.0,
+                    max: 45.0,
+                    step: 1.0,
+                    doc: "Angle tolerance (degrees) for horizontal (floor/ceiling) vs vertical (wall) classification",
+                },
+            ],
+        },
+        StageSpec {
+            id: "export",
+            order: 4,
             label: "Export PLY",
-            kind: "job",
+            kind: "geometry",
+            input_kinds: &["map", "mask"],
+            output_kind: "geometry",
             chainable: true,
             doc: "Exports the surviving point cloud (raw or from any chained mask run) as binary PLY.",
             params: vec![],
@@ -151,6 +211,17 @@ pub struct RunRecord {
     pub error: Option<String>,
     #[serde(default)]
     pub mask_file: Option<String>,
+    #[serde(default)]
+    pub label_file: Option<String>,
+    #[serde(default)]
+    pub artifact_file: Option<String>,
+}
+
+struct StageOutput {
+    summary: Value,
+    mask_file: Option<String>,
+    label_file: Option<String>,
+    artifact_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -208,6 +279,14 @@ impl PipelineManager {
         self.map_dir(session_id, map_run_id).join("masks")
     }
 
+    fn labels_dir(&self, session_id: &str, map_run_id: &str) -> PathBuf {
+        self.map_dir(session_id, map_run_id).join("labels")
+    }
+
+    fn artifacts_dir(&self, session_id: &str, map_run_id: &str) -> PathBuf {
+        self.map_dir(session_id, map_run_id).join("artifacts")
+    }
+
     fn ray_counts_path(&self, session_id: &str, map_run_id: &str) -> PathBuf {
         self.map_dir(session_id, map_run_id).join("ray_counts.pcvr")
     }
@@ -263,6 +342,16 @@ impl PipelineManager {
                                             store.get_map_mut(&session_id, &map_run_id)
                                         {
                                             sess.masks.insert(rec.id.clone(), mask);
+                                        }
+                                    }
+                                }
+                                if let Some(lf) = &rec.label_file {
+                                    let lpath = self.map_dir(&session_id, &map_run_id).join(lf);
+                                    if let Ok(lbls) = VoxelLabels::load_from_file(&lpath) {
+                                        if let Some(sess) =
+                                            store.get_map_mut(&session_id, &map_run_id)
+                                        {
+                                            sess.labels.insert(rec.id.clone(), lbls);
                                         }
                                     }
                                 }
@@ -361,6 +450,14 @@ impl PipelineManager {
         if let Some(mf) = &rec.mask_file {
             let _ = fs::remove_file(self.map_dir(session_id, map_run_id).join(mf));
         }
+        if let Some(lf) = &rec.label_file {
+            let lpath = self.map_dir(session_id, map_run_id).join(lf);
+            let _ = fs::remove_file(&lpath);
+            let _ = fs::remove_file(lpath.with_extension("json"));
+        }
+        if let Some(af) = &rec.artifact_file {
+            let _ = fs::remove_file(self.map_dir(session_id, map_run_id).join(af));
+        }
         if let Some(file) = rec
             .summary
             .as_ref()
@@ -372,6 +469,7 @@ impl PipelineManager {
         if let Ok(mut st) = store.write() {
             if let Some(sess) = st.get_map_mut(session_id, map_run_id) {
                 sess.masks.remove(run_id);
+                sess.labels.remove(run_id);
                 if sess.default_mask_id.as_deref() == Some(run_id) {
                     sess.default_mask_id = self
                         .list_runs(session_id, map_run_id)
@@ -473,10 +571,12 @@ impl PipelineManager {
                 summary: None,
                 error: None,
                 mask_file: None,
+                label_file: None,
+                artifact_file: None,
             };
             self.save_run(&rec);
-            // Export doesn't produce a mask, so only mask stages advance parent_run_id.
-            if step.stage != "export" {
+            // Only mask-producing stages advance parent_run_id for downstream stages.
+            if step.stage == "clean" || step.stage == "floater" {
                 prev_parent = Some(id);
             }
             records.push(rec);
@@ -498,10 +598,12 @@ impl PipelineManager {
                 let res = mgr.execute_one(&rec, &store).await;
                 rec.duration_ms = Some(t0.elapsed().as_millis() as u64);
                 match res {
-                    Ok((summary, mask_file)) => {
+                    Ok(out) => {
                         rec.status = "done".into();
-                        rec.summary = Some(summary);
-                        rec.mask_file = mask_file;
+                        rec.summary = Some(out.summary);
+                        rec.mask_file = out.mask_file;
+                        rec.label_file = out.label_file;
+                        rec.artifact_file = out.artifact_file;
                         mgr.save_run(&rec);
                         broadcast_rebuilt(&viewers, &rec.session_id, &rec.map_run_id, &rec.id);
                         tracing::info!(
@@ -538,11 +640,36 @@ impl PipelineManager {
         &self,
         rec: &RunRecord,
         store: &Arc<RwLock<VoxelStore>>,
-    ) -> Result<(Value, Option<String>)> {
+    ) -> Result<StageOutput> {
         match rec.stage.as_str() {
-            "clean" => self.run_ray_clean(rec, store).await,
-            "floater" => self.run_floater_clean(rec, store).await,
-            "export" => self.run_export_ply(rec, store).await,
+            "clean" => {
+                let (summary, mask_file) = self.run_ray_clean(rec, store).await?;
+                Ok(StageOutput {
+                    summary,
+                    mask_file,
+                    label_file: None,
+                    artifact_file: None,
+                })
+            }
+            "floater" => {
+                let (summary, mask_file) = self.run_floater_clean(rec, store).await?;
+                Ok(StageOutput {
+                    summary,
+                    mask_file,
+                    label_file: None,
+                    artifact_file: None,
+                })
+            }
+            "planes" => self.run_planes_segment(rec, store).await,
+            "export" => {
+                let (summary, mask_file) = self.run_export_ply(rec, store).await?;
+                Ok(StageOutput {
+                    summary,
+                    mask_file,
+                    label_file: None,
+                    artifact_file: None,
+                })
+            }
             other => bail!("unsupported stage {other}"),
         }
     }
@@ -860,6 +987,100 @@ impl PipelineManager {
         .context("join floater cleanup")??;
 
         Ok((summary, Some(mask_rel)))
+    }
+
+    async fn run_planes_segment(
+        &self,
+        rec: &RunRecord,
+        store: &Arc<RwLock<VoxelStore>>,
+    ) -> Result<StageOutput> {
+        let distance_m = rec
+            .params
+            .get("distance_m")
+            .copied()
+            .unwrap_or(0.08)
+            .clamp(0.02, 0.50);
+        let min_inliers = rec
+            .params
+            .get("min_inliers")
+            .copied()
+            .unwrap_or(500.0)
+            .clamp(50.0, 10000.0) as usize;
+        let max_planes = rec
+            .params
+            .get("max_planes")
+            .copied()
+            .unwrap_or(12.0)
+            .clamp(1.0, 32.0) as usize;
+        let iterations = rec
+            .params
+            .get("iterations")
+            .copied()
+            .unwrap_or(400.0)
+            .clamp(50.0, 2000.0) as usize;
+        let vertical_tol_deg = rec
+            .params
+            .get("vertical_tol_deg")
+            .copied()
+            .unwrap_or(20.0)
+            .clamp(5.0, 45.0);
+
+        let store_bg = Arc::clone(store);
+        let sid = rec.session_id.clone();
+        let mid = rec.map_run_id.clone();
+        let parent_id = rec.parent_run_id.clone();
+        let run_id = rec.id.clone();
+        let label_rel = format!("labels/{run_id}.pcvl");
+        let label_path = self.labels_dir(&sid, &mid).join(format!("{run_id}.pcvl"));
+        let artifact_rel = format!("artifacts/{run_id}.planes.json");
+        let artifact_path = self
+            .artifacts_dir(&sid, &mid)
+            .join(format!("{run_id}.planes.json"));
+
+        let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let (labels, summary) = {
+                let st = store_bg.read().unwrap();
+                let sess = st
+                    .get_map(&sid, &mid)
+                    .ok_or_else(|| anyhow::anyhow!("map run disappeared: {sid}/{mid}"))?;
+                let parent_mask = match parent_id.as_deref() {
+                    Some(pid) => sess.masks.get(pid),
+                    None => None,
+                };
+                segment_planes(
+                    sess,
+                    parent_mask,
+                    distance_m,
+                    min_inliers,
+                    max_planes,
+                    iterations,
+                    vertical_tol_deg,
+                )
+            };
+            labels.save_to_file(&label_path)?;
+            if let Some(parent) = artifact_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let art_tmp = artifact_path.with_extension("json.tmp");
+            fs::write(&art_tmp, serde_json::to_vec_pretty(&summary.planes)?)?;
+            fs::rename(&art_tmp, &artifact_path)?;
+            {
+                let mut st = store_bg.write().unwrap();
+                if let Some(sess) = st.get_map_mut(&sid, &mid) {
+                    sess.labels.insert(run_id.clone(), labels);
+                }
+            }
+            Ok(serde_json::to_value(summary)?)
+        })
+        .await
+        .context("join planes segmentation")??;
+
+        Ok(StageOutput {
+            summary,
+            mask_file: None,
+            label_file: Some(label_rel),
+            artifact_file: Some(artifact_rel),
+        })
     }
 
     async fn run_export_ply(

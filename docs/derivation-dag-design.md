@@ -1,6 +1,6 @@
 # Derivation DAG Design: Captures, Map Runs, and Composable Stages
 
-**Status:** Active design — Slice A in progress (2026-12-24)  
+**Status:** Implemented — Slice A & Slice B deployed (2026-12-24)  
 **Scope:** `pcv-proto`, `pcv-mapper`, `pcv-voxelstore`, `pcv-scene-server`, `public/viewer.js`  
 **Resolves:** Finding 1 in `docs/claude_review_2.md` (0.25 m vs 0.10 m map collision) and establishes the stage contract for future segmentation/reconstruction pipelines.
 

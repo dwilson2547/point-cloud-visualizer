@@ -1,4 +1,5 @@
 pub mod formats;
+pub mod labels;
 pub mod lod;
 pub mod mask;
 pub mod store;
@@ -7,6 +8,10 @@ pub use formats::{
     encode_q4_overlay, encode_q8_chunk, encode_q8_chunk_v3, encode_xyz_rgb_i_v1, range_rgb,
     ServeFormat, FORMAT_Q8_CHUNK_V2, FORMAT_Q8_CHUNK_V3, FORMAT_XYZI_Q4_V2, FORMAT_XYZ_RGB_I_V1,
     STRIDE_Q8_CHUNK_V2, STRIDE_Q8_CHUNK_V3, STRIDE_XYZI_Q4_V2, STRIDE_XYZ_RGB_I_V1,
+};
+pub use labels::{
+    default_plane_classes, segment_planes, LabelClass, PlaneGeometry, PlaneSegmentSummary,
+    VoxelLabels, LABEL_CEILING, LABEL_FLOOR, LABEL_OTHER_PLANE, LABEL_UNLABELED, LABEL_WALL,
 };
 pub use lod::{
     build_frustum, frustum_contains_aabb, frustum_contains_point, level_for_voxel,
@@ -19,9 +24,9 @@ pub use mask::{
 };
 pub use store::{
     deserialize_trajectory, dir_size_bytes, serialize_trajectory, write_checkpoints_to_disk,
-    CheckpointTask, Chunk, ChunkKey, DerivedChunk, FuseResult, MapKey, ObservationFilter,
-    SessionData, SessionSummary, TrajectoryPose, VoxelEntry, VoxelStore, DEFAULT_CHUNK_SIZE_M,
-    DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS,
+    CheckpointTask, Chunk, ChunkKey, DerivedChunk, DerivedLabels, FuseResult, MapKey,
+    ObservationFilter, SessionData, SessionSummary, TrajectoryPose, VoxelEntry, VoxelStore,
+    DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS,
 };
 
 #[cfg(test)]

@@ -57,6 +57,7 @@ use serde::{Deserialize, Serialize};
 use crate::formats::{
     encode_q8_chunk, encode_q8_chunk_v3, encode_xyz_rgb_i_v1, rotate_vec, ServeFormat,
 };
+use crate::labels::VoxelLabels;
 use crate::lod::{Aabb, LodLadder};
 use crate::mask::VoxelMask;
 
@@ -463,6 +464,8 @@ pub struct SessionData {
     pub masks: HashMap<String, VoxelMask>,
     /// Default mask applied when `filter.ray_clean == true` and no explicit `mask_id` is given.
     pub default_mask_id: Option<String>,
+    /// Loaded serve-time voxel label maps keyed by `run_id`.
+    pub labels: HashMap<String, VoxelLabels>,
 }
 
 impl SessionData {
@@ -498,6 +501,7 @@ impl SessionData {
             summary_dirty: true,
             masks: HashMap::new(),
             default_mask_id: None,
+            labels: HashMap::new(),
         }
     }
 
@@ -542,6 +546,16 @@ pub struct FuseResult {
     pub accepted_points: usize,
     pub fuse_us: u64,
     pub skipped_duplicate: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedLabels {
+    pub chunk_key: ChunkKey,
+    pub level: u8,
+    pub version: usize,
+    pub point_count: usize,
+    /// Raw `u16` little-endian label IDs (`2 B/pt`), 1:1 aligned with `DerivedChunk` point order.
+    pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -942,12 +956,17 @@ impl VoxelStore {
         let origin = key.origin(self.chunk_size_m);
         let quantum = self.chunk_size_m / 256.0;
 
+        // If the viewer already holds this exact (level, version) for the unchanged filter,
+        // skip re-deriving geometry (caller passes `since_version = None` whenever filter changes).
+        if let Some(prev) = since_version {
+            if prev >= version {
+                return None;
+            }
+        }
+
         // Fast path: finest level + unfiltered + untrimmed + viewer already holds an older version -> delta only!
         if clamped_level == finest && filter.is_unfiltered() && !session.has_trim() {
             if let Some(prev) = since_version {
-                if prev >= version {
-                    return None; // no new voxels
-                }
                 if prev > 0 {
                     let count = version - prev;
                     let payload = match format {
@@ -1028,9 +1047,12 @@ impl VoxelStore {
                 e.4 = e.4.saturating_add(v.n);
                 e.5 = e.5.min(v.first_spin);
             }
-            coarse
-                .into_values()
-                .map(|(sx, sy, sz, si, n, first_spin)| {
+            let mut coarse_vec: Vec<(u32, (f64, f64, f64, f64, u32, u32))> =
+                coarse.into_iter().collect();
+            coarse_vec.sort_unstable_by_key(|(ck, _)| *ck);
+            coarse_vec
+                .into_iter()
+                .map(|(_, (sx, sy, sz, si, n, first_spin))| {
                     let inv = 1.0 / (n.max(1) as f64);
                     (
                         sx * inv,
@@ -1068,6 +1090,99 @@ impl VoxelStore {
             format,
             origin,
             quantum,
+            payload,
+        })
+    }
+
+    /// Derive a `2 B/pt` (`u16 LE`) label payload for `chunk_labels`, aligned 1:1 with
+    /// `derive_chunk` at the requested LOD level and observation filter.
+    /// Coarse LOD cells receive the majority non-zero label (or `0` if all voxels are unlabeled).
+    pub fn derive_chunk_labels(
+        &self,
+        session_id: &str,
+        map_run_id: &str,
+        key: ChunkKey,
+        level: u8,
+        filter: &ObservationFilter,
+        label_run_id: &str,
+    ) -> Option<DerivedLabels> {
+        let session = self.get_map(session_id, map_run_id)?;
+        let labels = session.labels.get(label_run_id)?;
+        let chunk = session.chunks.get(&key)?;
+        let version = chunk.version();
+        if version == 0 {
+            return None;
+        }
+
+        let finest = self.ladder.num_levels.saturating_sub(1);
+        let clamped_level = level.min(finest);
+        let active_mask = session.resolve_mask(filter);
+        let masked_set = active_mask.and_then(|m| m.chunks.get(&key));
+        let chunk_labels = labels.chunks.get(&key);
+
+        let label_ids: Vec<u16> = if clamped_level == finest {
+            chunk
+                .voxels
+                .iter()
+                .filter(|v| {
+                    session.passes_trim(v)
+                        && chunk.passes_filter(v, filter)
+                        && !masked_set.map_or(false, |s| s.contains(&v.local_key))
+                })
+                .map(|v| {
+                    chunk_labels
+                        .and_then(|m| m.get(&v.local_key).copied())
+                        .unwrap_or(0)
+                })
+                .collect()
+        } else {
+            let shift = (finest - clamped_level) as u32;
+            let mut coarse: FxHashMap<u32, Vec<(u16, u32)>> = FxHashMap::default();
+            for v in &chunk.voxels {
+                if !session.passes_trim(v)
+                    || !chunk.passes_filter(v, filter)
+                    || masked_set.map_or(false, |s| s.contains(&v.local_key))
+                {
+                    continue;
+                }
+                let (vx, vy, vz) = v.local_xyz();
+                let ck = (vx >> shift) | ((vy >> shift) << 8) | ((vz >> shift) << 16);
+                let lbl = chunk_labels
+                    .and_then(|m| m.get(&v.local_key).copied())
+                    .unwrap_or(0);
+                let votes = coarse.entry(ck).or_default();
+                if lbl != 0 {
+                    if let Some(entry) = votes.iter_mut().find(|(id, _)| *id == lbl) {
+                        entry.1 += 1;
+                    } else {
+                        votes.push((lbl, 1));
+                    }
+                }
+            }
+            let mut coarse_vec: Vec<(u32, Vec<(u16, u32)>)> = coarse.into_iter().collect();
+            coarse_vec.sort_unstable_by_key(|(ck, _)| *ck);
+            coarse_vec
+                .into_iter()
+                .map(|(_, votes)| {
+                    votes
+                        .into_iter()
+                        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                        .map(|(id, _)| id)
+                        .unwrap_or(0)
+                })
+                .collect()
+        };
+
+        let point_count = label_ids.len();
+        let mut payload = Vec::with_capacity(point_count * 2);
+        for id in label_ids {
+            payload.extend_from_slice(&id.to_le_bytes());
+        }
+        Some(DerivedLabels {
+            chunk_key: key,
+            level: clamped_level,
+            version,
+            point_count,
             payload,
         })
     }
@@ -1208,6 +1323,7 @@ impl VoxelStore {
                     summary_dirty,
                     masks: HashMap::new(),
                     default_mask_id: None,
+                    labels: HashMap::new(),
                 };
                 let chunks_dir = map_dir.join("chunks");
                 if chunks_dir.exists() {
