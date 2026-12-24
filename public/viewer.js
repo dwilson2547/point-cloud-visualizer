@@ -86,7 +86,8 @@ const SPLAT_VERTEX = /* glsl */ `
       gl_PointSize = 0.0;
       return;
     }
-    int lid = int(clamp(floor(aLabel + 0.5), 0.0, 15.0));
+    int rawLid = int(floor(aLabel + 0.5));
+    int lid = rawLid <= 0 ? 0 : (1 + int(mod(float(rawLid - 1), 15.0)));
     if (uLabelMode > 0.5 && uLabelVisible[lid] < 0.5) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       gl_PointSize = 0.0;
@@ -861,21 +862,55 @@ function setActiveLabelRun(run) {
   splatUniforms.uLabelMode.value = 1.0;
   if (labelBarEl) {
     labelBarEl.innerHTML = '';
-    for (const c of classes) {
-      const chip = document.createElement('button');
-      chip.type = 'button';
-      chip.className = 'label-chip';
-      const sw = document.createElement('span');
-      sw.className = 'label-swatch';
-      sw.style.background = `rgb(${c.color[0]},${c.color[1]},${c.color[2]})`;
-      chip.append(sw, document.createTextNode(c.name));
-      chip.addEventListener('click', () => {
-        const next = splatUniforms.uLabelVisible.value[c.id] > 0.5 ? 0.0 : 1.0;
-        splatUniforms.uLabelVisible.value[c.id] = next;
-        chip.classList.toggle('off', next < 0.5);
+    if (run.stage === 'clusters' || classes.length > 6) {
+      const bg = classes[0] || { id: 0, name: 'Background', color: [71, 85, 105] };
+      const bgChip = document.createElement('button');
+      bgChip.type = 'button';
+      bgChip.className = 'label-chip';
+      const bgSw = document.createElement('span');
+      bgSw.className = 'label-swatch';
+      bgSw.style.background = `rgb(${bg.color[0]},${bg.color[1]},${bg.color[2]})`;
+      bgChip.append(bgSw, document.createTextNode(bg.name));
+      bgChip.addEventListener('click', () => {
+        const next = splatUniforms.uLabelVisible.value[0] > 0.5 ? 0.0 : 1.0;
+        splatUniforms.uLabelVisible.value[0] = next;
+        bgChip.classList.toggle('off', next < 0.5);
         markDirty();
       });
-      labelBarEl.append(chip);
+      labelBarEl.append(bgChip);
+
+      const objCount = run.summary && run.summary.clusters_found != null ? run.summary.clusters_found : '';
+      const objChip = document.createElement('button');
+      objChip.type = 'button';
+      objChip.className = 'label-chip';
+      const objSw = document.createElement('span');
+      objSw.className = 'label-swatch';
+      objSw.style.background = 'linear-gradient(135deg,#ef4444,#22c55e,#3b82f6,#f59e0b)';
+      objChip.append(objSw, document.createTextNode(objCount !== '' ? `Objects (${objCount})` : 'Objects'));
+      objChip.addEventListener('click', () => {
+        const next = splatUniforms.uLabelVisible.value[1] > 0.5 ? 0.0 : 1.0;
+        for (let i = 1; i < MAX_GPU_LABELS; i++) splatUniforms.uLabelVisible.value[i] = next;
+        objChip.classList.toggle('off', next < 0.5);
+        markDirty();
+      });
+      labelBarEl.append(objChip);
+    } else {
+      for (const c of classes) {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'label-chip';
+        const sw = document.createElement('span');
+        sw.className = 'label-swatch';
+        sw.style.background = `rgb(${c.color[0]},${c.color[1]},${c.color[2]})`;
+        chip.append(sw, document.createTextNode(c.name));
+        chip.addEventListener('click', () => {
+          const next = splatUniforms.uLabelVisible.value[c.id] > 0.5 ? 0.0 : 1.0;
+          splatUniforms.uLabelVisible.value[c.id] = next;
+          chip.classList.toggle('off', next < 0.5);
+          markDirty();
+        });
+        labelBarEl.append(chip);
+      }
     }
     const clearBtn = document.createElement('button');
     clearBtn.type = 'button';
@@ -891,6 +926,19 @@ function setActiveLabelRun(run) {
     labelBarEl.classList.add('open');
   }
   markDirty();
+}
+
+function resolveAncestorMaskId(runs, run) {
+  let cursor = run ? run.parent_run_id : null;
+  for (let depth = 0; depth < 8 && cursor; depth++) {
+    const parent = runs.find((x) => x.id === cursor);
+    if (!parent) return cursor;
+    if (parent.mask_file || parent.stage === 'clean' || parent.stage === 'floater') {
+      return parent.id;
+    }
+    cursor = parent.parent_run_id;
+  }
+  return null;
 }
 
 function switchDerivation(sessionId, mapRunId, maskId = null, labelRun = null) {
@@ -1394,6 +1442,8 @@ function renderSessions(sessions, nowMs) {
               rMeta.textContent = compactPts(r.summary.kept_voxels);
             } else if (r.summary && r.summary.planes_found != null) {
               rMeta.textContent = `${r.summary.planes_found} planes`;
+            } else if (r.summary && r.summary.clusters_found != null) {
+              rMeta.textContent = `${r.summary.clusters_found} objs`;
             } else if (r.summary && r.summary.file) {
               const a = document.createElement('a');
               a.href = `/exports/${encodeURIComponent(r.summary.file)}`;
@@ -1408,7 +1458,7 @@ function renderSessions(sessions, nowMs) {
               ev.stopPropagation();
               if (r.status !== 'done') return;
               if (isLabelRun) {
-                switchDerivation(sid, mid, r.parent_run_id || null, r);
+                switchDerivation(sid, mid, resolveAncestorMaskId(runs, r), r);
               } else if (isMaskRun) {
                 switchDerivation(sid, mid, r.id, null);
               }
@@ -1960,18 +2010,41 @@ function completedMaskRuns() {
   return railRuns.filter((r) => r.status === 'done' && (r.mask_file || maskStageIds.has(r.stage)));
 }
 
-function renderParentSelect(stageId) {
+function completedLabelRuns() {
+  const labelStageIds = new Set(stagesRegistry.filter((s) => s.kind === 'labels').map((s) => s.id));
+  return railRuns.filter((r) => r.status === 'done' && (r.label_file || labelStageIds.has(r.stage)));
+}
+
+function renderParentSelect(stageOrId) {
+  const stage = typeof stageOrId === 'string'
+    ? stagesRegistry.find((s) => s.id === stageOrId) || { id: stageOrId, input_kinds: ['map', 'mask'] }
+    : stageOrId;
+  const stageId = stage.id;
+  const acceptsLabels = Array.isArray(stage.input_kinds) && stage.input_kinds.includes('labels');
+  const labelRuns = acceptsLabels ? completedLabelRuns().filter((r) => r.stage !== stageId) : [];
   const maskRuns = completedMaskRuns();
-  const defaultParent = activeMaskId && maskRuns.some((r) => r.id === activeMaskId)
-    ? activeMaskId
-    : (maskRuns.find((r) => r.stage !== stageId)?.id || '');
-  const opts = [`<option value="" ${defaultParent === '' ? 'selected' : ''}>raw cloud</option>`];
-  for (const r of maskRuns) {
-    const pct = r.summary && r.summary.removed_pct !== undefined ? ` (-${r.summary.removed_pct}%)` : '';
-    const sel = r.id === defaultParent ? 'selected' : '';
-    opts.push(`<option value="${escapeHtml(r.id)}" ${sel}>${escapeHtml(r.stage)}: ${escapeHtml(r.id)}${pct}</option>`);
+  const candidates = [...labelRuns, ...maskRuns];
+  let defaultParent = '';
+  if (acceptsLabels && activeLabelRunId && labelRuns.some((r) => r.id === activeLabelRunId)) {
+    defaultParent = activeLabelRunId;
+  } else if (acceptsLabels && labelRuns.length) {
+    defaultParent = labelRuns[0].id;
+  } else if (activeMaskId && maskRuns.some((r) => r.id === activeMaskId)) {
+    defaultParent = activeMaskId;
+  } else {
+    defaultParent = maskRuns.find((r) => r.stage !== stageId)?.id || '';
   }
-  return `<div class="param-row"><label title="Chain this stage on top of an earlier mask run, or start from raw">input</label>
+  const opts = [`<option value="" ${defaultParent === '' ? 'selected' : ''}>raw cloud</option>`];
+  for (const r of candidates) {
+    const tag = r.summary && r.summary.removed_pct !== undefined
+      ? ` (-${r.summary.removed_pct}%)`
+      : r.summary && r.summary.planes_found != null
+        ? ` (${r.summary.planes_found}p)`
+        : '';
+    const sel = r.id === defaultParent ? 'selected' : '';
+    opts.push(`<option value="${escapeHtml(r.id)}" ${sel}>${escapeHtml(r.stage)}: ${escapeHtml(r.id)}${tag}</option>`);
+  }
+  return `<div class="param-row"><label title="Chain this stage on top of an earlier run, or start from raw">input</label>
     <select id="${stageId}-parent" style="max-width:170px">${opts.join('')}</select></div>`;
 }
 
@@ -2060,15 +2133,22 @@ function renderLabelStageCard(stage) {
     .join('');
   const summaryHtml = last && last.summary && last.summary.planes_found != null
     ? `<div class="body">${last.summary.planes_found} planes · floor ${compactPts(last.summary.floor_voxels || 0)} · wall ${compactPts(last.summary.wall_voxels || 0)} · ceil ${compactPts(last.summary.ceiling_voxels || 0)}</div>`
-    : '';
+    : last && last.summary && last.summary.clusters_found != null
+      ? `<div class="body">${last.summary.clusters_found} objects · ${compactPts(last.summary.clustered_voxels || 0)} pts · ${compactPts(last.summary.structural_excluded || 0)} struct excl</div>`
+      : '';
   const history = runs
     .slice(0, 5)
     .map((r) => {
       const viewing = r.status === 'done' && activeLabelRunId === r.id;
       const parentTag = r.parent_run_id ? ` ← ${r.parent_run_id.split('-')[0]}` : '';
+      const countTag = r.summary && r.summary.planes_found != null
+        ? ` · ${r.summary.planes_found}p`
+        : r.summary && r.summary.clusters_found != null
+          ? ` · ${r.summary.clusters_found}obj`
+          : '';
       return `<div class="run-item"><span class="meta">${escapeHtml(r.id)}${escapeHtml(parentTag)} · ${escapeHtml(r.status)}${
         r.duration_ms ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : ''
-      }${r.summary && r.summary.planes_found != null ? ` · ${r.summary.planes_found}p` : ''}</span>${
+      }${countTag}</span>${
         r.status === 'done'
           ? `<button data-label-use="${r.id}" class="${viewing ? 'on' : ''}" title="toggle GPU label colors">${viewing ? 'viewing' : 'view'}</button><button data-run-view="${r.id}" title="delete this run record">✕</button>`
           : ''
@@ -2188,7 +2268,7 @@ function wireStageCards() {
       } else {
         const run = railRuns.find((r) => r.id === runId);
         if (run) {
-          switchDerivation(currentSession, currentMapRunId, run.parent_run_id || null, run);
+          switchDerivation(currentSession, currentMapRunId, resolveAncestorMaskId(railRuns, run), run);
         }
       }
     });
@@ -2327,7 +2407,7 @@ function pollRun(runId) {
     refreshRail();
     void refreshSessions();
     if (finishedRun && finishedRun.status === 'done' && finishedRun.label_file) {
-      switchDerivation(currentSession, currentMapRunId, finishedRun.parent_run_id || null, finishedRun);
+      switchDerivation(currentSession, currentMapRunId, resolveAncestorMaskId(railRuns, finishedRun), finishedRun);
     }
   };
   railPollTimer = setTimeout(tick, 1200);

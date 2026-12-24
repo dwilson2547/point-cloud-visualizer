@@ -26,8 +26,8 @@ use serde_json::Value;
 use pcv_proto::v2::PlacedCloud;
 use pcv_proto::{placed_subject, read_length_delimited, NATS_STREAM_PLACED};
 use pcv_voxelstore::{
-    apply_floater_cleanup, apply_ray_threshold, export_ply, segment_planes, MapKey, RayCounts,
-    RayTracer, VoxelLabels, VoxelMask, VoxelStore,
+    apply_floater_cleanup, apply_ray_threshold, export_ply, segment_clusters, segment_planes,
+    MapKey, RayCounts, RayTracer, VoxelLabels, VoxelMask, VoxelStore,
 };
 
 use crate::ws::{ViewerHandle, ViewerOut};
@@ -174,8 +174,52 @@ pub fn registered_stages() -> Vec<StageSpec> {
             ],
         },
         StageSpec {
-            id: "export",
+            id: "clusters",
             order: 4,
+            label: "Object Clustering (DBSCAN)",
+            kind: "labels",
+            input_kinds: &["map", "mask", "labels"],
+            output_kind: "labels",
+            chainable: true,
+            doc: "DBSCAN 3D object clustering over non-structural voxels (accepts a Planes run to exclude Floor/Wall/Ceiling).",
+            params: vec![
+                ParamSpec {
+                    name: "eps_m",
+                    default: 0.08,
+                    min: 0.04,
+                    max: 0.50,
+                    step: 0.02,
+                    doc: "DBSCAN neighborhood radius in meters",
+                },
+                ParamSpec {
+                    name: "min_neighbors",
+                    default: 10.0,
+                    min: 2.0,
+                    max: 50.0,
+                    step: 1.0,
+                    doc: "Minimum non-plane neighbors within eps_m to qualify as a DBSCAN core voxel",
+                },
+                ParamSpec {
+                    name: "min_cluster_voxels",
+                    default: 50.0,
+                    min: 10.0,
+                    max: 5000.0,
+                    step: 10.0,
+                    doc: "Minimum voxels required to keep a detected object cluster",
+                },
+                ParamSpec {
+                    name: "plane_margin_m",
+                    default: 0.12,
+                    min: 0.0,
+                    max: 0.25,
+                    step: 0.02,
+                    doc: "Exclude voxels within this distance of Floor/Wall/Ceiling to sever contact skirts",
+                },
+            ],
+        },
+        StageSpec {
+            id: "export",
+            order: 5,
             label: "Export PLY",
             kind: "geometry",
             input_kinds: &["map", "mask"],
@@ -500,6 +544,32 @@ impl PipelineManager {
 
         let parent_run_id = req.parent_run_id.filter(|s| !s.is_empty());
 
+        let steps: Vec<ChainStep> = if let Some(chain) = req.chain {
+            if chain.is_empty() {
+                bail!("chain must contain at least one stage");
+            }
+            chain
+        } else if let Some(stage) = req.stage {
+            vec![ChainStep {
+                stage,
+                params: req.params,
+            }]
+        } else {
+            bail!("request must specify 'stage' or 'chain'");
+        };
+
+        let stages = registered_stages();
+        let valid_ids: Vec<&str> = stages.iter().map(|s| s.id).collect();
+        for step in &steps {
+            if !valid_ids.contains(&step.stage.as_str()) {
+                bail!("unknown stage '{}'", step.stage);
+            }
+        }
+        let first_accepts_labels = stages
+            .iter()
+            .find(|s| s.id == steps[0].stage)
+            .is_some_and(|s| s.input_kinds.contains(&"labels"));
+
         {
             let st = store.read().unwrap();
             let sess = st
@@ -525,30 +595,11 @@ impl PipelineManager {
                         parent_rec.status
                     );
                 }
-                if !sess.masks.contains_key(pid) {
-                    bail!("parent_run_id '{pid}' does not have a loaded voxel mask on '{map_run_id}'");
+                let has_mask = sess.masks.contains_key(pid);
+                let has_labels = sess.labels.contains_key(pid);
+                if !has_mask && !(first_accepts_labels && has_labels) {
+                    bail!("parent_run_id '{pid}' does not have a compatible mask or label layer on '{map_run_id}'");
                 }
-            }
-        }
-
-        let steps: Vec<ChainStep> = if let Some(chain) = req.chain {
-            if chain.is_empty() {
-                bail!("chain must contain at least one stage");
-            }
-            chain
-        } else if let Some(stage) = req.stage {
-            vec![ChainStep {
-                stage,
-                params: req.params,
-            }]
-        } else {
-            bail!("request must specify 'stage' or 'chain'");
-        };
-
-        let valid_ids: Vec<&str> = registered_stages().iter().map(|s| s.id).collect();
-        for step in &steps {
-            if !valid_ids.contains(&step.stage.as_str()) {
-                bail!("unknown stage '{}'", step.stage);
             }
         }
 
@@ -575,8 +626,7 @@ impl PipelineManager {
                 artifact_file: None,
             };
             self.save_run(&rec);
-            // Only mask-producing stages advance parent_run_id for downstream stages.
-            if step.stage == "clean" || step.stage == "floater" {
+            if step.stage == "clean" || step.stage == "floater" || step.stage == "planes" {
                 prev_parent = Some(id);
             }
             records.push(rec);
@@ -661,6 +711,7 @@ impl PipelineManager {
                 })
             }
             "planes" => self.run_planes_segment(rec, store).await,
+            "clusters" => self.run_clusters_segment(rec, store).await,
             "export" => {
                 let (summary, mask_file) = self.run_export_ply(rec, store).await?;
                 Ok(StageOutput {
@@ -1074,6 +1125,111 @@ impl PipelineManager {
         })
         .await
         .context("join planes segmentation")??;
+
+        Ok(StageOutput {
+            summary,
+            mask_file: None,
+            label_file: Some(label_rel),
+            artifact_file: Some(artifact_rel),
+        })
+    }
+
+    async fn run_clusters_segment(
+        &self,
+        rec: &RunRecord,
+        store: &Arc<RwLock<VoxelStore>>,
+    ) -> Result<StageOutput> {
+        let eps_m = rec
+            .params
+            .get("eps_m")
+            .copied()
+            .unwrap_or(0.08)
+            .clamp(0.04, 0.50);
+        let min_neighbors = rec
+            .params
+            .get("min_neighbors")
+            .copied()
+            .unwrap_or(10.0)
+            .clamp(2.0, 50.0) as usize;
+        let min_cluster_voxels = rec
+            .params
+            .get("min_cluster_voxels")
+            .copied()
+            .unwrap_or(50.0)
+            .clamp(10.0, 5000.0) as usize;
+        let plane_margin_m = rec
+            .params
+            .get("plane_margin_m")
+            .copied()
+            .unwrap_or(0.12)
+            .clamp(0.0, 0.25);
+
+        let store_bg = Arc::clone(store);
+        let sid = rec.session_id.clone();
+        let mid = rec.map_run_id.clone();
+        let parent_id = rec.parent_run_id.clone();
+        // Walk parent_run_id up to find any ancestor mask (e.g. clusters -> planes -> floater).
+        let mut ancestor_mask_id: Option<String> = None;
+        let mut cursor = parent_id.clone();
+        for _ in 0..8 {
+            let Some(cid) = cursor else { break };
+            let Some(prec) = self.get_run(&sid, &mid, &cid) else {
+                break;
+            };
+            if prec.mask_file.is_some() {
+                ancestor_mask_id = Some(cid);
+                break;
+            }
+            cursor = prec.parent_run_id;
+        }
+
+        let run_id = rec.id.clone();
+        let label_rel = format!("labels/{run_id}.pcvl");
+        let label_path = self.labels_dir(&sid, &mid).join(format!("{run_id}.pcvl"));
+        let artifact_rel = format!("artifacts/{run_id}.clusters.json");
+        let artifact_path = self
+            .artifacts_dir(&sid, &mid)
+            .join(format!("{run_id}.clusters.json"));
+
+        let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let (labels, summary) = {
+                let st = store_bg.read().unwrap();
+                let sess = st
+                    .get_map(&sid, &mid)
+                    .ok_or_else(|| anyhow::anyhow!("map run disappeared: {sid}/{mid}"))?;
+                let parent_labels = parent_id
+                    .as_deref()
+                    .and_then(|pid| sess.labels.get(pid));
+                let parent_mask = ancestor_mask_id
+                    .as_deref()
+                    .and_then(|pid| sess.masks.get(pid));
+                segment_clusters(
+                    sess,
+                    parent_mask,
+                    parent_labels,
+                    eps_m,
+                    min_neighbors,
+                    min_cluster_voxels,
+                    plane_margin_m,
+                )
+            };
+            labels.save_to_file(&label_path)?;
+            if let Some(parent) = artifact_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let art_tmp = artifact_path.with_extension("json.tmp");
+            fs::write(&art_tmp, serde_json::to_vec_pretty(&summary.clusters)?)?;
+            fs::rename(&art_tmp, &artifact_path)?;
+            {
+                let mut st = store_bg.write().unwrap();
+                if let Some(sess) = st.get_map_mut(&sid, &mid) {
+                    sess.labels.insert(run_id.clone(), labels);
+                }
+            }
+            Ok(serde_json::to_value(summary)?)
+        })
+        .await
+        .context("join cluster segmentation")??;
 
         Ok(StageOutput {
             summary,

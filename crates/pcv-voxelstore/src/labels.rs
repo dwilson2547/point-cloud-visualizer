@@ -704,6 +704,334 @@ pub fn segment_planes(
     (labels, summary)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterGeometry {
+    pub cluster_id: u16,
+    pub voxel_count: usize,
+    pub centroid: [f64; 3],
+    pub bbox_min: [f32; 3],
+    pub bbox_max: [f32; 3],
+    pub size_m: [f32; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterSegmentSummary {
+    pub total_voxels: usize,
+    pub structural_excluded: usize,
+    pub margin_excluded: usize,
+    pub clustered_voxels: usize,
+    pub noise_voxels: usize,
+    pub clusters_found: usize,
+    pub classes: Vec<LabelClass>,
+    pub clusters: Vec<ClusterGeometry>,
+}
+
+/// 16-slot GPU palette for object clustering: slot 0 is muted slate for Background/Structure/Noise,
+/// slots 1..15 are 15 high-contrast colors cycled via `1 + ((cluster_id - 1) % 15)` in the shader.
+pub fn default_cluster_classes() -> Vec<LabelClass> {
+    let palette: [(u16, &str, [u8; 3]); 16] = [
+        (0, "Background", [71, 85, 105]),
+        (1, "Cluster 1", [239, 68, 68]),    // red
+        (2, "Cluster 2", [34, 197, 94]),    // emerald
+        (3, "Cluster 3", [59, 130, 246]),   // blue
+        (4, "Cluster 4", [245, 158, 11]),   // amber
+        (5, "Cluster 5", [168, 85, 247]),   // purple
+        (6, "Cluster 6", [6, 182, 212]),    // cyan
+        (7, "Cluster 7", [236, 72, 153]),   // pink
+        (8, "Cluster 8", [132, 204, 22]),   // lime
+        (9, "Cluster 9", [249, 115, 22]),   // orange
+        (10, "Cluster 10", [20, 184, 166]), // teal
+        (11, "Cluster 11", [99, 102, 241]), // indigo
+        (12, "Cluster 12", [234, 179, 8]),  // yellow
+        (13, "Cluster 13", [244, 63, 94]),  // rose
+        (14, "Cluster 14", [14, 165, 233]), // sky
+        (15, "Cluster 15", [217, 70, 239]), // fuchsia
+    ];
+    palette
+        .into_iter()
+        .map(|(id, name, color)| LabelClass {
+            id,
+            name: name.into(),
+            color,
+        })
+        .collect()
+}
+
+/// DBSCAN object clustering over non-structural voxels.
+///
+/// When `parent_labels` (e.g. from `planes`) is provided, voxels labeled `Floor (1)`, `Wall (2)`,
+/// or `Ceiling (3)` are excluded — along with any remaining voxel within `plane_margin_m` of a
+/// structural voxel so floor/baseboard contact skirts cannot bridge separate objects.
+/// Mid-height `Plane (4)` voxels (e.g. tabletops) are kept so furniture stays intact.
+pub fn segment_clusters(
+    session: &SessionData,
+    parent_mask: Option<&VoxelMask>,
+    parent_labels: Option<&VoxelLabels>,
+    eps_m: f64,
+    min_neighbors: usize,
+    min_cluster_voxels: usize,
+    plane_margin_m: f64,
+) -> (VoxelLabels, ClusterSegmentSummary) {
+    let classes = default_cluster_classes();
+    let mut labels = VoxelLabels::new(classes.clone());
+
+    let mut total_voxels = 0usize;
+    let mut struct_pts: Vec<[f32; 3]> = Vec::new();
+    let mut raw_cand_meta: Vec<(ChunkKey, u32)> = Vec::new();
+    let mut raw_cand_pts: Vec<[f32; 3]> = Vec::new();
+
+    for (&ck, ch) in &session.chunks {
+        let masked_set = parent_mask.and_then(|m| m.chunks.get(&ck));
+        let lbl_map = parent_labels.and_then(|l| l.chunks.get(&ck));
+        for v in &ch.voxels {
+            if !session.passes_trim(v) {
+                continue;
+            }
+            if masked_set.is_some_and(|s| s.contains(&v.local_key)) {
+                continue;
+            }
+            total_voxels += 1;
+            let (x, y, z, _) = v.mean();
+            let p = [x as f32, y as f32, z as f32];
+            let pl = lbl_map.and_then(|m| m.get(&v.local_key)).copied().unwrap_or(LABEL_UNLABELED);
+            if pl == LABEL_FLOOR || pl == LABEL_WALL || pl == LABEL_CEILING {
+                struct_pts.push(p);
+            } else {
+                raw_cand_meta.push((ck, v.local_key));
+                raw_cand_pts.push(p);
+            }
+        }
+    }
+
+    let structural_excluded = struct_pts.len();
+
+    // Optional contact-margin dilation around structural surfaces to sever floor/wall bridges.
+    let (cand_pts, cand_meta, margin_excluded) = if plane_margin_m > 1e-4 && !struct_pts.is_empty() {
+        let margin = plane_margin_m.clamp(0.01, 0.50) as f32;
+        let margin_sq = margin * margin;
+        let inv_m = 1.0 / margin;
+        let mut s_grid: HashMap<(i32, i32, i32), Vec<u32>> =
+            HashMap::with_capacity(struct_pts.len() / 4);
+        for (idx, &p) in struct_pts.iter().enumerate() {
+            s_grid.entry(cell_key(p, inv_m)).or_default().push(idx as u32);
+        }
+
+        let mut kept_pts = Vec::with_capacity(raw_cand_pts.len());
+        let mut kept_meta = Vec::with_capacity(raw_cand_meta.len());
+        let mut excluded = 0usize;
+        for (i, &p) in raw_cand_pts.iter().enumerate() {
+            let (gx, gy, gz) = cell_key(p, inv_m);
+            let mut near_struct = false;
+            'outer: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = s_grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                            for &j in bucket {
+                                let q = struct_pts[j as usize];
+                                let rx = q[0] - p[0];
+                                let ry = q[1] - p[1];
+                                let rz = q[2] - p[2];
+                                if rx * rx + ry * ry + rz * rz <= margin_sq {
+                                    near_struct = true;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if near_struct {
+                excluded += 1;
+            } else {
+                kept_pts.push(p);
+                kept_meta.push(raw_cand_meta[i]);
+            }
+        }
+        (kept_pts, kept_meta, excluded)
+    } else {
+        (raw_cand_pts, raw_cand_meta, 0)
+    };
+
+    let n = cand_pts.len();
+    if n < min_cluster_voxels.max(1) {
+        return (
+            labels,
+            ClusterSegmentSummary {
+                total_voxels,
+                structural_excluded,
+                margin_excluded,
+                clustered_voxels: 0,
+                noise_voxels: n,
+                clusters_found: 0,
+                classes,
+                clusters: Vec::new(),
+            },
+        );
+    }
+
+    let eps = eps_m.clamp(0.04, 1.0) as f32;
+    let eps_sq = eps * eps;
+    let inv_eps = 1.0 / eps;
+    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(n / 4);
+    for (idx, &p) in cand_pts.iter().enumerate() {
+        grid.entry(cell_key(p, inv_eps)).or_default().push(idx as u32);
+    }
+
+    // Parallel core-point check (DBSCAN): a point is core iff it has >= min_neighbors within eps.
+    let min_nbr = min_neighbors.max(1);
+    let mut is_core = vec![false; n];
+    let n_threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let chunk_len = (n + n_threads - 1) / n_threads;
+
+    std::thread::scope(|s| {
+        let pts_ref = &cand_pts;
+        let grid_ref = &grid;
+        let mut out_chunks = is_core.chunks_mut(chunk_len.max(1));
+        for t in 0..n_threads {
+            let Some(out) = out_chunks.next() else { break };
+            let start = t * chunk_len;
+            s.spawn(move || {
+                for local_i in 0..out.len() {
+                    let i = start + local_i;
+                    let p = pts_ref[i];
+                    let (gx, gy, gz) = cell_key(p, inv_eps);
+                    let mut count = 0usize;
+                    'cells: for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                if let Some(bucket) = grid_ref.get(&(gx + dx, gy + dy, gz + dz)) {
+                                    for &j in bucket {
+                                        let q = pts_ref[j as usize];
+                                        let rx = q[0] - p[0];
+                                        let ry = q[1] - p[1];
+                                        let rz = q[2] - p[2];
+                                        if rx * rx + ry * ry + rz * rz <= eps_sq {
+                                            count += 1;
+                                            if count >= min_nbr {
+                                                out[local_i] = true;
+                                                break 'cells;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // DBSCAN BFS expansion from core points only.
+    let mut visited = vec![false; n];
+    let mut queue: Vec<usize> = Vec::with_capacity(2048);
+    let mut raw_clusters: Vec<Vec<usize>> = Vec::new();
+
+    for seed in 0..n {
+        if visited[seed] || !is_core[seed] {
+            continue;
+        }
+        visited[seed] = true;
+        queue.clear();
+        queue.push(seed);
+        let mut members = vec![seed];
+        let mut q_head = 0usize;
+        while q_head < queue.len() {
+            let u = queue[q_head];
+            q_head += 1;
+            let pu = cand_pts[u];
+            let (gx, gy, gz) = cell_key(pu, inv_eps);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                            for &v_u32 in bucket {
+                                let v = v_u32 as usize;
+                                if visited[v] {
+                                    continue;
+                                }
+                                let pv = cand_pts[v];
+                                let rx = pv[0] - pu[0];
+                                let ry = pv[1] - pu[1];
+                                let rz = pv[2] - pu[2];
+                                if rx * rx + ry * ry + rz * rz <= eps_sq {
+                                    visited[v] = true;
+                                    members.push(v);
+                                    if is_core[v] {
+                                        queue.push(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if members.len() >= min_cluster_voxels {
+            raw_clusters.push(members);
+        }
+    }
+
+    // Sort clusters largest-first and assign deterministic 1..N IDs.
+    raw_clusters.sort_by(|a, b| b.len().cmp(&a.len()));
+    let max_id = u16::MAX as usize;
+    if raw_clusters.len() > max_id {
+        raw_clusters.truncate(max_id);
+    }
+
+    let mut clusters = Vec::with_capacity(raw_clusters.len());
+    let mut clustered_voxels = 0usize;
+    for (idx, members) in raw_clusters.into_iter().enumerate() {
+        let cluster_id = (idx + 1) as u16;
+        let mut cx = 0.0f64;
+        let mut cy = 0.0f64;
+        let mut cz = 0.0f64;
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for &m in &members {
+            let p = cand_pts[m];
+            cx += p[0] as f64;
+            cy += p[1] as f64;
+            cz += p[2] as f64;
+            for k in 0..3 {
+                if p[k] < bmin[k] {
+                    bmin[k] = p[k];
+                }
+                if p[k] > bmax[k] {
+                    bmax[k] = p[k];
+                }
+            }
+            let (ck, lk) = cand_meta[m];
+            labels.set(ck, lk, cluster_id);
+        }
+        let inv = 1.0 / (members.len() as f64);
+        clustered_voxels += members.len();
+        clusters.push(ClusterGeometry {
+            cluster_id,
+            voxel_count: members.len(),
+            centroid: [cx * inv, cy * inv, cz * inv],
+            bbox_min: bmin,
+            bbox_max: bmax,
+            size_m: [bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]],
+        });
+    }
+
+    let summary = ClusterSegmentSummary {
+        total_voxels,
+        structural_excluded,
+        margin_excluded,
+        clustered_voxels,
+        noise_voxels: n.saturating_sub(clustered_voxels),
+        clusters_found: clusters.len(),
+        classes,
+        clusters,
+    };
+    (labels, summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,5 +1108,63 @@ mod tests {
         let reloaded = VoxelLabels::load_from_file(&pcvl_path).unwrap();
         assert_eq!(reloaded.labeled_count(), labels.labeled_count());
         assert_eq!(reloaded.classes, labels.classes);
+    }
+
+    #[test]
+    fn segment_clusters_separates_objects_after_plane_subtraction() {
+        let mut store =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        let mut pts = Vec::new();
+        // Floor at z = 0.0 (20x20 = 400 voxels)
+        for ix in 0..20 {
+            for iy in 0..20 {
+                pts.push((ix as f32 * 0.1, iy as f32 * 0.1, 0.0, 100.0));
+            }
+        }
+        // Object A: 4x4x4 cube sitting on the floor at x=0.3..0.6, y=0.3..0.6, z=0.05..0.35
+        for ix in 0..4 {
+            for iy in 0..4 {
+                for iz in 0..4 {
+                    pts.push((
+                        0.3 + ix as f32 * 0.05,
+                        0.3 + iy as f32 * 0.05,
+                        0.08 + iz as f32 * 0.05,
+                        120.0,
+                    ));
+                }
+            }
+        }
+        // Object B: 4x4x4 cube sitting on the floor at x=1.3..1.6, y=1.3..1.6, z=0.05..0.35
+        for ix in 0..4 {
+            for iy in 0..4 {
+                for iz in 0..4 {
+                    pts.push((
+                        1.3 + ix as f32 * 0.05,
+                        1.3 + iy as f32 * 0.05,
+                        0.08 + iz as f32 * 0.05,
+                        120.0,
+                    ));
+                }
+            }
+        }
+
+        store.fuse_placed_cloud(
+            "objs",
+            "live",
+            1,
+            1_000,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            &pack_xyzi(&pts),
+        );
+        let sess = store.get_map("objs", "live").unwrap();
+        let (plane_labels, _) = segment_planes(sess, None, 0.06, 20.0, 0.16, 100, 20.0);
+        let (cluster_labels, csum) =
+            segment_clusters(sess, None, Some(&plane_labels), 0.10, 4, 20, 0.06);
+
+        assert_eq!(csum.clusters_found, 2);
+        assert!(csum.structural_excluded >= 350);
+        assert!(csum.clustered_voxels >= 80);
+        assert_eq!(cluster_labels.labeled_count(), csum.clustered_voxels);
     }
 }

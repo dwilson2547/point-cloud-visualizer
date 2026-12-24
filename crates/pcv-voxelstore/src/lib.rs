@@ -10,7 +10,8 @@ pub use formats::{
     STRIDE_Q8_CHUNK_V2, STRIDE_Q8_CHUNK_V3, STRIDE_XYZI_Q4_V2, STRIDE_XYZ_RGB_I_V1,
 };
 pub use labels::{
-    default_plane_classes, segment_planes, LabelClass, PlaneGeometry, PlaneSegmentSummary,
+    default_cluster_classes, default_plane_classes, segment_clusters, segment_planes,
+    ClusterGeometry, ClusterSegmentSummary, LabelClass, PlaneGeometry, PlaneSegmentSummary,
     VoxelLabels, LABEL_CEILING, LABEL_FLOOR, LABEL_OTHER_PLANE, LABEL_UNLABELED, LABEL_WALL,
 };
 pub use lod::{
