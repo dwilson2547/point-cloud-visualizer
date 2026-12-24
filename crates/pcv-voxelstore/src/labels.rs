@@ -192,44 +192,16 @@ pub struct PlaneSegmentSummary {
     pub planes: Vec<PlaneGeometry>,
 }
 
-struct SplitMix64(u64);
-
-impl SplitMix64 {
-    fn new(seed: u64) -> Self {
-        Self(seed.wrapping_add(0x9e3779b97f4a7c15))
-    }
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    }
-    #[inline]
-    fn next_usize(&mut self, bound: usize) -> usize {
-        (self.next_u64() as usize) % bound
-    }
-}
-
-#[inline]
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 #[inline]
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// Smallest eigenvector of a symmetric 3×3 covariance matrix via cyclic Jacobi rotations.
-fn smallest_eigenvector_3x3(mut a: [[f64; 3]; 3]) -> [f64; 3] {
+/// Eigenvector for the smallest eigenvalue plus normalized curvature `λ_min / (λ0 + λ1 + λ2)`
+/// of a symmetric 3×3 covariance matrix via cyclic Jacobi rotations.
+fn smallest_eigenvector_and_curvature_3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], f64) {
     let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    for _ in 0..24 {
+    for _ in 0..20 {
         for (p, q) in [(0, 1), (0, 2), (1, 2)] {
             let apq = a[p][q];
             if apq.abs() < 1e-15 {
@@ -269,16 +241,24 @@ fn smallest_eigenvector_3x3(mut a: [[f64; 3]; 3]) -> [f64; 3] {
             }
         }
     }
+    let l0 = a[0][0].max(0.0);
+    let l1 = a[1][1].max(0.0);
+    let l2 = a[2][2].max(0.0);
     let mut min_idx = 0;
-    if a[1][1] < a[min_idx][min_idx] {
+    let mut min_val = l0;
+    if l1 < min_val {
         min_idx = 1;
+        min_val = l1;
     }
-    if a[2][2] < a[min_idx][min_idx] {
+    if l2 < min_val {
         min_idx = 2;
+        min_val = l2;
     }
+    let sum = l0 + l1 + l2;
+    let curvature = if sum > 1e-12 { min_val / sum } else { 1.0 };
     let n = [v[0][min_idx], v[1][min_idx], v[2][min_idx]];
     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
-    [n[0] / len, n[1] / len, n[2] / len]
+    ([n[0] / len, n[1] / len, n[2] / len], curvature)
 }
 
 fn refine_plane_pca(pts: &[[f32; 3]], inliers: &[usize]) -> ([f64; 3], [f64; 3], f64) {
@@ -311,7 +291,7 @@ fn refine_plane_pca(pts: &[[f32; 3]], inliers: &[usize]) -> ([f64; 3], [f64; 3],
     cov[2][0] = cov[0][2];
     cov[2][1] = cov[1][2];
 
-    let mut normal = smallest_eigenvector_3x3(cov);
+    let (mut normal, _) = smallest_eigenvector_and_curvature_3x3(cov);
     // Canonicalize normal orientation so nz >= 0 (or nx >= 0 for vertical walls).
     if normal[2] < -1e-6 || (normal[2].abs() <= 1e-6 && normal[0] < 0.0) {
         normal = [-normal[0], -normal[1], -normal[2]];
@@ -320,15 +300,32 @@ fn refine_plane_pca(pts: &[[f32; 3]], inliers: &[usize]) -> ([f64; 3], [f64; 3],
     (normal, centroid, d)
 }
 
-/// Sequential RANSAC + PCA plane segmentation over surviving voxels of `session`.
-/// Consumes any `parent_mask` so transient/floater voxels are excluded before fitting.
+#[inline]
+fn cell_key(p: [f32; 3], inv_cell: f32) -> (i32, i32, i32) {
+    (
+        (p[0] * inv_cell).floor() as i32,
+        (p[1] * inv_cell).floor() as i32,
+        (p[2] * inv_cell).floor() as i32,
+    )
+}
+
+/// Normal-guided voxel region growing plane segmentation over surviving voxels of `session`.
+///
+/// 1. Estimates local surface normal + curvature via 3×3 PCA over each voxel's `normal_radius_m`
+///    spatial neighborhood (parallelized across CPU cores).
+/// 2. Seeds planar regions from the lowest-curvature (flattest) voxels and grows via BFS across
+///    spatially adjacent voxels agreeing on both normal angle (`<= angle_tol_deg`) and plane
+///    distance (`<= distance_m`).
+/// 3. Classifies each planar patch using normal orientation + local 1 m² XY column Z-envelope:
+///    lowest horizontal patches -> Floor, highest -> Ceiling, mid-height horizontal / sloped ->
+///    Plane, vertical patches with >= 0.4 m vertical extent -> Wall.
 pub fn segment_planes(
     session: &SessionData,
     parent_mask: Option<&VoxelMask>,
     distance_m: f64,
+    angle_tol_deg: f64,
+    normal_radius_m: f64,
     min_inliers: usize,
-    max_planes: usize,
-    iterations: usize,
     vertical_tol_deg: f64,
 ) -> (VoxelLabels, PlaneSegmentSummary) {
     let classes = default_plane_classes();
@@ -352,7 +349,7 @@ pub fn segment_planes(
     }
 
     let total_voxels = pts.len();
-    if total_voxels < min_inliers.max(3) {
+    if total_voxels < min_inliers.max(6) {
         return (
             labels,
             PlaneSegmentSummary {
@@ -370,136 +367,312 @@ pub fn segment_planes(
         );
     }
 
-    // Scene median Z to distinguish floor (below median) vs ceiling (above median).
-    let mut zs: Vec<f32> = pts.iter().map(|p| p[2]).collect();
-    let mid = zs.len() / 2;
-    let median_z = *zs.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1 as f64;
-    drop(zs);
+    // Build spatial hash grid for fast O(1) 3×3×3 neighborhood lookup.
+    let radius = normal_radius_m.clamp(0.06, 0.50) as f32;
+    let radius_sq = radius * radius;
+    let cell_m = radius.max(0.06);
+    let inv_cell = 1.0 / cell_m;
 
+    let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::with_capacity(total_voxels / 4);
+    // Also build 1 m² XY column Z-envelopes so Floor / Ceiling / mid-height Plane
+    // classification handles varying room heights and ignores tables/counters.
+    let mut xy_env: HashMap<(i32, i32), (f32, f32)> = HashMap::with_capacity(total_voxels / 64);
+    for (idx, &p) in pts.iter().enumerate() {
+        grid.entry(cell_key(p, inv_cell)).or_default().push(idx as u32);
+        let col = (p[0].floor() as i32, p[1].floor() as i32);
+        xy_env
+            .entry(col)
+            .and_modify(|e| {
+                if p[2] < e.0 {
+                    e.0 = p[2];
+                }
+                if p[2] > e.1 {
+                    e.1 = p[2];
+                }
+            })
+            .or_insert((p[2], p[2]));
+    }
+
+    // Step 1: Parallel local PCA normal + curvature estimation.
+    let mut normals: Vec<[f32; 3]> = vec![[0.0, 0.0, 0.0]; total_voxels];
+    let mut curvatures: Vec<f32> = vec![1.0; total_voxels];
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let chunk_len = (total_voxels + n_threads - 1) / n_threads;
+
+    std::thread::scope(|s| {
+        let pts_ref = &pts;
+        let grid_ref = &grid;
+        let mut n_chunks = normals.chunks_mut(chunk_len.max(1));
+        let mut c_chunks = curvatures.chunks_mut(chunk_len.max(1));
+        for t in 0..n_threads {
+            let Some(n_out) = n_chunks.next() else { break };
+            let Some(c_out) = c_chunks.next() else { break };
+            let start = t * chunk_len;
+            s.spawn(move || {
+                let mut nbr_buf: Vec<[f32; 3]> = Vec::with_capacity(64);
+                for local_i in 0..n_out.len() {
+                    let i = start + local_i;
+                    let p = pts_ref[i];
+                    let (gx, gy, gz) = cell_key(p, inv_cell);
+                    nbr_buf.clear();
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                if let Some(bucket) = grid_ref.get(&(gx + dx, gy + dy, gz + dz)) {
+                                    for &j in bucket {
+                                        let q = pts_ref[j as usize];
+                                        let rx = q[0] - p[0];
+                                        let ry = q[1] - p[1];
+                                        let rz = q[2] - p[2];
+                                        if rx * rx + ry * ry + rz * rz <= radius_sq {
+                                            nbr_buf.push(q);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if nbr_buf.len() < 6 {
+                        continue;
+                    }
+                    let inv = 1.0 / (nbr_buf.len() as f64);
+                    let mut mx = 0.0f64;
+                    let mut my = 0.0f64;
+                    let mut mz = 0.0f64;
+                    for q in &nbr_buf {
+                        mx += q[0] as f64;
+                        my += q[1] as f64;
+                        mz += q[2] as f64;
+                    }
+                    mx *= inv;
+                    my *= inv;
+                    mz *= inv;
+
+                    let mut cov = [[0.0f64; 3]; 3];
+                    for q in &nbr_buf {
+                        let rx = q[0] as f64 - mx;
+                        let ry = q[1] as f64 - my;
+                        let rz = q[2] as f64 - mz;
+                        cov[0][0] += rx * rx;
+                        cov[0][1] += rx * ry;
+                        cov[0][2] += rx * rz;
+                        cov[1][1] += ry * ry;
+                        cov[1][2] += ry * rz;
+                        cov[2][2] += rz * rz;
+                    }
+                    cov[1][0] = cov[0][1];
+                    cov[2][0] = cov[0][2];
+                    cov[2][1] = cov[1][2];
+
+                    let (n, curv) = smallest_eigenvector_and_curvature_3x3(cov);
+                    n_out[local_i] = [n[0] as f32, n[1] as f32, n[2] as f32];
+                    c_out[local_i] = curv as f32;
+                }
+            });
+        }
+    });
+
+    // Step 2: Curvature-ordered normal-guided region growing.
+    let cos_angle = angle_tol_deg.clamp(3.0, 45.0).to_radians().cos() as f32;
+    let dist_f32 = distance_m.clamp(0.01, 0.50) as f32;
+    let grow_radius_sq = (radius * 1.15) * (radius * 1.15);
+    let seed_curv_max: f32 = 0.06;
+
+    let mut order: Vec<usize> = (0..total_voxels)
+        .filter(|&i| curvatures[i] <= seed_curv_max)
+        .collect();
+    order.sort_unstable_by(|&a, &b| {
+        curvatures[a]
+            .total_cmp(&curvatures[b])
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut assigned = vec![false; total_voxels];
+    let mut seed_tried = vec![false; total_voxels];
+    let mut queue: Vec<usize> = Vec::with_capacity(4096);
+    let mut region: Vec<usize> = Vec::with_capacity(4096);
+
+    struct CandidatePlane {
+        inliers: Vec<usize>,
+        normal: [f64; 3],
+        centroid: [f64; 3],
+        d: f64,
+        z_min: f32,
+        z_max: f32,
+    }
+    let mut candidates: Vec<CandidatePlane> = Vec::new();
+
+    for seed in order {
+        if assigned[seed] || seed_tried[seed] {
+            continue;
+        }
+        queue.clear();
+        region.clear();
+
+        let mut rn = normals[seed];
+        let sp = pts[seed];
+        let mut rd = -(rn[0] * sp[0] + rn[1] * sp[1] + rn[2] * sp[2]);
+        let mut next_refit = 32usize;
+
+        assigned[seed] = true;
+        seed_tried[seed] = true;
+        queue.push(seed);
+        region.push(seed);
+
+        let mut q_head = 0usize;
+        while q_head < queue.len() {
+            let u = queue[q_head];
+            q_head += 1;
+            let pu = pts[u];
+            let (gx, gy, gz) = cell_key(pu, inv_cell);
+
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                            for &v_u32 in bucket {
+                                let v = v_u32 as usize;
+                                if assigned[v] {
+                                    continue;
+                                }
+                                let pv = pts[v];
+                                let rx = pv[0] - pu[0];
+                                let ry = pv[1] - pu[1];
+                                let rz = pv[2] - pu[2];
+                                if rx * rx + ry * ry + rz * rz > grow_radius_sq {
+                                    continue;
+                                }
+                                let nv = normals[v];
+                                let align = (nv[0] * rn[0] + nv[1] * rn[1] + nv[2] * rn[2]).abs();
+                                if align < cos_angle {
+                                    continue;
+                                }
+                                let pdist = (rn[0] * pv[0] + rn[1] * pv[1] + rn[2] * pv[2] + rd).abs();
+                                if pdist > dist_f32 {
+                                    continue;
+                                }
+                                assigned[v] = true;
+                                seed_tried[v] = true;
+                                region.push(v);
+                                // Only smooth interior voxels propagate the BFS frontier so
+                                // noisy corner voxels cannot leak around a 90° bend.
+                                if curvatures[v] <= seed_curv_max {
+                                    queue.push(v);
+                                }
+                                if region.len() == next_refit {
+                                    let (ref_n, _, ref_d) = refine_plane_pca(&pts, &region);
+                                    rn = [ref_n[0] as f32, ref_n[1] as f32, ref_n[2] as f32];
+                                    rd = ref_d as f32;
+                                    next_refit = (next_refit * 4).min(region.len() + 4096);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if region.len() < min_inliers {
+            // Release tiny patches so an adjacent large plane can still claim boundary points,
+            // while `seed_tried` prevents re-seeding the exact same small cluster.
+            for &idx in &region {
+                assigned[idx] = false;
+            }
+            continue;
+        }
+
+        let (ref_n, centroid, ref_d) = refine_plane_pca(&pts, &region);
+        let mut z_min = f32::INFINITY;
+        let mut z_max = f32::NEG_INFINITY;
+        for &idx in &region {
+            let z = pts[idx][2];
+            if z < z_min {
+                z_min = z;
+            }
+            if z > z_max {
+                z_max = z;
+            }
+        }
+        candidates.push(CandidatePlane {
+            inliers: region.clone(),
+            normal: ref_n,
+            centroid,
+            d: ref_d,
+            z_min,
+            z_max,
+        });
+    }
+
+    // Sort planes largest-first so plane_index 0..N is deterministic and readable.
+    candidates.sort_by(|a, b| b.inliers.len().cmp(&a.inliers.len()));
+
+    // Step 3: Semantic classification using normal orientation + local XY Z-envelope.
     let tol_rad = vertical_tol_deg.clamp(1.0, 45.0).to_radians();
-    let horiz_nz_min = tol_rad.cos(); // |nz| >= cos(tol) -> horizontal (floor/ceiling)
-    let vert_nz_max = tol_rad.sin();  // |nz| <= sin(tol) -> vertical (wall)
-    let dist_f32 = distance_m as f32;
+    let horiz_nz_min = tol_rad.cos();
+    let vert_nz_max = tol_rad.sin();
+    let floor_ceil_margin_m: f32 = 0.35;
+    let min_wall_height_m: f32 = 0.40;
 
-    let mut remaining: Vec<usize> = (0..total_voxels).collect();
-    let mut rng = SplitMix64::new(total_voxels as u64 ^ 0x517cc1b727220a95);
-    let mut planes = Vec::new();
+    let mut planes = Vec::with_capacity(candidates.len());
     let mut floor_voxels = 0usize;
     let mut wall_voxels = 0usize;
     let mut ceiling_voxels = 0usize;
     let mut other_plane_voxels = 0usize;
 
-    for plane_index in 0..max_planes {
-        if remaining.len() < min_inliers.max(3) {
-            break;
-        }
-        // Stride over remaining points during hypothesis scoring so large maps (~1M voxels)
-        // evaluate 400 hypotheses in < 1 s while keeping exact full-set evaluation for the winner.
-        let eval_stride = (remaining.len() / 25_000).max(1);
-        let mut best_score = 0usize;
-        let mut best_plane: Option<([f32; 3], f32)> = None;
+    let mut above_floor_buf: Vec<f32> = Vec::new();
+    let mut below_ceil_buf: Vec<f32> = Vec::new();
 
-        for _ in 0..iterations {
-            let n_rem = remaining.len();
-            let i0 = remaining[rng.next_usize(n_rem)];
-            let i1 = remaining[rng.next_usize(n_rem)];
-            let i2 = remaining[rng.next_usize(n_rem)];
-            if i0 == i1 || i1 == i2 || i0 == i2 {
-                continue;
-            }
-            let p0 = pts[i0];
-            let p1 = pts[i1];
-            let p2 = pts[i2];
-            let u = [
-                (p1[0] - p0[0]) as f64,
-                (p1[1] - p0[1]) as f64,
-                (p1[2] - p0[2]) as f64,
-            ];
-            let v = [
-                (p2[0] - p0[0]) as f64,
-                (p2[1] - p0[1]) as f64,
-                (p2[2] - p0[2]) as f64,
-            ];
-            let cr = cross(u, v);
-            let norm = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
-            if norm < 1e-4 {
-                continue;
-            }
-            let nx = (cr[0] / norm) as f32;
-            let ny = (cr[1] / norm) as f32;
-            let nz = (cr[2] / norm) as f32;
-            let d = -(nx * p0[0] + ny * p0[1] + nz * p0[2]);
-
-            let mut score = 0usize;
-            let mut k = 0usize;
-            while k < n_rem {
-                let p = pts[remaining[k]];
-                let dist = (nx * p[0] + ny * p[1] + nz * p[2] + d).abs();
-                if dist <= dist_f32 {
-                    score += 1;
-                }
-                k += eval_stride;
-            }
-            if score > best_score {
-                best_score = score;
-                best_plane = Some(([nx, ny, nz], d));
-            }
-        }
-
-        let Some(([nx, ny, nz], d)) = best_plane else {
-            break;
-        };
-
-        // Gather exact inliers for the winning hypothesis, then refine with PCA.
-        let mut init_inliers = Vec::new();
-        for &idx in &remaining {
-            let p = pts[idx];
-            if (nx * p[0] + ny * p[1] + nz * p[2] + d).abs() <= dist_f32 {
-                init_inliers.push(idx);
-            }
-        }
-        if init_inliers.len() < min_inliers {
-            break;
-        }
-
-        let (ref_n, centroid, ref_d) = refine_plane_pca(&pts, &init_inliers);
-        let rnx = ref_n[0] as f32;
-        let rny = ref_n[1] as f32;
-        let rnz = ref_n[2] as f32;
-        let rd = ref_d as f32;
-
-        let mut inliers = Vec::with_capacity(init_inliers.len());
-        let mut next_remaining = Vec::with_capacity(remaining.len());
-        for &idx in &remaining {
-            let p = pts[idx];
-            if (rnx * p[0] + rny * p[1] + rnz * p[2] + rd).abs() <= dist_f32 {
-                inliers.push(idx);
-            } else {
-                next_remaining.push(idx);
-            }
-        }
-        if inliers.len() < min_inliers {
-            break;
-        }
-
-        let abs_nz = ref_n[2].abs();
+    for (plane_index, cand) in candidates.into_iter().enumerate() {
+        let abs_nz = cand.normal[2].abs();
         let (label_id, semantic) = if abs_nz >= horiz_nz_min {
-            if centroid[2] <= median_z {
-                floor_voxels += inliers.len();
-                (LABEL_FLOOR, "floor".to_string())
-            } else {
-                ceiling_voxels += inliers.len();
-                (LABEL_CEILING, "ceiling".to_string())
+            above_floor_buf.clear();
+            below_ceil_buf.clear();
+            for &idx in &cand.inliers {
+                let p = pts[idx];
+                let col = (p[0].floor() as i32, p[1].floor() as i32);
+                if let Some(&(cmin, cmax)) = xy_env.get(&col) {
+                    above_floor_buf.push(p[2] - cmin);
+                    below_ceil_buf.push(cmax - p[2]);
+                }
             }
-        } else if abs_nz <= vert_nz_max {
-            wall_voxels += inliers.len();
+            let mid = above_floor_buf.len() / 2;
+            let med_above_floor = if above_floor_buf.is_empty() {
+                f32::INFINITY
+            } else {
+                *above_floor_buf
+                    .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+                    .1
+            };
+            let med_below_ceil = if below_ceil_buf.is_empty() {
+                f32::INFINITY
+            } else {
+                *below_ceil_buf
+                    .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+                    .1
+            };
+
+            if med_above_floor <= floor_ceil_margin_m && med_above_floor <= med_below_ceil {
+                floor_voxels += cand.inliers.len();
+                (LABEL_FLOOR, "floor".to_string())
+            } else if med_below_ceil <= floor_ceil_margin_m {
+                ceiling_voxels += cand.inliers.len();
+                (LABEL_CEILING, "ceiling".to_string())
+            } else {
+                other_plane_voxels += cand.inliers.len();
+                (LABEL_OTHER_PLANE, "plane".to_string())
+            }
+        } else if abs_nz <= vert_nz_max && (cand.z_max - cand.z_min) >= min_wall_height_m {
+            wall_voxels += cand.inliers.len();
             (LABEL_WALL, "wall".to_string())
         } else {
-            other_plane_voxels += inliers.len();
+            other_plane_voxels += cand.inliers.len();
             (LABEL_OTHER_PLANE, "plane".to_string())
         };
 
-        for &idx in &inliers {
+        for &idx in &cand.inliers {
             let (ck, lk) = meta[idx];
             labels.set(ck, lk, label_id);
         }
@@ -508,12 +681,11 @@ pub fn segment_planes(
             plane_index,
             label_id,
             semantic,
-            normal: ref_n,
-            centroid,
-            d: ref_d,
-            inlier_count: inliers.len(),
+            normal: cand.normal,
+            centroid: cand.centroid,
+            d: cand.d,
+            inlier_count: cand.inliers.len(),
         });
-        remaining = next_remaining;
     }
 
     let labeled_voxels = floor_voxels + wall_voxels + ceiling_voxels + other_plane_voxels;
@@ -571,9 +743,15 @@ mod tests {
                 pts.push((0.0, iy as f32 * 0.1, iz as f32 * 0.12, 100.0));
             }
         }
+        // Mid-height table at z = 0.8 (10x10 = 100 voxels) inside the room
+        for ix in 4..14 {
+            for iy in 4..14 {
+                pts.push((ix as f32 * 0.1, iy as f32 * 0.1, 0.8, 100.0));
+            }
+        }
         // 15 scattered clutter voxels inside the room
         for k in 0..15 {
-            pts.push((0.5 + k as f32 * 0.07, 0.6 + (k % 3) as f32 * 0.2, 1.1 + (k % 4) as f32 * 0.15, 80.0));
+            pts.push((0.5 + k as f32 * 0.07, 0.6 + (k % 3) as f32 * 0.2, 1.4 + (k % 4) as f32 * 0.15, 80.0));
         }
 
         store.fuse_placed_cloud(
@@ -586,12 +764,13 @@ mod tests {
             &pack_xyzi(&pts),
         );
         let sess = store.get_map("room", "live").unwrap();
-        let (labels, summary) = segment_planes(sess, None, 0.06, 150, 8, 300, 20.0);
+        let (labels, summary) = segment_planes(sess, None, 0.06, 20.0, 0.16, 80, 20.0);
 
-        assert_eq!(summary.planes_found, 3);
+        assert_eq!(summary.planes_found, 4);
         assert!(summary.floor_voxels >= 200);
         assert!(summary.ceiling_voxels >= 200);
         assert!(summary.wall_voxels >= 200);
+        assert!(summary.other_plane_voxels >= 80);
         assert!(summary.unlabeled_voxels >= 10);
 
         // Save and reload .pcvl + .json round-trip

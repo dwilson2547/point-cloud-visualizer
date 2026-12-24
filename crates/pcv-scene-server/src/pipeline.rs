@@ -129,39 +129,39 @@ pub fn registered_stages() -> Vec<StageSpec> {
             input_kinds: &["map", "mask"],
             output_kind: "labels",
             chainable: true,
-            doc: "RANSAC + PCA plane segmentation labeling Floor, Wall, Ceiling, and tilted planes (.pcvl + planes.json).",
+            doc: "Normal-guided voxel region growing labeling Floor, Wall, Ceiling, and mid-height/sloped planes (.pcvl + planes.json).",
             params: vec![
                 ParamSpec {
                     name: "distance_m",
-                    default: 0.08,
+                    default: 0.06,
                     min: 0.02,
-                    max: 0.50,
+                    max: 0.30,
                     step: 0.01,
-                    doc: "Point-to-plane inlier distance threshold in meters",
+                    doc: "Max point-to-plane distance (meters) during region growing",
+                },
+                ParamSpec {
+                    name: "angle_tol_deg",
+                    default: 20.0,
+                    min: 5.0,
+                    max: 45.0,
+                    step: 1.0,
+                    doc: "Max local surface normal angle difference (degrees) between adjacent voxels",
+                },
+                ParamSpec {
+                    name: "normal_radius_m",
+                    default: 0.16,
+                    min: 0.08,
+                    max: 0.40,
+                    step: 0.02,
+                    doc: "Neighborhood radius (meters) for local PCA surface normal estimation",
                 },
                 ParamSpec {
                     name: "min_inliers",
-                    default: 500.0,
-                    min: 50.0,
+                    default: 300.0,
+                    min: 30.0,
                     max: 10000.0,
                     step: 50.0,
-                    doc: "Minimum voxels required to accept a detected plane",
-                },
-                ParamSpec {
-                    name: "max_planes",
-                    default: 12.0,
-                    min: 1.0,
-                    max: 32.0,
-                    step: 1.0,
-                    doc: "Maximum number of planes to extract sequentially",
-                },
-                ParamSpec {
-                    name: "iterations",
-                    default: 400.0,
-                    min: 50.0,
-                    max: 2000.0,
-                    step: 50.0,
-                    doc: "RANSAC sample hypotheses evaluated per plane",
+                    doc: "Minimum voxels required to accept a planar patch",
                 },
                 ParamSpec {
                     name: "vertical_tol_deg",
@@ -998,26 +998,26 @@ impl PipelineManager {
             .params
             .get("distance_m")
             .copied()
-            .unwrap_or(0.08)
-            .clamp(0.02, 0.50);
+            .unwrap_or(0.06)
+            .clamp(0.02, 0.30);
+        let angle_tol_deg = rec
+            .params
+            .get("angle_tol_deg")
+            .copied()
+            .unwrap_or(20.0)
+            .clamp(5.0, 45.0);
+        let normal_radius_m = rec
+            .params
+            .get("normal_radius_m")
+            .copied()
+            .unwrap_or(0.16)
+            .clamp(0.08, 0.40);
         let min_inliers = rec
             .params
             .get("min_inliers")
             .copied()
-            .unwrap_or(500.0)
-            .clamp(50.0, 10000.0) as usize;
-        let max_planes = rec
-            .params
-            .get("max_planes")
-            .copied()
-            .unwrap_or(12.0)
-            .clamp(1.0, 32.0) as usize;
-        let iterations = rec
-            .params
-            .get("iterations")
-            .copied()
-            .unwrap_or(400.0)
-            .clamp(50.0, 2000.0) as usize;
+            .unwrap_or(300.0)
+            .clamp(30.0, 10000.0) as usize;
         let vertical_tol_deg = rec
             .params
             .get("vertical_tol_deg")
@@ -1051,9 +1051,9 @@ impl PipelineManager {
                     sess,
                     parent_mask,
                     distance_m,
+                    angle_tol_deg,
+                    normal_radius_m,
                     min_inliers,
-                    max_planes,
-                    iterations,
                     vertical_tol_deg,
                 )
             };
