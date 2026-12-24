@@ -71,20 +71,28 @@ got the source of this wrong: one recommended it as the reviewer's own idea, and
 - In the UI, sessions are foldable elements. Selecting a session opens it to show all the derivations inside it, and the
   latest one is displayed. Selecting a different session closes the old one and opens the new one while it loads.
 
-**Reviewer's reading, to confirm with Daniel, not stated by him:**
+**Also decided by Daniel, 2026-12-24:**
 
-- "The latest one" covers every derivation in the session, map runs and stage runs alike, not only map runs. So after a
-  refine and a cleanup chain, opening the session shows the refined map with the last cleanup mask applied. The design's
-  line 107 names only the latest map run.
-- "Latest" means the latest run that completed and has something to display. A failed or still-running run, or an
-  export, does not become what is shown.
+- **Only successful derivations become the default view.** A failed or still-running run never becomes what a session
+  shows when opened.
+- **A further derivation is never applied to a default.** Every derivation states explicitly which starting point it
+  runs from. The default decides only what is displayed.
+
+**Reviewer's reading, not explicitly confirmed:**
+
+- "Derivations" here covers map runs and stage runs alike. So after a refine and a cleanup chain, opening the session
+  shows the refined map with the last cleanup mask applied. The design's line 107 names only the latest map run.
+- An export produces a file, not a view, so it does not become the default view.
 
 **What this changes in the design:**
 
 - Section 6 has a map run selector as a dropdown or pills at the top of the pipeline rail. Daniel's description puts
   the derivations inside the session's own foldable entry in the session list.
-- The default decides what is displayed when a session is opened. It should not decide what a write acts on. Finding 5
-  still applies: a request that starts or deletes a run names its map run explicitly.
+- Section 5 says all existing endpoints default `map_run_id` to the session's default. That is now ruled out for any
+  request that starts a derivation: `POST /sessions/{id}/runs` and the chain form must carry the map run and the parent
+  run, and the server rejects a request without them. This is the fix for finding 5's silent wrong-map case.
+- The viewer's "Run Standard Cleanup" button (section 6) sends the map run and parent it is showing at the moment of the
+  click, not "the active default".
 
 What is left for the design is small:
 
