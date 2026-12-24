@@ -761,6 +761,7 @@ function sendView() {
         min_hits: Math.max(1, Number.parseInt(els.minHits.value, 10) || 1),
         min_ratio: Math.min(1, Math.max(0, Number.parseFloat(els.minRatio.value) || 0)),
         ray_clean: rayCleanOn,
+        mask_id: activeMaskId,
       },
       // Live overlay: the server culls each batch to this view; the cap thins it further
       // for slow links (0 = uncapped). The live-frame modes need whole batches, so they
@@ -1438,7 +1439,8 @@ els.overlay.addEventListener('change', () => {
 // disabled until a mask exists), the run's kept/removed bars, and run history.
 // The ray mask applies at serve time; a completed run broadcasts
 // session_rebuilt, which the WS handler above already turns into a re-fetch.
-let rayCleanOn = false; // the serve-time ray mask layer (was #ray-clean checkbox)
+let rayCleanOn = false; // the serve-time mask layer toggle
+let activeMaskId = null; // specific run_id mask being viewed (null = raw or server default when rayCleanOn)
 const railEl = document.getElementById('pipeline-rail');
 const railToggle = document.getElementById('pipeline-toggle');
 const railCards = document.getElementById('pipeline-cards');
@@ -1506,7 +1508,7 @@ function renderRail() {
   for (const stage of stagesRegistry) {
     if (stage.id === 'trim') cards.push(renderTrimCard(stage));
     else if (stage.id === 'align') cards.push(renderAlignCard(stage));
-    else if (stage.id === 'clean') cards.push(renderCleanCard(stage));
+    else if (stage.kind === 'mask' || stage.id === 'clean') cards.push(renderMaskStageCard(stage));
     else if (stage.kind === 'job') cards.push(renderJobCard(stage));
   }
   railCards.innerHTML = cards.join('');
@@ -1607,20 +1609,39 @@ function renderAlignCard(stage) {
   </div>`;
 }
 
-function renderCleanCard(stage) {
-  const runs = runsFor('clean');
+function completedMaskRuns() {
+  const maskStageIds = new Set(stagesRegistry.filter((s) => s.kind === 'mask' || s.id === 'clean').map((s) => s.id));
+  return railRuns.filter((r) => r.status === 'done' && (r.mask_file || maskStageIds.has(r.stage)));
+}
+
+function renderParentSelect(stageId) {
+  const maskRuns = completedMaskRuns();
+  const defaultParent = activeMaskId && maskRuns.some((r) => r.id === activeMaskId)
+    ? activeMaskId
+    : (maskRuns.find((r) => r.stage !== stageId)?.id || '');
+  const opts = [`<option value="" ${defaultParent === '' ? 'selected' : ''}>raw cloud</option>`];
+  for (const r of maskRuns) {
+    const pct = r.summary && r.summary.removed_pct !== undefined ? ` (-${r.summary.removed_pct}%)` : '';
+    const sel = r.id === defaultParent ? 'selected' : '';
+    opts.push(`<option value="${escapeHtml(r.id)}" ${sel}>${escapeHtml(r.stage)}: ${escapeHtml(r.id)}${pct}</option>`);
+  }
+  return `<div class="param-row"><label title="Chain this stage on top of an earlier mask run, or start from raw">input</label>
+    <select id="${stageId}-parent" style="max-width:170px">${opts.join('')}</select></div>`;
+}
+
+function renderMaskStageCard(stage) {
+  const runs = runsFor(stage.id);
   const activeRun = runs.find((r) => r.status === 'running' || r.status === 'queued');
   const doneRuns = runs.filter((r) => r.status === 'done');
   const failedRun = runs.find((r) => r.status === 'failed');
   const last = doneRuns[0] || failedRun || null;
-  const maskExists = doneRuns.length > 0 || runs.some((r) => r.id === 'clean-legacy');
-  const defaults = {};
-  for (const p of stage.params) defaults[p.name] = p.default;
-  const paramInputs = stage.params
+  const latestDone = doneRuns[0] || null;
+  const isViewingThisStage = Boolean(latestDone && activeMaskId && doneRuns.some((r) => r.id === activeMaskId));
+  const paramInputs = (stage.params || [])
     .map(
       (p) => `<div class="param-row"><label title="${escapeHtml(p.doc)}">${p.name}</label>
-        <input type="number" id="clean-param-${p.name}" min="${p.min ?? 0}" step="${p.step ?? 1}"
-          value="${last && Number.isFinite(last.params[p.name]) ? last.params[p.name] : p.default}" /></div>`,
+        <input type="number" id="${stage.id}-param-${p.name}" min="${p.min ?? 0}" step="${p.step ?? 1}"
+          value="${last && last.params && Number.isFinite(last.params[p.name]) ? last.params[p.name] : p.default}" /></div>`,
     )
     .join('');
   const bars = last && last.summary && last.summary.total_voxels
@@ -1628,25 +1649,29 @@ function renderCleanCard(stage) {
     : '';
   const history = runs
     .slice(0, 5)
-    .map(
-      (r) => `<div class="run-item"><span class="meta">${escapeHtml(r.id)} · ${escapeHtml(r.status)}${
+    .map((r) => {
+      const viewing = r.status === 'done' && activeMaskId === r.id;
+      const parentTag = r.parent_run_id ? ` ← ${r.parent_run_id.split('-')[0]}` : '';
+      return `<div class="run-item"><span class="meta">${escapeHtml(r.id)}${escapeHtml(parentTag)} · ${escapeHtml(r.status)}${
         r.duration_ms ? ` · ${(r.duration_ms / 1000).toFixed(1)}s` : ''
-      }${r.summary && r.summary.removed_pct !== undefined ? ` · removed ${r.summary.removed_pct}%` : ''}</span>${
-        r.status === 'done' ? `<button data-run-view="${r.id}" title="delete this run record">✕</button>` : ''
-      }</div>`,
-    )
+      }${r.summary && r.summary.removed_pct !== undefined ? ` · -${r.summary.removed_pct}%` : ''}</span>${
+        r.status === 'done'
+          ? `<button data-mask-use="${r.id}" class="${viewing ? 'on' : ''}" title="toggle viewing this mask layer">${viewing ? 'viewing' : 'view'}</button><button data-run-view="${r.id}" title="delete this run record">✕</button>`
+          : ''
+      }</div>`;
+    })
     .join('');
   const err = failedRun && failedRun.error ? `<div class="err">${escapeHtml(failedRun.error)}</div>` : '';
-  const layerTitle = maskExists
-    ? 'toggle the ray mask layer (serve-time; applies to the accumulated base)'
-    : 'no mask yet — run clean first (the toggle would be a silent no-op)';
-  return `<div class="stage-card" id="card-clean">
+  const layerTitle = latestDone
+    ? 'toggle viewing this stage\'s latest mask layer (serve-time)'
+    : `no mask yet — run ${stage.label} first`;
+  return `<div class="stage-card" id="card-${stage.id}">
     <div class="card-head"><span class="num-badge">${stage.order}</span>
       <span class="card-title">${stage.label}</span>${ribbonHtml(activeRun || last)}</div>
-    <div class="body">${paramInputs}
+    <div class="body">${renderParentSelect(stage.id)}${paramInputs}
       <div class="param-row">
-        <button id="clean-run" class="primary">${activeRun ? 're-run' : doneRuns.length ? 're-run with these params' : 'run'}</button>
-        <button id="clean-layer" class="${rayCleanOn ? 'on' : ''}" ${maskExists ? '' : 'disabled'} title="${layerTitle}">layer ${rayCleanOn ? 'on' : 'off'}</button>
+        <button id="${stage.id}-run" data-mask-stage="${stage.id}" class="primary">${activeRun ? 'running…' : doneRuns.length ? 're-run' : 'run'}</button>
+        <button id="${stage.id}-layer" data-stage-layer="${latestDone ? latestDone.id : ''}" class="${isViewingThisStage ? 'on' : ''}" ${latestDone ? '' : 'disabled'} title="${layerTitle}">layer ${isViewingThisStage ? 'on' : 'off'}</button>
       </div>
       ${bars}
       ${activeRun ? '' : history ? `<div class="run-list">${history}</div>` : ''}
@@ -1658,15 +1683,17 @@ function renderCleanCard(stage) {
 
 function renderCleanBars(summary) {
   const kept = Number(summary.kept_voxels) || 0;
-  const removedHits = Number(summary.removed_min_hits) || 0;
-  const removedShot = Number(summary.removed_shot_through) || 0;
-  const max = Math.max(kept, removedHits, removedShot, 1);
-  const bar = (value, cls, label) =>
+  const removedA = Number(summary.removed_min_hits ?? summary.removed_parent) || 0;
+  const removedB = Number(summary.removed_shot_through ?? summary.removed_floaters) || 0;
+  const labelA = summary.removed_min_hits !== undefined ? '&lt; min hits' : 'parent mask';
+  const labelB = summary.removed_shot_through !== undefined ? 'shot-through' : 'floaters';
+  const max = Math.max(kept, removedA, removedB, 1);
+  const bar = (value, cls) =>
     `<div class="bar ${cls}" style="height:${Math.max(3, (44 * value) / max)}px"><span>${compactPts(value)}</span></div>`;
   return `<div class="bars">
-      ${bar(kept, 'kept', '')}${bar(removedHits, 'hit', '')}${bar(removedShot, 'shot', '')}
+      ${bar(kept, 'kept')}${bar(removedA, 'hit')}${bar(removedB, 'shot')}
     </div>
-    <div class="bar-labels"><div>kept</div><div>&lt; min hits</div><div>shot-through</div></div>
+    <div class="bar-labels"><div>kept</div><div>${labelA}</div><div>${labelB}</div></div>
     <div class="body">removed ${summary.removed_pct}% of ${compactPts(Number(summary.total_voxels) || 0)} voxels</div>`;
 }
 
@@ -1689,6 +1716,7 @@ function renderJobCard(stage) {
     <div class="card-head"><span class="num-badge">${stage.order}</span>
       <span class="card-title">${stage.label}</span>${ribbonHtml(activeRun || last)}</div>
     <div class="body">
+      ${renderParentSelect(stage.id)}
       <div class="param-row"><button id="${stage.id}-run" class="primary">${activeRun ? 'exporting…' : 'export PLY'}</button></div>
       ${artifacts ? `<div class="run-list">${artifacts}</div>` : ''}
       ${!runs.length ? `<div class="empty">nothing exported yet</div>` : ''}
@@ -1714,27 +1742,54 @@ function wireStageCards() {
       void deleteCorrections();
     });
   }
-  // EXPORT (P1-7) and any future param-less job stage.
+  // Wire all stage run buttons (mask stages + job/export stages) with parent chaining.
   for (const btn of railCards.querySelectorAll('button[id$="-run"]')) {
-    if (btn.id === 'clean-run') continue; // the clean card wires its own
-    btn.addEventListener('click', () => void startStageRun(btn.id.replace('-run', ''), {}));
+    const stageId = btn.id.replace('-run', '');
+    btn.addEventListener('click', () => {
+      const params = readStageParams(stageId);
+      const parentSel = document.getElementById(`${stageId}-parent`);
+      const parentRunId = parentSel && parentSel.value ? parentSel.value : null;
+      void startStageRun(stageId, params, parentRunId);
+    });
   }
-  const runBtn = document.getElementById('clean-run');
-  const layerBtn = document.getElementById('clean-layer');
-  if (runBtn) {
-    runBtn.addEventListener('click', () => void startStageRun('clean', readCleanParams()));
+  for (const btn of railCards.querySelectorAll('[data-stage-layer]')) {
+    btn.addEventListener('click', () => {
+      const runId = btn.dataset.stageLayer;
+      if (!runId) return;
+      if (activeMaskId === runId) {
+        activeMaskId = null;
+        rayCleanOn = false;
+      } else {
+        activeMaskId = runId;
+        rayCleanOn = true;
+      }
+      viewDirty = true;
+      renderRail();
+    });
   }
-  if (layerBtn) {
-    layerBtn.addEventListener('click', () => {
-      rayCleanOn = !rayCleanOn;
-      viewDirty = true; // next view update carries the new filter to the server
+  for (const btn of railCards.querySelectorAll('[data-mask-use]')) {
+    btn.addEventListener('click', () => {
+      const runId = btn.dataset.maskUse;
+      if (activeMaskId === runId) {
+        activeMaskId = null;
+        rayCleanOn = false;
+      } else {
+        activeMaskId = runId;
+        rayCleanOn = true;
+      }
+      viewDirty = true;
       renderRail();
     });
   }
   for (const btn of railCards.querySelectorAll('[data-run-view]')) {
     btn.addEventListener('click', () => {
       const runId = btn.dataset.runView;
-      if (!confirm(`Delete run ${runId}? Its record is removed; the session log is never touched.`)) return;
+      if (!confirm(`Delete run ${runId}? Its record is removed; the session chunks are never touched.`)) return;
+      if (activeMaskId === runId) {
+        activeMaskId = null;
+        rayCleanOn = false;
+        viewDirty = true;
+      }
       void railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs/${runId}`, { method: 'DELETE' })
         .then(refreshRail)
         .catch((error) => alert(`delete failed: ${error.message}`));
@@ -1742,23 +1797,26 @@ function wireStageCards() {
   }
 }
 
-function readCleanParams() {
+function readStageParams(stageId) {
   const params = {};
-  for (const input of railCards.querySelectorAll('input[id^="clean-param-"]')) {
-    params[input.id.replace('clean-param-', '')] = Number(input.value);
+  const prefix = `${stageId}-param-`;
+  for (const input of railCards.querySelectorAll(`input[id^="${prefix}"]`)) {
+    params[input.id.slice(prefix.length)] = Number(input.value);
   }
   return params;
 }
 
-async function startStageRun(stage, params) {
+async function startStageRun(stage, params, parentRunId = null) {
   if (!currentSession) return;
   const runBtn = document.getElementById(`${stage}-run`);
   if (runBtn) runBtn.disabled = true;
   try {
+    const body = { stage, params };
+    if (parentRunId) body.parent_run_id = parentRunId;
     const run = await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ stage, params }),
+      body: JSON.stringify(body),
     });
     pollRun(run.id);
   } catch (error) {

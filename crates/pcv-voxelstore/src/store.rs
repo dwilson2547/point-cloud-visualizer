@@ -56,6 +56,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::formats::{encode_q8_chunk, encode_xyz_rgb_i_v1, rotate_vec, ServeFormat};
 use crate::lod::{Aabb, LodLadder};
+use crate::mask::VoxelMask;
 
 pub const DEFAULT_CHUNK_SIZE_M: f64 = 2.0;
 pub const DEFAULT_FUSE_VOXEL_M: f64 = 0.04;
@@ -101,10 +102,12 @@ impl ChunkKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ObservationFilter {
     pub min_hits: u32,
     pub min_ratio: f32,
+    pub ray_clean: bool,
+    pub mask_id: Option<String>,
 }
 
 impl Default for ObservationFilter {
@@ -112,13 +115,15 @@ impl Default for ObservationFilter {
         Self {
             min_hits: 1,
             min_ratio: 0.0,
+            ray_clean: false,
+            mask_id: None,
         }
     }
 }
 
 impl ObservationFilter {
     pub fn is_unfiltered(&self) -> bool {
-        self.min_hits <= 1 && self.min_ratio <= 0.0
+        self.min_hits <= 1 && self.min_ratio <= 0.0 && !self.ray_clean && self.mask_id.is_none()
     }
 }
 
@@ -302,6 +307,10 @@ pub struct SessionData {
     pub summary: SessionSummary,
     pub chunks: FxHashMap<ChunkKey, Chunk>,
     pub summary_dirty: bool,
+    /// Loaded serve-time voxel masks keyed by `run_id`.
+    pub masks: HashMap<String, VoxelMask>,
+    /// Default mask applied when `filter.ray_clean == true` and no explicit `mask_id` is given.
+    pub default_mask_id: Option<String>,
 }
 
 impl SessionData {
@@ -321,7 +330,23 @@ impl SessionData {
             },
             chunks: FxHashMap::default(),
             summary_dirty: true,
+            masks: HashMap::new(),
+            default_mask_id: None,
         }
+    }
+
+    pub fn resolve_mask(&self, filter: &ObservationFilter) -> Option<&VoxelMask> {
+        if let Some(id) = &filter.mask_id {
+            if let Some(m) = self.masks.get(id) {
+                return Some(m);
+            }
+        }
+        if filter.ray_clean {
+            if let Some(id) = &self.default_mask_id {
+                return self.masks.get(id);
+            }
+        }
+        None
     }
 }
 
@@ -537,19 +562,27 @@ impl VoxelStore {
             }
         }
 
-        // Keyframe derivation (finest or coarsened).
+        // Keyframe derivation (finest or coarsened), respecting any active serve-time mask.
+        let active_mask = session.resolve_mask(filter);
+        let masked_set = active_mask.and_then(|m| m.chunks.get(&key));
+
         let pts: Vec<(f64, f64, f64, u8)> = if clamped_level == finest {
             chunk
                 .voxels
                 .iter()
-                .filter(|v| chunk.passes_filter(v, filter))
+                .filter(|v| {
+                    chunk.passes_filter(v, filter)
+                        && !masked_set.map_or(false, |s| s.contains(&v.local_key))
+                })
                 .map(|v| v.mean())
                 .collect()
         } else {
             let shift = (finest - clamped_level) as u32;
             let mut coarse: FxHashMap<u32, (f64, f64, f64, f64, u32)> = FxHashMap::default();
             for v in &chunk.voxels {
-                if !chunk.passes_filter(v, filter) {
+                if !chunk.passes_filter(v, filter)
+                    || masked_set.map_or(false, |s| s.contains(&v.local_key))
+                {
                     continue;
                 }
                 let (vx, vy, vz) = v.local_xyz();
@@ -646,6 +679,8 @@ impl VoxelStore {
                 summary,
                 chunks: FxHashMap::default(),
                 summary_dirty: false,
+                masks: HashMap::new(),
+                default_mask_id: None,
             };
             let chunks_dir = sess_dir.join("chunks");
             if chunks_dir.exists() {

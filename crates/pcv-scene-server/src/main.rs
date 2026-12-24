@@ -1,3 +1,4 @@
+mod pipeline;
 mod ws;
 
 use std::collections::HashMap;
@@ -28,6 +29,7 @@ use pcv_voxelstore::{
     DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS,
 };
 
+use crate::pipeline::{registered_stages, PipelineManager, StartRunRequest};
 use crate::ws::{handle_viewer_ws, ViewerHandle};
 
 #[derive(Parser, Debug, Clone)]
@@ -57,6 +59,7 @@ struct Cli {
 struct AppState {
     store: Arc<RwLock<VoxelStore>>,
     viewers: Arc<RwLock<HashMap<u64, ViewerHandle>>>,
+    pipeline: Arc<PipelineManager>,
     data_dir: PathBuf,
     max_fuse_us: Arc<AtomicU64>,
 }
@@ -122,8 +125,71 @@ async fn empty_corrections() -> impl IntoResponse {
     Json(serde_json::json!({ "corrections": [] }))
 }
 
-async fn empty_list() -> impl IntoResponse {
-    Json(serde_json::json!([]))
+async fn pipeline_stages_handler() -> impl IntoResponse {
+    Json(serde_json::json!({ "stages": registered_stages() }))
+}
+
+async fn list_runs_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    let runs = state.pipeline.list_runs(&session_id);
+    Json(serde_json::json!({ "runs": runs }))
+}
+
+async fn get_run_handler(
+    State(state): State<AppState>,
+    Path((session_id, run_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match state.pipeline.get_run(&session_id, &run_id) {
+        Some(r) => (StatusCode::OK, Json(serde_json::json!(r))),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "run not found" })),
+        ),
+    }
+}
+
+async fn start_run_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<StartRunRequest>,
+) -> impl IntoResponse {
+    match state.pipeline.start_runs(
+        session_id,
+        req,
+        state.store.clone(),
+        state.viewers.clone(),
+    ) {
+        Ok(runs) => {
+            if runs.len() == 1 {
+                (StatusCode::ACCEPTED, Json(serde_json::json!(runs[0])))
+            } else {
+                (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({ "runs": runs })),
+                )
+            }
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{e:#}") })),
+        ),
+    }
+}
+
+async fn delete_run_handler(
+    State(state): State<AppState>,
+    Path((session_id, run_id)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if state.pipeline.delete_run(&session_id, &run_id, &state.store) {
+        (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "run not found" })),
+        )
+    }
 }
 
 async fn ws_view_handler(
@@ -272,16 +338,24 @@ async fn main() -> Result<()> {
 
     let mut store = VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
     let loaded = store.load_from_disk(&cli.data_dir)?;
+    let pipeline = Arc::new(PipelineManager::new(
+        cli.data_dir.clone(),
+        cli.nats_url.clone(),
+    ));
+    pipeline.load_all(&mut store);
+    let exports_dir = pipeline.exports_dir();
+    let _ = std::fs::create_dir_all(&exports_dir);
     tracing::info!(
         data_dir = %cli.data_dir.display(),
         loaded_chunks = loaded,
         sessions = store.sessions.len(),
-        "loaded persisted voxel chunks"
+        "loaded persisted voxel chunks and pipeline masks"
     );
 
     let state = AppState {
         store: Arc::new(RwLock::new(store)),
         viewers: Arc::new(RwLock::new(HashMap::new())),
+        pipeline,
         data_dir: cli.data_dir.clone(),
         max_fuse_us: Arc::new(AtomicU64::new(0)),
     };
@@ -323,8 +397,17 @@ async fn main() -> Result<()> {
         .route("/sessions/{id}/finalize", post(finalize_session_handler))
         .route("/sessions/{id}/trim", get(empty_obj).delete(empty_obj))
         .route("/sessions/{id}/pose-corrections", get(empty_corrections))
-        .route("/stages", get(empty_list))
-        .route("/sessions/{id}/runs", get(empty_list))
+        .route("/pipeline/stages", get(pipeline_stages_handler))
+        .route("/stages", get(pipeline_stages_handler))
+        .route(
+            "/sessions/{id}/runs",
+            get(list_runs_handler).post(start_run_handler),
+        )
+        .route(
+            "/sessions/{id}/runs/{run_id}",
+            get(get_run_handler).delete(delete_run_handler),
+        )
+        .nest_service("/exports", ServeDir::new(&exports_dir))
         .route("/ws/view", get(ws_view_handler))
         .fallback_service(ServeDir::new(&cli.public_dir))
         .layer(CorsLayer::permissive())

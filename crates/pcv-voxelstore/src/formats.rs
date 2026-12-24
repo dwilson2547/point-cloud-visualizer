@@ -53,7 +53,7 @@ fn clamp_i16(v: i32) -> i16 {
 }
 
 #[inline]
-fn range_rgb(shade: u8) -> (u8, u8, u8) {
+pub fn range_rgb(shade: u8) -> (u8, u8, u8) {
     (shade, shade.saturating_add(20), 255u8.saturating_sub(shade / 2))
 }
 

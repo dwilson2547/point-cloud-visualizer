@@ -169,6 +169,8 @@ impl ViewerHandle {
             Some(f) => ObservationFilter {
                 min_hits: f.min_hits.unwrap_or(1),
                 min_ratio: f.min_ratio.unwrap_or(0.0),
+                ray_clean: f.ray_clean.unwrap_or(false),
+                mask_id: f.mask_id.filter(|s| !s.is_empty()),
             },
             None => ObservationFilter::default(),
         };
@@ -267,6 +269,8 @@ struct ClientEnvelope {
 struct ViewerFilterMsg {
     min_hits: Option<u32>,
     min_ratio: Option<f32>,
+    ray_clean: Option<bool>,
+    mask_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

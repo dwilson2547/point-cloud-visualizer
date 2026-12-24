@@ -1,16 +1,21 @@
 pub mod formats;
 pub mod lod;
+pub mod mask;
 pub mod store;
 
 pub use formats::{
-    encode_q4_overlay, encode_q8_chunk, encode_xyz_rgb_i_v1, ServeFormat, FORMAT_Q8_CHUNK_V2,
-    FORMAT_XYZI_Q4_V2, FORMAT_XYZ_RGB_I_V1, STRIDE_Q8_CHUNK_V2, STRIDE_XYZI_Q4_V2,
-    STRIDE_XYZ_RGB_I_V1,
+    encode_q4_overlay, encode_q8_chunk, encode_xyz_rgb_i_v1, range_rgb, ServeFormat,
+    FORMAT_Q8_CHUNK_V2, FORMAT_XYZI_Q4_V2, FORMAT_XYZ_RGB_I_V1, STRIDE_Q8_CHUNK_V2,
+    STRIDE_XYZI_Q4_V2, STRIDE_XYZ_RGB_I_V1,
 };
 pub use lod::{
     build_frustum, frustum_contains_aabb, frustum_contains_point, level_for_voxel,
     nearest_distance_to_aabb, select_chunk_level, Aabb, Frustum, LodLadder, ViewCamera,
     DEFAULT_TARGET_PX,
+};
+pub use mask::{
+    apply_floater_cleanup, apply_ray_threshold, export_ply, ExportPlySummary, FloaterCleanSummary,
+    RayCleanSummary, RayCounts, RayTracer, VoxelMask,
 };
 pub use store::{
     dir_size_bytes, write_checkpoints_to_disk, CheckpointTask, Chunk, ChunkKey, DerivedChunk,
