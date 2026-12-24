@@ -166,7 +166,7 @@ zero GC tail spikes, compile-time safe multi-core chunk sharding when single-thr
    - Published once at capture start (`start` event: `capture_id`, rig calibration for A & B, extrinsics `X_AB`, `A←IMU`, firmware/host info) and once at capture stop (`stop` event: `final_seq`, `total_batches`, `udp_drops_a`, `udp_drops_b`).
 2. **`RIG_RAW`** — subjects `rig.*.batch`
    - Storage: `file`, Retention: `limits` (e.g., `max_bytes: 50GB` or pruned by `pcv-archiver` once verified on disk), Deduplication window: `10m`.
-   - Carries 40 ms batched raw sensor envelopes for one capture.
+   - Carries 100 ms batched raw sensor protobuf messages (10 msg/s, ~184 KB/msg for dual VLP-16) for one capture.
 
 ### Message contract: Protobuf (`proto3` + `prost`)
 
@@ -197,7 +197,7 @@ message CaptureStart {
   uint64 wall_start_us = 1;
   string rig_id        = 2;
   string calibration_profile = 3; // e.g. "plain" or "heights"
-  bytes  extrinsics_json     = 4; // X_AB, A<-IMU, per-lidar factory cal
+  bytes  extrinsics_json     = 4; // X_AB, A<-IMU, per-lidar factory cal, optional per-sensor transport time_offset_us
 }
 
 message CaptureStop {
@@ -207,17 +207,17 @@ message CaptureStop {
   uint64 udp_drops_b   = 4;
 }
 
-// Published on rig.<capture_id>.batch (~40 ms / ~73 KB per message)
+// Published on rig.<capture_id>.batch (~100 ms / ~184 KB per message for dual VLP-16)
 message RawBatch {
   string capture_id    = 1;
   uint64 batch_seq     = 2; // monotonic 0, 1, 2, ...
-  uint64 wall_start_us = 3; // 3040 monotonic/wall µs when batch opened
+  uint64 wall_start_us = 3; // 3040 CLOCK_MONOTONIC µs when batch opened
   repeated RawFrame frames = 4;
 }
 
 message RawFrame {
   SensorSource source       = 1;
-  uint32       rx_offset_us = 2; // µs since RawBatch.wall_start_us
+  uint32       rx_offset_us = 2; // µs since RawBatch.wall_start_us (3040 CLOCK_MONOTONIC)
   bytes        payload      = 3; // unmodified 1206 B VLP-16 packet or N*20 B IMU records
 }
 
@@ -242,8 +242,34 @@ message PlacedCloud {
 ### Publish & deduplication contract
 
 - Every publish sets NATS header `Nats-Msg-Id: <capture_id>:<batch_seq>` and (for in-order strictness) `Nats-Expected-Last-Subject-Sequence` when resuming after a reconnect.
-- Batch flush trigger on the 3040: **40 ms timer OR 64 KB accumulated** (whichever comes first). At 1,500 VLP-16 pkt/s + 500 IMU rec/s, this produces **25 msgs/s (~73 KB/msg)**.
-- **Why single subject `rig.<capture_id>.batch` instead of 3 separate subjects per capture:** Cuts JetStream fsyncs by 3×, guarantees A, B, and IMU arrive in lockstep time slices, and lets every consumer use one single ordered pull subscription.
+- Batch flush trigger on the 3040: **100 ms timer OR 768 KB (`786,432` B) accumulated** (whichever comes first — safely below NATS's 1 MB default `max_payload`). At 1,500 VLP-16 pkt/s + 500 IMU rec/s, this produces **10 msgs/s (~184 KB/msg)**, ~365 KB/msg for dual VLP-32C, and ~730 KB/msg for dual 64-beam.
+- **Why single subject `rig.<capture_id>.batch` instead of 3 separate subjects per capture:** Cuts JetStream fsyncs by 3× (10 fsyncs/s total per rig), guarantees A, B, and IMU arrive in lockstep time slices, and lets every consumer use one single ordered pull subscription.
+
+### Edge forwarder state machine & tunable config
+
+1. **Startup (`READY` / idle):** Bind UDP `:2368` (Lidar A) and `:2369` (Lidar B) with 8 MB `SO_RCVBUF`, connect to `pcv-edge-ctl` IMU TCP (`:8765`), verify live frames on all three inputs, report sensor health to `pcv-edge-ctl`/phone, and wait for the Start signal.
+2. **Capture (`CLOSED` — live publish):** Stamp every received frame with 3040 `CLOCK_MONOTONIC` (`rx_offset_us`), pack into `RawBatch` (100 ms / 768 KB), enqueue into a bounded RAM channel. A single publisher task sends **strictly FIFO (1 in-flight)** to NATS JetStream, retrying up to `nats_max_retries` (default `3`).
+3. **Outage (`OPEN` — circuit breaker tripped):** If a batch fails all retries or NATS disconnects, open the breaker immediately and push the failed batch plus all queued RAM batches **in strict `batch_seq` order** into the disk spool. All new batches go straight to the disk spool's RAM write buffer, which auto-flushes to `/mnt/pcv-buffer/spool/<capture_id>/` when `>50%` full or every `spool_flush_ms`.
+4. **Recovery (`HALF_OPEN` → `CLOSED`):** A background probe reads the **oldest** unacked batch from the disk spool on `breaker_probe_ms` backoff. Once probes succeed, it drains the spool sequentially at full speed; **only when the disk spool is 100% empty** does the breaker close and resume live publish. Strict FIFO order is never violated.
+
+All parameters live in `/etc/pcv/forwarder.toml` with `PCV_*` environment-variable overrides:
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `batch_ms` | `100` | Max batch collection window (10 msg/s) |
+| `batch_max_bytes` | `786432` | Max batch payload before forced flush (768 KB < 1 MB NATS limit) |
+| `nats_max_retries` | `3` | Per-batch publish retries before tripping breaker |
+| `nats_ack_timeout_ms` | `2000` | Timeout waiting for JetStream publish ack |
+| `ram_queue_max_mb` | `64` | Bounded live RAM queue on 3040 |
+| `spool_ram_buf_mb` | `8` | Disk-spool write buffer in RAM before SSD flush |
+| `spool_flush_pct` | `50` | Auto-flush disk-spool RAM buffer when >50% full |
+| `spool_flush_ms` | `500` | Periodic flush interval while breaker is open |
+| `breaker_probe_ms` | `1000` | Initial backoff interval to probe NATS while open |
+
+### Time alignment & extrinsics (server-owned)
+
+- **Client stays dumb:** The 3040 never runs clock-offset math, never decodes UDP packets, and never applies extrinsics. It only stamps `CLOCK_MONOTONIC` receive times (`rx_offset_us`).
+- **Server-owned rig config:** `pcv-mapper` owns `X_AB`, `A←IMU`, per-lidar factory laser tables (`plain` / `heights`), and **optional per-sensor transport latency offsets** (`lidar_a_time_offset_us`, `lidar_b_time_offset_us`, `imu_time_offset_us`, default `0`) to account for systematic arrival skew such as Lidar B traversing the USB 2.0 NIC (`enxa0cec812adfa`) vs Lidar A on onboard PCIe GbE (`enp1s0`). `pcv-mapper` applies `t_sensor = rx_t - transport_offset_us` when solving inter-sensor clock offsets from raw frames.
 
 ### Consumer contract
 
@@ -319,7 +345,7 @@ Each phase must pass its concrete hardware gate before starting the next phase.
 
 ### Phase 0 — Broker & Edge Forwarder (`nats-server` + `pcv-edge-forwarder` + `pcv-archiver`)
 - Install `nats-server` on `5070n1` (`pcv-nats.service`, `sync_interval: always`).
-- Build Rust `pcv-edge-forwarder` binary (UDP `:2368` + `:2369` + IMU TCP `:8765`, 40 ms `PCV2` batching, `/mnt/pcv-buffer` spool, `Nats-Msg-Id` dedup) and `pcv-archiver` binary.
+- Build Rust `pcv-edge-forwarder` binary (UDP `:2368` + `:2369` + IMU TCP `:8765`, 100 ms / 768 KB `RawBatch` protobuf batching, strict FIFO circuit breaker + 50%-flush `/mnt/pcv-buffer` spool, `Nats-Msg-Id` dedup) and `pcv-archiver` binary.
 - **Acceptance gate:** Real 3-minute dual-lidar + IMU capture from `3040tc-1` over Wi-Fi with a forced 30 s Wi-Fi drop mid-capture. Verify **0 UDP drops**, **0 missing frames**, exact byte-level ordering in `~/pcv-recordings/<id>/rig.pcv2`, 3040 CPU <15%, eMMC writes unchanged.
 
 ### Phase 1 — Unified Dual-Sensor Mapper (`pcv-mapper`)
