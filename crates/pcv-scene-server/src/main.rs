@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_nats::jetstream::{self, stream};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -118,8 +118,115 @@ async fn finalize_session_handler(
     )
 }
 
-async fn empty_obj() -> impl IntoResponse {
-    Json(serde_json::json!({}))
+#[derive(Debug, Deserialize)]
+struct TrimRequest {
+    min_sequence: Option<u32>,
+    max_sequence: Option<u32>,
+}
+
+async fn trajectory_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    let bytes = state
+        .store
+        .read()
+        .unwrap()
+        .serialize_session_trajectory(&session_id);
+    match bytes {
+        Some(data) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            data,
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_trim_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    let st = state.store.read().unwrap();
+    let Some(sess) = st.sessions.get(&session_id) else {
+        return Json(serde_json::json!({}));
+    };
+    let mut obj = serde_json::Map::new();
+    if let Some(min_s) = sess.summary.trim_min_spin {
+        obj.insert("min_sequence".into(), serde_json::json!(min_s));
+    }
+    if let Some(max_s) = sess.summary.trim_max_spin {
+        obj.insert("max_sequence".into(), serde_json::json!(max_s));
+    }
+    Json(serde_json::Value::Object(obj))
+}
+
+async fn apply_trim_change(
+    state: &AppState,
+    session_id: &str,
+    min_spin: Option<u32>,
+    max_spin: Option<u32>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let batches = {
+        let mut st = state.store.write().unwrap();
+        if !st.set_trim(session_id, min_spin, max_spin) {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "session not found" })),
+            );
+        }
+        st.sessions
+            .get(session_id)
+            .map(|s| s.summary.point_batches)
+            .unwrap_or(0)
+    };
+
+    let tasks = state.store.write().unwrap().drain_dirty_checkpoints();
+    let dir = state.data_dir.clone();
+    let _ = tokio::task::spawn_blocking(move || write_checkpoints_to_disk(&dir, &tasks)).await;
+
+    let msg = serde_json::json!({
+        "type": "session_rebuilt",
+        "session_id": session_id,
+        "batches": batches,
+    })
+    .to_string();
+    let mut vmap = state.viewers.write().unwrap();
+    for vh in vmap.values_mut() {
+        if vh.session_id == session_id {
+            vh.held.clear();
+            vh.try_send(crate::ws::ViewerOut::Text(msg.clone()));
+        }
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "min_sequence": min_spin,
+            "max_sequence": max_spin,
+        })),
+    )
+}
+
+async fn put_trim_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(req): Json<TrimRequest>,
+) -> impl IntoResponse {
+    apply_trim_change(&state, &session_id, req.min_sequence, req.max_sequence).await
+}
+
+async fn delete_trim_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> impl IntoResponse {
+    apply_trim_change(&state, &session_id, None, None).await
 }
 
 async fn empty_corrections() -> impl IntoResponse {
@@ -250,7 +357,12 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
         .await?;
 
     tracing::info!(nats_url = %cli.nats_url, "pcv-scene-server consuming RIG_PLACED");
-    let mut messages = consumer.messages().await?;
+    let mut messages = consumer
+        .stream()
+        .max_messages_per_batch(16)
+        .max_bytes_per_batch(16 * 1024 * 1024)
+        .messages()
+        .await?;
 
     while let Some(msg_res) = messages.next().await {
         let msg = match msg_res {
@@ -279,6 +391,7 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
             st.fuse_placed_cloud(
                 &cloud.capture_id,
                 cloud.spin_seq,
+                cloud.timestamp_us,
                 pose_t,
                 pose_q,
                 &cloud.points_xyzi_f32le,
@@ -307,6 +420,7 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
                         &st,
                         &cloud.capture_id,
                         cloud.spin_seq,
+                        cloud.timestamp_us,
                         pose_t,
                         pose_q,
                         &cloud.points_xyzi_f32le,
@@ -426,7 +540,13 @@ async fn main() -> Result<()> {
         .route("/healthz", get(health_handler))
         .route("/sessions", get(sessions_handler))
         .route("/sessions/{id}/finalize", post(finalize_session_handler))
-        .route("/sessions/{id}/trim", get(empty_obj).delete(empty_obj))
+        .route("/sessions/{id}/trajectory", get(trajectory_handler))
+        .route(
+            "/sessions/{id}/trim",
+            get(get_trim_handler)
+                .put(put_trim_handler)
+                .delete(delete_trim_handler),
+        )
         .route("/sessions/{id}/pose-corrections", get(empty_corrections))
         .route("/pipeline/stages", get(pipeline_stages_handler))
         .route("/stages", get(pipeline_stages_handler))

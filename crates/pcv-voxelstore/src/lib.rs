@@ -4,9 +4,9 @@ pub mod mask;
 pub mod store;
 
 pub use formats::{
-    encode_q4_overlay, encode_q8_chunk, encode_xyz_rgb_i_v1, range_rgb, ServeFormat,
-    FORMAT_Q8_CHUNK_V2, FORMAT_XYZI_Q4_V2, FORMAT_XYZ_RGB_I_V1, STRIDE_Q8_CHUNK_V2,
-    STRIDE_XYZI_Q4_V2, STRIDE_XYZ_RGB_I_V1,
+    encode_q4_overlay, encode_q8_chunk, encode_q8_chunk_v3, encode_xyz_rgb_i_v1, range_rgb,
+    ServeFormat, FORMAT_Q8_CHUNK_V2, FORMAT_Q8_CHUNK_V3, FORMAT_XYZI_Q4_V2, FORMAT_XYZ_RGB_I_V1,
+    STRIDE_Q8_CHUNK_V2, STRIDE_Q8_CHUNK_V3, STRIDE_XYZI_Q4_V2, STRIDE_XYZ_RGB_I_V1,
 };
 pub use lod::{
     build_frustum, frustum_contains_aabb, frustum_contains_point, level_for_voxel,
@@ -18,9 +18,10 @@ pub use mask::{
     RayCleanSummary, RayCounts, RayTracer, VoxelMask,
 };
 pub use store::{
-    dir_size_bytes, write_checkpoints_to_disk, CheckpointTask, Chunk, ChunkKey, DerivedChunk,
-    FuseResult, ObservationFilter, SessionData, SessionSummary, VoxelEntry, VoxelStore,
-    DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS,
+    deserialize_trajectory, dir_size_bytes, serialize_trajectory, write_checkpoints_to_disk,
+    CheckpointTask, Chunk, ChunkKey, DerivedChunk, FuseResult, ObservationFilter, SessionData,
+    SessionSummary, TrajectoryPose, VoxelEntry, VoxelStore, DEFAULT_CHUNK_SIZE_M,
+    DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS,
 };
 
 #[cfg(test)]
@@ -44,7 +45,7 @@ mod tests {
         let id_q = [0.0, 0.0, 0.0, 1.0];
 
         let b0 = pack_xyzi(&[(0.10, 0.10, 0.10, 100.0), (0.11, 0.10, 0.10, 120.0), (2.50, 0.10, 0.10, 200.0)]);
-        let r0 = store.fuse_placed_cloud("s1", 0, [0.0, 0.0, 0.0], id_q, &b0);
+        let r0 = store.fuse_placed_cloud("s1", 0, 1_000_000, [0.0, 0.0, 0.0], id_q, &b0);
         assert_eq!(r0.accepted_points, 3);
         assert_eq!(r0.touched_keys.len(), 2); // (0,0,0) and (1,0,0)
 
@@ -59,7 +60,7 @@ mod tests {
 
         // Second spin adds a new voxel ONLY in chunk (0,0,0) -> touched_keys has len 1, delta has 1 pt
         let b1 = pack_xyzi(&[(0.50, 0.50, 0.50, 180.0)]);
-        let r1 = store.fuse_placed_cloud("s1", 1, [0.0, 0.0, 0.0], id_q, &b1);
+        let r1 = store.fuse_placed_cloud("s1", 1, 1_100_000, [0.0, 0.0, 0.0], id_q, &b1);
         assert_eq!(r1.touched_keys, vec![key0]);
 
         let d1 = store
@@ -75,7 +76,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut store = VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
         let b0 = pack_xyzi(&[(0.2, 0.3, 0.4, 150.0), (2.2, -0.3, 0.1, 90.0)]);
-        store.fuse_placed_cloud("walk-test", 0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &b0);
+        store.fuse_placed_cloud("walk-test", 0, 1_000_000, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &b0);
 
         let tasks = store.drain_dirty_checkpoints();
         assert_eq!(tasks.len(), 1);

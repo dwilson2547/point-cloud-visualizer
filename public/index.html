@@ -175,30 +175,22 @@
       <label for="edl-strength" title="eye-dome lighting strength">str</label>
       <input id="edl-strength" type="number" min="0" step="0.1" value="1" class="num" />
       <span class="sep"></span>
-      <button id="timeline-toggle" title="load batch log and scrub through time">timeline</button>
+      <button id="timeline-toggle" title="scrub through session trajectory on the GPU">timeline</button>
     </div>
     <div id="timeline-bar">
       <button id="tl-play">play</button>
-      <button id="tl-prev" title="previous batch">&lt;</button>
-      <button id="tl-next" title="next batch">&gt;</button>
+      <button id="tl-prev" title="previous spin">&lt;</button>
+      <button id="tl-next" title="next spin">&gt;</button>
       <span id="tl-slider-wrap" style="position:relative;flex:1;display:inline-flex;align-items:center">
         <span id="tl-trim-region" style="position:absolute;top:0;bottom:0;background:rgba(75,109,179,0.28);border-left:1px solid #4a6db3;border-right:1px solid #4a6db3;pointer-events:none;display:none"></span>
         <input id="tl-slider" type="range" min="0" max="0" value="0" style="flex:1;position:relative" />
       </span>
       <span id="tl-info">0 / 0</span>
-      <button id="tl-set-start" title="mark current batch as trim start">set start</button>
-      <button id="tl-set-end" title="mark current batch as trim end">set end</button>
+      <button id="tl-set-start" title="mark current spin as trim start">set start</button>
+      <button id="tl-set-end" title="mark current spin as trim end">set end</button>
       <span id="tl-trim-info" style="color:#8fb7ff;white-space:nowrap;"></span>
-      <button id="tl-apply-trim" title="non-destructively rebuild fused chunks for this range">apply trim</button>
+      <button id="tl-apply-trim" title="apply non-destructive spin range trim">apply trim</button>
       <button id="tl-clear-trim" title="remove trim and restore full session">clear trim</button>
-      <label for="tl-stride" title="point decimation stride (1 = all points, 4 = 1/4)">stride</label>
-      <select id="tl-stride">
-        <option value="1">1</option>
-        <option value="2">2</option>
-        <option value="4" selected>4</option>
-        <option value="8">8</option>
-        <option value="16">16</option>
-      </select>
       <button id="tl-exit">exit</button>
     </div>
     <div id="split-labels">

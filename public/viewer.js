@@ -3,14 +3,16 @@ import { framingBox } from './framing.js';
 import { isRecording, joinedMapFor } from './joined-map.js';
 import { OrbitControls } from './vendor/OrbitControls.js';
 
-// Wire layouts (src/point-formats.ts). The overlay receives whatever the publisher
-// sent (xyz_rgb_i_v1 at 18 B or xyzi_q4_v2 at 7 B, local frame + pose); the base
-// layer is requested as q8_chunk_v2 (7 B, chunk-relative) and falls back to v1.
+// Wire layouts (pcv-voxelstore/src/formats.rs). The overlay receives xyzi_q4_v2 (7 B)
+// or xyz_rgb_i_v1 (18 B); the base layer requests q8_chunk_v3 (11 B, chunk-relative + first_spin)
+// and falls back to q8_chunk_v2 (7 B) or v1.
 const STRIDE = 18;
 const Q4_STRIDE = 7;
 const Q4_METERS = 0.004;
 const Q8_STRIDE = 7;
-const BASE_FORMAT = 'q8_chunk_v2';
+const Q8_V3_STRIDE = 11;
+const BASE_FORMAT_V2 = 'q8_chunk_v2';
+const BASE_FORMAT = 'q8_chunk_v3';
 
 // Live-overlay ring capacity. The overlay holds the newest chunk_update points at low
 // latency; the accumulated, LOD'd world lives in the per-chunk base layer instead, so
@@ -61,13 +63,21 @@ const splatUniforms = {
   uMinPx: { value: 1.5 },
   uMaxPx: { value: 48 },
   uFixedPx: { value: 2 },
+  uMinSpin: { value: -1.0 },
+  uMaxSpin: { value: 1e12 },
 };
 const SPLAT_VERTEX = /* glsl */ `
-  uniform float uProjScale, uScale, uMinPx, uMaxPx, uFixedPx, uSpacing;
+  uniform float uProjScale, uScale, uMinPx, uMaxPx, uFixedPx, uSpacing, uMinSpin, uMaxSpin;
   attribute vec3 color;
+  attribute float aFirstSpin;
   varying vec3 vColor;
   varying float vLogDepth;
   void main() {
+    if (aFirstSpin < uMinSpin || aFirstSpin > uMaxSpin) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      gl_PointSize = 0.0;
+      return;
+    }
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     gl_Position = projectionMatrix * mv;
     float depth = max(-mv.z, 1e-4);
@@ -202,17 +212,6 @@ function setEdl(enabled) {
 let mode = 'accumulated';
 let timelineActive = false;
 
-const timelineGeometry = new THREE.BufferGeometry();
-const timelineAccumPoints = new THREE.Points(timelineGeometry, splatMaterial(0.06));
-timelineAccumPoints.frustumCulled = false;
-timelineAccumPoints.visible = false;
-scene.add(timelineAccumPoints);
-
-const timelineFramePoints = new THREE.Points(timelineGeometry, splatMaterial(0.04));
-timelineFramePoints.frustumCulled = false;
-timelineFramePoints.visible = false;
-scene.add(timelineFramePoints);
-
 const timelineTrajGeometry = new THREE.BufferGeometry();
 const timelineTrajLine = new THREE.Line(
   timelineTrajGeometry,
@@ -226,23 +225,19 @@ const timelineSensorAxes = new THREE.AxesHelper(0.5);
 timelineSensorAxes.visible = false;
 helperScene.add(timelineSensorAxes);
 
-let timelineBatches = [];
+let timelinePoses = [];
+let timelineTrajPositions = new Float32Array(0);
 let timelineIndex = 0;
 let timelinePlaying = false;
 let timelineLastStepMs = 0;
-let timelineVisiblePoints = 0;
 
 function applyVisibility(showFrame) {
   if (timelineActive) {
     frame.visible = false;
     overlay.visible = false;
-    for (const entry of baseChunks.values()) entry.points.visible = false;
-    timelineAccumPoints.visible = !showFrame;
-    timelineFramePoints.visible = showFrame;
+    for (const entry of baseChunks.values()) entry.points.visible = !showFrame;
     return;
   }
-  timelineAccumPoints.visible = false;
-  timelineFramePoints.visible = false;
   frame.visible = showFrame;
   overlay.visible = !showFrame && els.overlay.checked;
   for (const entry of baseChunks.values()) entry.points.visible = !showFrame;
@@ -498,12 +493,28 @@ function ingestOverlay(header, buffer) {
 // One THREE.Points per chunk_key with a growable buffer: chunk_lod replaces it (a
 // keyframe), chunk_delta appends the voxels added since, chunk_drop disposes it.
 // Frustum-culled per object (draw-cost win) since each spans one chunk.
-const baseChunks = new Map(); // chunk_key -> { points, positions, colors, count, capacity, box }
+const baseChunks = new Map(); // chunk_key -> { points, positions, colors, firstSpins, count, capacity, box }
 let basePointCount = 0;
 
-function decodePoints(buffer, count, positions, colors, offset, header) {
+function decodePoints(buffer, count, positions, colors, firstSpins, offset, header) {
   const view = new DataView(buffer);
   if (header.point_format === BASE_FORMAT) {
+    const [ox, oy, oz] = header.origin;
+    const q = header.quantum;
+    for (let i = 0; i < count; i++) {
+      const o = i * Q8_V3_STRIDE;
+      const p = (offset + i) * 3;
+      positions[p] = ox + (view.getUint8(o) + 0.5) * q;
+      positions[p + 1] = oy + (view.getUint8(o + 1) + 0.5) * q;
+      positions[p + 2] = oz + (view.getUint8(o + 2) + 0.5) * q;
+      colors[p] = view.getUint8(o + 3);
+      colors[p + 1] = view.getUint8(o + 4);
+      colors[p + 2] = view.getUint8(o + 5);
+      firstSpins[offset + i] = view.getUint32(o + 7, true);
+    }
+    return;
+  }
+  if (header.point_format === BASE_FORMAT_V2) {
     const [ox, oy, oz] = header.origin;
     const q = header.quantum;
     for (let i = 0; i < count; i++) {
@@ -515,6 +526,7 @@ function decodePoints(buffer, count, positions, colors, offset, header) {
       colors[p] = view.getUint8(o + 3);
       colors[p + 1] = view.getUint8(o + 4);
       colors[p + 2] = view.getUint8(o + 5);
+      firstSpins[offset + i] = 0;
     }
     return;
   }
@@ -527,6 +539,7 @@ function decodePoints(buffer, count, positions, colors, offset, header) {
     colors[p] = view.getUint8(o + 12);
     colors[p + 1] = view.getUint8(o + 13);
     colors[p + 2] = view.getUint8(o + 14);
+    firstSpins[offset + i] = 0;
   }
 }
 
@@ -540,10 +553,13 @@ function attachBuffers(entry) {
   const geometry = entry.points.geometry;
   const posAttr = new THREE.BufferAttribute(entry.positions, 3);
   const colAttr = new THREE.BufferAttribute(entry.colors, 3, true);
+  const spinAttr = new THREE.BufferAttribute(entry.firstSpins, 1);
   posAttr.setUsage(THREE.DynamicDrawUsage);
   colAttr.setUsage(THREE.DynamicDrawUsage);
+  spinAttr.setUsage(THREE.DynamicDrawUsage);
   geometry.setAttribute('position', posAttr);
   geometry.setAttribute('color', colAttr);
+  geometry.setAttribute('aFirstSpin', spinAttr);
 }
 
 function updateBounds(chunkKey, entry) {
@@ -565,11 +581,12 @@ function ingestBaseChunk(header, buffer) {
     points: new THREE.Points(new THREE.BufferGeometry(), splatMaterial(header.spacing_m ?? 0)),
     positions: new Float32Array(capacity * 3),
     colors: new Uint8Array(capacity * 3),
+    firstSpins: new Float32Array(capacity),
     count,
     capacity,
     box: new THREE.Box3().makeEmpty(),
   };
-  decodePoints(buffer, count, entry.positions, entry.colors, 0, header);
+  decodePoints(buffer, count, entry.positions, entry.colors, entry.firstSpins, 0, header);
   extendBox(entry.box, entry.positions, 0, count);
   attachBuffers(entry);
   updateBounds(header.chunk_key, entry);
@@ -592,18 +609,22 @@ function appendBaseChunk(header, buffer) {
     const capacity = Math.max(needed, entry.capacity * 2);
     const positions = new Float32Array(capacity * 3);
     const colors = new Uint8Array(capacity * 3);
+    const firstSpins = new Float32Array(capacity);
     positions.set(entry.positions.subarray(0, entry.count * 3));
     colors.set(entry.colors.subarray(0, entry.count * 3));
+    firstSpins.set(entry.firstSpins.subarray(0, entry.count));
     entry.positions = positions;
     entry.colors = colors;
+    entry.firstSpins = firstSpins;
     entry.capacity = capacity;
     attachBuffers(entry);
   }
-  decodePoints(buffer, added, entry.positions, entry.colors, entry.count, header);
+  decodePoints(buffer, added, entry.positions, entry.colors, entry.firstSpins, entry.count, header);
   extendBox(entry.box, entry.positions, entry.count, needed);
   const geometry = entry.points.geometry;
   geometry.getAttribute('position').needsUpdate = true;
   geometry.getAttribute('color').needsUpdate = true;
+  geometry.getAttribute('aFirstSpin').needsUpdate = true;
   entry.count = needed;
   updateBounds(header.chunk_key, entry);
   basePointCount += added;
@@ -700,6 +721,10 @@ function connect(sessionId) {
         setStatus(`rebuilt (${msg.batches} batches)`, true);
       } else if (msg.type === 'viewer_session_state') {
         stats.lastSeq = msg.last_sequence ?? '—';
+      } else if (msg.type === 'trajectory_point') {
+        if (timelineActive && msg.pose) {
+          appendLiveTrajectoryPoint(msg);
+        }
       } else if (msg.type === 'error') {
         setStatus(`error: ${msg.message}`, false);
       }
@@ -887,19 +912,19 @@ function animate() {
   const dtSec = Math.min(0.1, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
   lastFrameMs = nowMs;
   applyWalkMovement(dtSec);
-  if (timelineActive && timelinePlaying && timelineBatches.length > 0) {
+  if (timelineActive && timelinePlaying && timelinePoses.length > 0) {
     const now = performance.now();
     if (now - timelineLastStepMs >= 100) {
       timelineLastStepMs = now;
       const next = timelineIndex + 1;
-      if (next >= timelineBatches.length) {
+      if (next >= timelinePoses.length) {
         setTimelinePlaying(false);
       } else {
         setTimelineIndex(next);
       }
     }
   }
-  const total = timelineActive ? timelineVisiblePoints : basePointCount + overlayFilled;
+  const total = basePointCount + (timelineActive ? 0 : overlayFilled);
   if (firstData && total > 0) {
     firstData = false;
     recenter();
@@ -1093,7 +1118,6 @@ const tlPrev = document.getElementById('tl-prev');
 const tlNext = document.getElementById('tl-next');
 const tlSlider = document.getElementById('tl-slider');
 const tlInfo = document.getElementById('tl-info');
-const tlStride = document.getElementById('tl-stride');
 const tlExit = document.getElementById('tl-exit');
 const tlSetStart = document.getElementById('tl-set-start');
 const tlSetEnd = document.getElementById('tl-set-end');
@@ -1112,16 +1136,14 @@ function updateTrimInfo() {
     return;
   }
   tlTrimInfo.textContent = `trim ${trimStartSeq ?? 'start'}..${trimEndSeq ?? 'end'}`;
-  // shaded region on the scrub slider between the trim handles: map the trim
-  // sequences to slider fractions via the loaded batch list (sorted by seq).
-  const n = timelineBatches.length;
+  const n = timelinePoses.length;
   if (n > 1) {
     const fracOf = (seq) => {
       if (seq === undefined) return null;
       let lo = 0, hi = n - 1;
       while (lo < hi) {
         const mid = (lo + hi) >> 1;
-        if (timelineBatches[mid].sequence < seq) lo = mid + 1; else hi = mid;
+        if (timelinePoses[mid].sequence < seq) lo = mid + 1; else hi = mid;
       }
       return lo / (n - 1);
     };
@@ -1144,12 +1166,11 @@ function setTimelinePlaying(playing) {
 function clearTimelineData() {
   setTimelinePlaying(false);
   timelineActive = false;
-  timelineBatches = [];
+  timelinePoses = [];
+  timelineTrajPositions = new Float32Array(0);
   timelineIndex = 0;
-  timelineVisiblePoints = 0;
-  timelineGeometry.setDrawRange(0, 0);
-  timelineGeometry.deleteAttribute('position');
-  timelineGeometry.deleteAttribute('color');
+  splatUniforms.uMinSpin.value = -1.0;
+  splatUniforms.uMaxSpin.value = 1e12;
   timelineTrajGeometry.setDrawRange(0, 0);
   timelineTrajGeometry.deleteAttribute('position');
   timelineTrajLine.visible = false;
@@ -1162,129 +1183,107 @@ function clearTimelineData() {
 }
 
 function setTimelineIndex(index) {
-  if (timelineBatches.length === 0) return;
-  timelineIndex = Math.max(0, Math.min(timelineBatches.length - 1, index));
+  if (timelinePoses.length === 0) return;
+  timelineIndex = Math.max(0, Math.min(timelinePoses.length - 1, index));
   tlSlider.value = String(timelineIndex);
-  const b = timelineBatches[timelineIndex];
-  const endVertex = b.startVertex + b.count;
-  timelineVisiblePoints = endVertex;
-  // Accum points draw 0..endVertex; frame points draw only the current batch.
-  if (timelineAccumPoints.geometry === timelineGeometry) {
-    timelineGeometry.setDrawRange(0, endVertex);
-  }
+  const p = timelinePoses[timelineIndex];
+  splatUniforms.uMinSpin.value = -1.0;
+  splatUniforms.uMaxSpin.value = p.sequence;
   timelineTrajGeometry.setDrawRange(0, timelineIndex + 1);
-  timelineSensorAxes.position.set(b.tx, b.ty, b.tz);
-  timelineSensorAxes.quaternion.set(b.qx, b.qy, b.qz, b.qw);
-  const tSec = ((b.timestampMs - timelineBatches[0].timestampMs) / 1000).toFixed(1);
-  tlInfo.textContent = `${timelineIndex + 1} / ${timelineBatches.length} · ${tSec}s · seq ${b.sequence}`;
+  timelineSensorAxes.position.set(p.tx, p.ty, p.tz);
+  timelineSensorAxes.quaternion.set(p.qx, p.qy, p.qz, p.qw);
+  const tSec = ((p.timestampUs - timelinePoses[0].timestampUs) / 1e6).toFixed(1);
+  tlInfo.textContent = `${timelineIndex + 1} / ${timelinePoses.length} · ${tSec}s · seq ${p.sequence}`;
   markDirty();
 }
 
-// Wrap renderRegion to set the per-layer draw range when timeline mode is active,
-// since accum and frame share timelineGeometry.
-const origRenderRegion = renderRegion;
-renderRegion = function (x, width, showFrame) {
-  if (timelineActive && timelineBatches.length > 0) {
-    const b = timelineBatches[timelineIndex];
-    timelineGeometry.setDrawRange(showFrame ? b.startVertex : 0, showFrame ? b.count : b.startVertex + b.count);
+function appendLiveTrajectoryPoint(msg) {
+  const wasAtTip = timelinePoses.length === 0 || timelineIndex >= timelinePoses.length - 1;
+  const [tx, ty, tz] = msg.pose.translation_m;
+  const [qx, qy, qz, qw] = msg.pose.rotation_xyzw;
+  const idx = timelinePoses.length;
+  timelinePoses.push({
+    sequence: msg.spin_seq,
+    timestampUs: msg.timestamp_us ?? 0,
+    tx,
+    ty,
+    tz,
+    qx,
+    qy,
+    qz,
+    qw,
+  });
+  if ((idx + 1) * 3 > timelineTrajPositions.length) {
+    const newCap = Math.max(256, (idx + 1) * 2);
+    const grown = new Float32Array(newCap * 3);
+    grown.set(timelineTrajPositions);
+    timelineTrajPositions = grown;
+    timelineTrajGeometry.setAttribute('position', new THREE.BufferAttribute(timelineTrajPositions, 3));
   }
-  origRenderRegion(x, width, showFrame);
-};
+  timelineTrajPositions[idx * 3] = tx;
+  timelineTrajPositions[idx * 3 + 1] = ty;
+  timelineTrajPositions[idx * 3 + 2] = tz;
+  const posAttr = timelineTrajGeometry.getAttribute('position');
+  if (posAttr) posAttr.needsUpdate = true;
+  tlSlider.max = String(timelinePoses.length - 1);
+  if (wasAtTip && !timelinePlaying) {
+    setTimelineIndex(timelinePoses.length - 1);
+  } else {
+    updateTrimInfo();
+    markDirty();
+  }
+}
 
 async function loadTimeline() {
   if (!currentSession) return;
   setTimelinePlaying(false);
   tlBar.classList.add('open');
   tlInfo.textContent = 'loading…';
-  const stride = Number.parseInt(tlStride.value, 10) || 4;
   try {
-    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/timeline?stride=${stride}`);
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trajectory`);
     if (!res.ok) {
       tlInfo.textContent = `error ${res.status}`;
       return;
     }
     const buf = await res.arrayBuffer();
     const view = new DataView(buf);
-    if (buf.byteLength < 8 || view.getUint32(0, true) !== 0x54564350) {
-      tlInfo.textContent = 'invalid timeline';
+    // Magic "PCVT" = 0x54564350 LE, version = 1, count = u32, then count * 40 B poses.
+    if (buf.byteLength < 12 || view.getUint32(0, true) !== 0x54564350) {
+      tlInfo.textContent = 'invalid trajectory';
       return;
     }
-    // Pass 1: count batches and total vertices so we allocate one contiguous GPU buffer.
-    const batches = [];
-    let totalVertices = 0;
-    let off = 8;
-    while (off + 44 <= buf.byteLength) {
-      const sequence = view.getUint32(off, true);
-      const timestampMs = view.getFloat64(off + 4, true);
-      const tx = view.getFloat32(off + 12, true);
-      const ty = view.getFloat32(off + 16, true);
-      const tz = view.getFloat32(off + 20, true);
-      const qx = view.getFloat32(off + 24, true);
-      const qy = view.getFloat32(off + 28, true);
-      const qz = view.getFloat32(off + 32, true);
-      const qw = view.getFloat32(off + 36, true);
-      const count = view.getUint32(off + 40, true);
-      const dataOff = off + 44;
-      batches.push({
-        sequence,
-        timestampMs,
-        tx,
-        ty,
-        tz,
-        qx,
-        qy,
-        qz,
-        qw,
-        startVertex: totalVertices,
-        count,
-        dataOff,
-      });
-      totalVertices += count;
-      off = dataOff + count * Q4_STRIDE;
-    }
-    if (batches.length === 0) {
-      tlInfo.textContent = 'empty session';
+    const count = view.getUint32(8, true);
+    if (count === 0) {
+      tlInfo.textContent = 'no trajectory recorded (re-fuse session to enable)';
       return;
     }
-    const positions = new Float32Array(totalVertices * 3);
-    const colors = new Uint8Array(totalVertices * 3);
-    const trajPositions = new Float32Array(batches.length * 3);
-    const q = new THREE.Quaternion();
-    const v = new THREE.Vector3();
-    for (let bi = 0; bi < batches.length; bi++) {
-      const b = batches[bi];
-      trajPositions[bi * 3] = b.tx;
-      trajPositions[bi * 3 + 1] = b.ty;
-      trajPositions[bi * 3 + 2] = b.tz;
-      q.set(b.qx, b.qy, b.qz, b.qw);
-      let pOut = b.startVertex * 3;
-      for (let i = 0; i < b.count; i++) {
-        const o = b.dataOff + i * Q4_STRIDE;
-        v.set(
-          view.getInt16(o, true) * Q4_METERS,
-          view.getInt16(o + 2, true) * Q4_METERS,
-          view.getInt16(o + 4, true) * Q4_METERS,
-        );
-        v.applyQuaternion(q);
-        positions[pOut] = v.x + b.tx;
-        positions[pOut + 1] = v.y + b.ty;
-        positions[pOut + 2] = v.z + b.tz;
-        const c = view.getUint8(o + 6);
-        colors[pOut] = c;
-        colors[pOut + 1] = c;
-        colors[pOut + 2] = c;
-        pOut += 3;
-      }
+    const poses = new Array(count);
+    const trajCap = Math.max(count, 256);
+    const trajPositions = new Float32Array(trajCap * 3);
+    for (let i = 0; i < count; i++) {
+      const o = 12 + i * 40;
+      const sequence = view.getUint32(o, true);
+      const timestampUs = Number(view.getBigUint64(o + 4, true));
+      const tx = view.getFloat32(o + 12, true);
+      const ty = view.getFloat32(o + 16, true);
+      const tz = view.getFloat32(o + 20, true);
+      const qx = view.getFloat32(o + 24, true);
+      const qy = view.getFloat32(o + 28, true);
+      const qz = view.getFloat32(o + 32, true);
+      const qw = view.getFloat32(o + 36, true);
+      poses[i] = { sequence, timestampUs, tx, ty, tz, qx, qy, qz, qw };
+      trajPositions[i * 3] = tx;
+      trajPositions[i * 3 + 1] = ty;
+      trajPositions[i * 3 + 2] = tz;
     }
-    timelineGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    timelineGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3, true));
-    timelineTrajGeometry.setAttribute('position', new THREE.BufferAttribute(trajPositions, 3));
-    timelineBatches = batches;
+    timelinePoses = poses;
+    timelineTrajPositions = trajPositions;
+    timelineTrajGeometry.setAttribute('position', new THREE.BufferAttribute(timelineTrajPositions, 3));
     timelineActive = true;
     timelineTrajLine.visible = true;
     timelineSensorAxes.visible = true;
     tlSlider.min = '0';
-    tlSlider.max = String(batches.length - 1);
+    tlSlider.max = String(poses.length - 1);
     trimStartSeq = undefined;
     trimEndSeq = undefined;
     try {
@@ -1298,8 +1297,7 @@ async function loadTimeline() {
       // ignore trim fetch error
     }
     updateTrimInfo();
-    setTimelineIndex(batches.length - 1);
-    recenter();
+    setTimelineIndex(poses.length - 1);
   } catch (err) {
     tlInfo.textContent = `error: ${err.message}`;
   }
@@ -1313,9 +1311,6 @@ tlToggle.addEventListener('click', () => {
   }
 });
 tlExit.addEventListener('click', clearTimelineData);
-tlStride.addEventListener('change', () => {
-  if (tlBar.classList.contains('open')) void loadTimeline();
-});
 tlSlider.addEventListener('input', () => {
   setTimelinePlaying(false);
   setTimelineIndex(Number.parseInt(tlSlider.value, 10) || 0);
@@ -1330,14 +1325,14 @@ tlNext.addEventListener('click', () => {
   setTimelineIndex(timelineIndex + 1);
 });
 tlSetStart.addEventListener('click', () => {
-  if (timelineBatches.length === 0) return;
-  trimStartSeq = timelineBatches[timelineIndex].sequence;
+  if (timelinePoses.length === 0) return;
+  trimStartSeq = timelinePoses[timelineIndex].sequence;
   if (trimEndSeq !== undefined && trimStartSeq > trimEndSeq) trimEndSeq = trimStartSeq;
   updateTrimInfo();
 });
 tlSetEnd.addEventListener('click', () => {
-  if (timelineBatches.length === 0) return;
-  trimEndSeq = timelineBatches[timelineIndex].sequence;
+  if (timelinePoses.length === 0) return;
+  trimEndSeq = timelinePoses[timelineIndex].sequence;
   if (trimStartSeq !== undefined && trimEndSeq < trimStartSeq) trimStartSeq = trimEndSeq;
   updateTrimInfo();
 });

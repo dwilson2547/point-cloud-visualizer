@@ -767,13 +767,13 @@ mod tests {
         spin1.push([0.02, 5.02, 0.02, 180.0]); // isolated floater (hits >= 2 so it survives ray-clean)
 
         let bytes1 = pack_pts(&spin1);
-        store.fuse_placed_cloud("s1", 1, [0.0, 0.0, 0.0], id_q, &bytes1);
+        store.fuse_placed_cloud("s1", 1, 1_000_000, [0.0, 0.0, 0.0], id_q, &bytes1);
         // Hit the wall and floater again, and shoot 5 rays straight through (1.02, 0.02, 0.02) to (3.02, 0.02, 0.02)!
         let mut spin2 = wall_pts.clone();
         spin2.push([0.02, 5.02, 0.02, 180.0]);
         let bytes2 = pack_pts(&spin2);
         for seq in 2..=6 {
-            store.fuse_placed_cloud("s1", seq, [0.0, 0.0, 0.0], id_q, &bytes2);
+            store.fuse_placed_cloud("s1", seq, 1_000_000 + seq * 100_000, [0.0, 0.0, 0.0], id_q, &bytes2);
         }
 
         let sess = store.sessions.get("s1").unwrap();

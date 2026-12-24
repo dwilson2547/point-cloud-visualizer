@@ -5,10 +5,12 @@ use crate::lod::{frustum_contains_point, Frustum};
 pub const FORMAT_XYZ_RGB_I_V1: &str = "xyz_rgb_i_v1";
 pub const FORMAT_XYZI_Q4_V2: &str = "xyzi_q4_v2";
 pub const FORMAT_Q8_CHUNK_V2: &str = "q8_chunk_v2";
+pub const FORMAT_Q8_CHUNK_V3: &str = "q8_chunk_v3";
 
 pub const STRIDE_XYZ_RGB_I_V1: usize = 18;
 pub const STRIDE_XYZI_Q4_V2: usize = 7;
 pub const STRIDE_Q8_CHUNK_V2: usize = 7;
+pub const STRIDE_Q8_CHUNK_V3: usize = 11;
 
 pub const Q4_METERS: f64 = 0.004;
 pub const Q8_STEPS: f64 = 256.0;
@@ -16,6 +18,7 @@ pub const Q8_STEPS: f64 = 256.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeFormat {
     Q8ChunkV2,
+    Q8ChunkV3,
     XyzRgbIV1,
 }
 
@@ -23,6 +26,7 @@ impl ServeFormat {
     pub fn from_query(s: Option<&str>) -> Self {
         match s {
             Some(FORMAT_XYZ_RGB_I_V1) => Self::XyzRgbIV1,
+            Some(FORMAT_Q8_CHUNK_V3) => Self::Q8ChunkV3,
             _ => Self::Q8ChunkV2,
         }
     }
@@ -30,6 +34,7 @@ impl ServeFormat {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Q8ChunkV2 => FORMAT_Q8_CHUNK_V2,
+            Self::Q8ChunkV3 => FORMAT_Q8_CHUNK_V3,
             Self::XyzRgbIV1 => FORMAT_XYZ_RGB_I_V1,
         }
     }
@@ -37,6 +42,7 @@ impl ServeFormat {
     pub fn stride_bytes(&self) -> usize {
         match self {
             Self::Q8ChunkV2 => STRIDE_Q8_CHUNK_V2,
+            Self::Q8ChunkV3 => STRIDE_Q8_CHUNK_V3,
             Self::XyzRgbIV1 => STRIDE_XYZ_RGB_I_V1,
         }
     }
@@ -74,6 +80,29 @@ pub fn encode_q8_chunk(
         out.push(g);
         out.push(b);
         out.push(inten);
+    }
+    out
+}
+
+/// Encode world-frame `(x, y, z, intensity_u8, first_spin)` points as `q8_chunk_v3` (11 B/pt):
+/// `[qx: u8, qy: u8, qz: u8, r: u8, g: u8, b: u8, inten: u8, first_spin: u32 LE]`.
+pub fn encode_q8_chunk_v3(
+    points: &[(f64, f64, f64, u8, u32)],
+    origin: [f64; 3],
+    chunk_size_m: f64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(points.len() * STRIDE_Q8_CHUNK_V3);
+    let scale = Q8_STEPS / chunk_size_m;
+    for &(x, y, z, inten, first_spin) in points {
+        let (r, g, b) = range_rgb(inten);
+        out.push(clamp_u8(((x - origin[0]) * scale).floor() as i32));
+        out.push(clamp_u8(((y - origin[1]) * scale).floor() as i32));
+        out.push(clamp_u8(((z - origin[2]) * scale).floor() as i32));
+        out.push(r);
+        out.push(g);
+        out.push(b);
+        out.push(inten);
+        out.extend_from_slice(&first_spin.to_le_bytes());
     }
     out
 }

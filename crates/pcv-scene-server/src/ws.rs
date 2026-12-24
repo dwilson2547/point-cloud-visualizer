@@ -84,6 +84,7 @@ impl ViewerHandle {
         store: &VoxelStore,
         session_id: &str,
         spin_seq: u64,
+        timestamp_us: u64,
         pose_t: [f64; 3],
         pose_q: [f64; 4],
         points_xyzi_f32le: &[u8],
@@ -92,6 +93,19 @@ impl ViewerHandle {
         if self.session_id != session_id {
             return;
         }
+
+        // 0. Live trajectory pose for DVR-style timeline scrubbing during capture.
+        let traj_msg = serde_json::json!({
+            "type": "trajectory_point",
+            "session_id": session_id,
+            "spin_seq": spin_seq,
+            "timestamp_us": timestamp_us,
+            "pose": {
+                "translation_m": pose_t,
+                "rotation_xyzw": pose_q,
+            },
+        });
+        self.try_send(ViewerOut::Text(traj_msg.to_string()));
 
         // 1. Live overlay (if enabled).
         if self.overlay {

@@ -54,7 +54,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::formats::{encode_q8_chunk, encode_xyz_rgb_i_v1, rotate_vec, ServeFormat};
+use crate::formats::{
+    encode_q8_chunk, encode_q8_chunk_v3, encode_xyz_rgb_i_v1, rotate_vec, ServeFormat,
+};
 use crate::lod::{Aabb, LodLadder};
 use crate::mask::VoxelMask;
 
@@ -63,7 +65,74 @@ pub const DEFAULT_FUSE_VOXEL_M: f64 = 0.04;
 pub const DEFAULT_NUM_LEVELS: u8 = 4;
 
 const CHUNK_MAGIC: &[u8; 4] = b"PCVC";
-const CHUNK_VERSION: u32 = 1;
+const CHUNK_VERSION_V1: u32 = 1;
+const CHUNK_VERSION: u32 = 2;
+
+const TRAJ_MAGIC: &[u8; 4] = b"PCVT";
+const TRAJ_VERSION: u32 = 1;
+const TRAJ_RECORD_BYTES: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrajectoryPose {
+    pub spin_seq: u32,
+    pub timestamp_us: u64,
+    pub tx: f32,
+    pub ty: f32,
+    pub tz: f32,
+    pub qx: f32,
+    pub qy: f32,
+    pub qz: f32,
+    pub qw: f32,
+}
+
+pub fn serialize_trajectory(poses: &[TrajectoryPose]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(12 + poses.len() * TRAJ_RECORD_BYTES);
+    buf.extend_from_slice(TRAJ_MAGIC);
+    buf.extend_from_slice(&TRAJ_VERSION.to_le_bytes());
+    buf.extend_from_slice(&(poses.len() as u32).to_le_bytes());
+    for p in poses {
+        buf.extend_from_slice(&p.spin_seq.to_le_bytes());
+        buf.extend_from_slice(&p.timestamp_us.to_le_bytes());
+        buf.extend_from_slice(&p.tx.to_le_bytes());
+        buf.extend_from_slice(&p.ty.to_le_bytes());
+        buf.extend_from_slice(&p.tz.to_le_bytes());
+        buf.extend_from_slice(&p.qx.to_le_bytes());
+        buf.extend_from_slice(&p.qy.to_le_bytes());
+        buf.extend_from_slice(&p.qz.to_le_bytes());
+        buf.extend_from_slice(&p.qw.to_le_bytes());
+    }
+    buf
+}
+
+pub fn deserialize_trajectory(data: &[u8]) -> Result<Vec<TrajectoryPose>> {
+    if data.len() < 12 || &data[0..4] != TRAJ_MAGIC {
+        anyhow::bail!("invalid PCVT trajectory header");
+    }
+    let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if version != TRAJ_VERSION {
+        anyhow::bail!("unsupported PCVT version {version}");
+    }
+    let count = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    if data.len() < 12 + count * TRAJ_RECORD_BYTES {
+        anyhow::bail!("truncated PCVT trajectory file");
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let o = 12 + i * TRAJ_RECORD_BYTES;
+        out.push(TrajectoryPose {
+            spin_seq: u32::from_le_bytes(data[o..o + 4].try_into().unwrap()),
+            timestamp_us: u64::from_le_bytes(data[o + 4..o + 12].try_into().unwrap()),
+            tx: f32::from_le_bytes(data[o + 12..o + 16].try_into().unwrap()),
+            ty: f32::from_le_bytes(data[o + 16..o + 20].try_into().unwrap()),
+            tz: f32::from_le_bytes(data[o + 20..o + 24].try_into().unwrap()),
+            qx: f32::from_le_bytes(data[o + 24..o + 28].try_into().unwrap()),
+            qy: f32::from_le_bytes(data[o + 28..o + 32].try_into().unwrap()),
+            qz: f32::from_le_bytes(data[o + 32..o + 36].try_into().unwrap()),
+            qw: f32::from_le_bytes(data[o + 36..o + 40].try_into().unwrap()),
+        });
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChunkKey {
@@ -137,6 +206,8 @@ pub struct VoxelEntry {
     pub si: f64,
     pub n: u32,
     pub o0: u32,
+    pub first_spin: u32,
+    pub last_spin: u32,
 }
 
 impl VoxelEntry {
@@ -184,7 +255,15 @@ impl Chunk {
     }
 
     #[inline]
-    fn add_point(&mut self, local_key: u32, wx: f64, wy: f64, wz: f64, intensity: f64) {
+    fn add_point(
+        &mut self,
+        local_key: u32,
+        wx: f64,
+        wy: f64,
+        wz: f64,
+        intensity: f64,
+        spin_seq: u32,
+    ) {
         self.aabb.expand(wx, wy, wz);
         self.dirty_for_disk = true;
         if let Some(&idx) = self.index.get(&local_key) {
@@ -194,6 +273,9 @@ impl Chunk {
             v.sz += wz;
             v.si += intensity;
             v.n = v.n.saturating_add(1);
+            if spin_seq > v.last_spin {
+                v.last_spin = spin_seq;
+            }
         } else {
             let idx = self.voxels.len();
             self.index.insert(local_key, idx);
@@ -205,6 +287,8 @@ impl Chunk {
                 si: intensity,
                 n: 1,
                 o0: self.opportunities,
+                first_spin: spin_seq,
+                last_spin: spin_seq,
             });
         }
     }
@@ -223,10 +307,10 @@ impl Chunk {
         true
     }
 
-    /// Snapshot compact binary payload for async background disk checkpointing.
+    /// Snapshot compact binary payload for async background disk checkpointing (PCVC v2: 36 B/voxel).
     pub fn serialize_checkpoint(&self) -> Vec<u8> {
         let count = self.voxels.len();
-        let mut buf = Vec::with_capacity(16 + count * 28);
+        let mut buf = Vec::with_capacity(16 + count * 36);
         buf.extend_from_slice(CHUNK_MAGIC);
         buf.extend_from_slice(&CHUNK_VERSION.to_le_bytes());
         buf.extend_from_slice(&self.opportunities.to_le_bytes());
@@ -240,6 +324,8 @@ impl Chunk {
             buf.extend_from_slice(&((v.si * inv) as f32).to_le_bytes());
             buf.extend_from_slice(&v.n.to_le_bytes());
             buf.extend_from_slice(&v.o0.to_le_bytes());
+            buf.extend_from_slice(&v.first_spin.to_le_bytes());
+            buf.extend_from_slice(&v.last_spin.to_le_bytes());
         }
         buf
     }
@@ -249,12 +335,14 @@ impl Chunk {
             anyhow::bail!("invalid PCVC chunk header");
         }
         let version = u32::from_le_bytes(data[4..8].try_into().unwrap());
-        if version != CHUNK_VERSION {
-            anyhow::bail!("unsupported PCVC version {version}");
-        }
+        let stride = match version {
+            CHUNK_VERSION_V1 => 28usize,
+            CHUNK_VERSION => 36usize,
+            _ => anyhow::bail!("unsupported PCVC version {version}"),
+        };
         let opportunities = u32::from_le_bytes(data[8..12].try_into().unwrap());
         let count = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
-        let expected = 16 + count * 28;
+        let expected = 16 + count * stride;
         if data.len() < expected {
             anyhow::bail!("truncated PCVC chunk file");
         }
@@ -263,7 +351,7 @@ impl Chunk {
         chunk.voxels.reserve(count);
         chunk.index.reserve(count);
         for i in 0..count {
-            let o = 16 + i * 28;
+            let o = 16 + i * stride;
             let local_key = u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
             let mx = f32::from_le_bytes(data[o + 4..o + 8].try_into().unwrap()) as f64;
             let my = f32::from_le_bytes(data[o + 8..o + 12].try_into().unwrap()) as f64;
@@ -271,6 +359,14 @@ impl Chunk {
             let mi = f32::from_le_bytes(data[o + 16..o + 20].try_into().unwrap()) as f64;
             let n = u32::from_le_bytes(data[o + 20..o + 24].try_into().unwrap());
             let o0 = u32::from_le_bytes(data[o + 24..o + 28].try_into().unwrap());
+            let (first_spin, last_spin) = if version >= CHUNK_VERSION {
+                (
+                    u32::from_le_bytes(data[o + 28..o + 32].try_into().unwrap()),
+                    u32::from_le_bytes(data[o + 32..o + 36].try_into().unwrap()),
+                )
+            } else {
+                (0, 0)
+            };
             let nf = n.max(1) as f64;
             chunk.aabb.expand(mx, my, mz);
             chunk.index.insert(local_key, i);
@@ -282,6 +378,8 @@ impl Chunk {
                 si: mi * nf,
                 n,
                 o0,
+                first_spin,
+                last_spin,
             });
         }
         chunk.dirty_for_disk = false;
@@ -301,11 +399,17 @@ pub struct SessionSummary {
     pub total_points: u64,
     pub last_sequence: u64,
     pub last_pose_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_min_spin: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_max_spin: Option<u32>,
 }
 
 pub struct SessionData {
     pub summary: SessionSummary,
     pub chunks: FxHashMap<ChunkKey, Chunk>,
+    pub trajectory: Vec<TrajectoryPose>,
+    pub trajectory_dirty: bool,
     pub summary_dirty: bool,
     /// Loaded serve-time voxel masks keyed by `run_id`.
     pub masks: HashMap<String, VoxelMask>,
@@ -327,12 +431,36 @@ impl SessionData {
                 total_points: 0,
                 last_sequence: 0,
                 last_pose_sequence: None,
+                trim_min_spin: None,
+                trim_max_spin: None,
             },
             chunks: FxHashMap::default(),
+            trajectory: Vec::new(),
+            trajectory_dirty: false,
             summary_dirty: true,
             masks: HashMap::new(),
             default_mask_id: None,
         }
+    }
+
+    #[inline]
+    pub fn has_trim(&self) -> bool {
+        self.summary.trim_min_spin.is_some() || self.summary.trim_max_spin.is_some()
+    }
+
+    #[inline]
+    pub fn passes_trim(&self, v: &VoxelEntry) -> bool {
+        if let Some(min_s) = self.summary.trim_min_spin {
+            if v.last_spin < min_s {
+                return false;
+            }
+        }
+        if let Some(max_s) = self.summary.trim_max_spin {
+            if v.first_spin > max_s {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn resolve_mask(&self, filter: &ObservationFilter) -> Option<&VoxelMask> {
@@ -375,6 +503,7 @@ pub struct DerivedChunk {
 pub struct CheckpointTask {
     pub session_id: String,
     pub summary: Option<SessionSummary>,
+    pub trajectory: Option<Vec<u8>>,
     pub chunks: Vec<(ChunkKey, Vec<u8>)>,
 }
 
@@ -422,12 +551,34 @@ impl VoxelStore {
         }
     }
 
+    pub fn set_trim(
+        &mut self,
+        session_id: &str,
+        min_spin: Option<u32>,
+        max_spin: Option<u32>,
+    ) -> bool {
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.summary.trim_min_spin = min_spin;
+            s.summary.trim_max_spin = max_spin;
+            s.summary_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn serialize_session_trajectory(&self, session_id: &str) -> Option<Vec<u8>> {
+        let sess = self.sessions.get(session_id)?;
+        Some(serialize_trajectory(&sess.trajectory))
+    }
+
     /// Fuse a single `PlacedCloud`'s local-frame `points_xyzi_f32le` (16 B/pt) into the
     /// session's 2 m × 4 cm voxel chunks. Returns ONLY the chunk keys touched by this spin.
     pub fn fuse_placed_cloud(
         &mut self,
         session_id: &str,
         spin_seq: u64,
+        timestamp_us: u64,
         pose_t: [f64; 3],
         pose_q: [f64; 4],
         points_xyzi_f32le: &[u8],
@@ -457,6 +608,7 @@ impl VoxelStore {
         let inv_voxel = 1.0 / self.ladder.fuse_voxel_m;
         let voxels_per_axis = (self.chunk_size_m / self.ladder.fuse_voxel_m).round() as i32;
         let max_v = (voxels_per_axis - 1).max(0);
+        let spin_u32 = spin_seq.min(u32::MAX as u64) as u32;
 
         let mut touched_set: FxHashSet<ChunkKey> = FxHashSet::default();
         let mut accepted = 0usize;
@@ -490,7 +642,7 @@ impl VoxelStore {
             let local_key = vx | (vy << 8) | (vz << 16);
 
             let chunk = session.chunks.entry(key).or_insert_with(|| Chunk::new(key));
-            chunk.add_point(local_key, wx, wy, wz, inten);
+            chunk.add_point(local_key, wx, wy, wz, inten, spin_u32);
             if last_key != Some(key) {
                 touched_set.insert(key);
                 last_key = Some(key);
@@ -504,6 +656,19 @@ impl VoxelStore {
                 ch.opportunities = ch.opportunities.saturating_add(1);
             }
         }
+
+        session.trajectory.push(TrajectoryPose {
+            spin_seq: spin_u32,
+            timestamp_us,
+            tx: pose_t[0] as f32,
+            ty: pose_t[1] as f32,
+            tz: pose_t[2] as f32,
+            qx: pose_q[0] as f32,
+            qy: pose_q[1] as f32,
+            qz: pose_q[2] as f32,
+            qw: pose_q[3] as f32,
+        });
+        session.trajectory_dirty = true;
 
         session.summary.last_seen_at = Utc::now();
         session.summary.point_batches += 1;
@@ -548,20 +713,37 @@ impl VoxelStore {
         let origin = key.origin(self.chunk_size_m);
         let quantum = self.chunk_size_m / 256.0;
 
-        // Fast path: finest level + unfiltered + viewer already holds an older version -> delta only!
-        if clamped_level == finest && filter.is_unfiltered() {
+        // Fast path: finest level + unfiltered + untrimmed + viewer already holds an older version -> delta only!
+        if clamped_level == finest && filter.is_unfiltered() && !session.has_trim() {
             if let Some(prev) = since_version {
                 if prev >= version {
                     return None; // no new voxels
                 }
                 if prev > 0 {
-                    let mut pts = Vec::with_capacity(version - prev);
-                    for v in &chunk.voxels[prev..] {
-                        pts.push(v.mean());
-                    }
+                    let count = version - prev;
                     let payload = match format {
-                        ServeFormat::Q8ChunkV2 => encode_q8_chunk(&pts, origin, self.chunk_size_m),
-                        ServeFormat::XyzRgbIV1 => encode_xyz_rgb_i_v1(&pts),
+                        ServeFormat::Q8ChunkV3 => {
+                            let mut pts = Vec::with_capacity(count);
+                            for v in &chunk.voxels[prev..] {
+                                let (x, y, z, i) = v.mean();
+                                pts.push((x, y, z, i, v.first_spin));
+                            }
+                            encode_q8_chunk_v3(&pts, origin, self.chunk_size_m)
+                        }
+                        ServeFormat::Q8ChunkV2 => {
+                            let mut pts = Vec::with_capacity(count);
+                            for v in &chunk.voxels[prev..] {
+                                pts.push(v.mean());
+                            }
+                            encode_q8_chunk(&pts, origin, self.chunk_size_m)
+                        }
+                        ServeFormat::XyzRgbIV1 => {
+                            let mut pts = Vec::with_capacity(count);
+                            for v in &chunk.voxels[prev..] {
+                                pts.push(v.mean());
+                            }
+                            encode_xyz_rgb_i_v1(&pts)
+                        }
                     };
                     return Some(DerivedChunk {
                         is_delta: true,
@@ -569,7 +751,7 @@ impl VoxelStore {
                         level: clamped_level,
                         spacing_m,
                         version,
-                        point_count: pts.len(),
+                        point_count: count,
                         format,
                         origin,
                         quantum,
@@ -579,55 +761,72 @@ impl VoxelStore {
             }
         }
 
-        // Keyframe derivation (finest or coarsened), respecting any active serve-time mask.
+        // Keyframe derivation (finest or coarsened), respecting any active serve-time mask and trim.
         let active_mask = session.resolve_mask(filter);
         let masked_set = active_mask.and_then(|m| m.chunks.get(&key));
 
-        let pts: Vec<(f64, f64, f64, u8)> = if clamped_level == finest {
+        let pts_v3: Vec<(f64, f64, f64, u8, u32)> = if clamped_level == finest {
             chunk
                 .voxels
                 .iter()
                 .filter(|v| {
-                    chunk.passes_filter(v, filter)
+                    session.passes_trim(v)
+                        && chunk.passes_filter(v, filter)
                         && !masked_set.map_or(false, |s| s.contains(&v.local_key))
                 })
-                .map(|v| v.mean())
+                .map(|v| {
+                    let (x, y, z, i) = v.mean();
+                    (x, y, z, i, v.first_spin)
+                })
                 .collect()
         } else {
             let shift = (finest - clamped_level) as u32;
-            let mut coarse: FxHashMap<u32, (f64, f64, f64, f64, u32)> = FxHashMap::default();
+            let mut coarse: FxHashMap<u32, (f64, f64, f64, f64, u32, u32)> = FxHashMap::default();
             for v in &chunk.voxels {
-                if !chunk.passes_filter(v, filter)
+                if !session.passes_trim(v)
+                    || !chunk.passes_filter(v, filter)
                     || masked_set.map_or(false, |s| s.contains(&v.local_key))
                 {
                     continue;
                 }
                 let (vx, vy, vz) = v.local_xyz();
                 let ck = (vx >> shift) | ((vy >> shift) << 8) | ((vz >> shift) << 16);
-                let e = coarse.entry(ck).or_insert((0.0, 0.0, 0.0, 0.0, 0));
+                let e = coarse.entry(ck).or_insert((0.0, 0.0, 0.0, 0.0, 0, u32::MAX));
                 e.0 += v.sx;
                 e.1 += v.sy;
                 e.2 += v.sz;
                 e.3 += v.si;
                 e.4 = e.4.saturating_add(v.n);
+                e.5 = e.5.min(v.first_spin);
             }
             coarse
                 .into_values()
-                .map(|(sx, sy, sz, si, n)| {
+                .map(|(sx, sy, sz, si, n, first_spin)| {
                     let inv = 1.0 / (n.max(1) as f64);
                     (
                         sx * inv,
                         sy * inv,
                         sz * inv,
                         (si * inv).round().clamp(0.0, 255.0) as u8,
+                        first_spin,
                     )
                 })
                 .collect()
         };
 
+        let point_count = pts_v3.len();
         let payload = match format {
-            ServeFormat::Q8ChunkV2 => encode_q8_chunk(&pts, origin, self.chunk_size_m),
-            ServeFormat::XyzRgbIV1 => encode_xyz_rgb_i_v1(&pts),
+            ServeFormat::Q8ChunkV3 => encode_q8_chunk_v3(&pts_v3, origin, self.chunk_size_m),
+            ServeFormat::Q8ChunkV2 => {
+                let pts: Vec<(f64, f64, f64, u8)> =
+                    pts_v3.iter().map(|&(x, y, z, i, _)| (x, y, z, i)).collect();
+                encode_q8_chunk(&pts, origin, self.chunk_size_m)
+            }
+            ServeFormat::XyzRgbIV1 => {
+                let pts: Vec<(f64, f64, f64, u8)> =
+                    pts_v3.iter().map(|&(x, y, z, i, _)| (x, y, z, i)).collect();
+                encode_xyz_rgb_i_v1(&pts)
+            }
         };
 
         Some(DerivedChunk {
@@ -636,7 +835,7 @@ impl VoxelStore {
             level: clamped_level,
             spacing_m,
             version,
-            point_count: pts.len(),
+            point_count,
             format,
             origin,
             quantum,
@@ -644,8 +843,8 @@ impl VoxelStore {
         })
     }
 
-    /// Collect snapshots of all dirty chunks and summaries, clearing dirty flags so disk I/O
-    /// can run completely off-lock in a background Tokio blocking task.
+    /// Collect snapshots of all dirty chunks, trajectories, and summaries, clearing dirty flags
+    /// so disk I/O can run completely off-lock in a background Tokio blocking task.
     pub fn drain_dirty_checkpoints(&mut self) -> Vec<CheckpointTask> {
         let mut tasks = Vec::new();
         for (sid, sess) in &mut self.sessions {
@@ -662,10 +861,17 @@ impl VoxelStore {
             } else {
                 None
             };
-            if !chunks.is_empty() || summary.is_some() {
+            let trajectory = if sess.trajectory_dirty {
+                sess.trajectory_dirty = false;
+                Some(serialize_trajectory(&sess.trajectory))
+            } else {
+                None
+            };
+            if !chunks.is_empty() || summary.is_some() || trajectory.is_some() {
                 tasks.push(CheckpointTask {
                     session_id: sid.clone(),
                     summary,
+                    trajectory,
                     chunks,
                 });
             }
@@ -673,7 +879,7 @@ impl VoxelStore {
         tasks
     }
 
-    /// Load previously checkpointed sessions and `.pcvc` chunks from `root_dir`.
+    /// Load previously checkpointed sessions, trajectories, and `.pcvc` chunks from `root_dir`.
     pub fn load_from_disk(&mut self, root_dir: &Path) -> Result<usize> {
         if !root_dir.exists() {
             return Ok(0);
@@ -692,9 +898,18 @@ impl VoxelStore {
             let summary: SessionSummary = serde_json::from_slice(&fs::read(&summary_path)?)
                 .with_context(|| format!("parsing {}", summary_path.display()))?;
             let sid = summary.session_id.clone();
+            let traj_path = sess_dir.join("trajectory.bin");
+            let trajectory = if traj_path.exists() {
+                deserialize_trajectory(&fs::read(&traj_path)?)
+                    .with_context(|| format!("parsing {}", traj_path.display()))?
+            } else {
+                Vec::new()
+            };
             let mut sess = SessionData {
                 summary,
                 chunks: FxHashMap::default(),
+                trajectory,
+                trajectory_dirty: false,
                 summary_dirty: false,
                 masks: HashMap::new(),
                 default_mask_id: None,
@@ -748,6 +963,14 @@ pub fn write_checkpoints_to_disk(root_dir: &Path, tasks: &[CheckpointTask]) -> R
             fs::rename(&tmp_path, &final_path)?;
             bytes_written += json.len() as u64;
         }
+
+        if let Some(traj) = &task.trajectory {
+            let final_path = sess_dir.join("trajectory.bin");
+            let tmp_path = sess_dir.join("trajectory.bin.tmp");
+            fs::write(&tmp_path, traj)?;
+            fs::rename(&tmp_path, &final_path)?;
+            bytes_written += traj.len() as u64;
+        }
     }
     Ok(bytes_written)
 }
@@ -785,12 +1008,13 @@ mod tests {
 
         let mut store =
             VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
-        let r0 = store.fuse_placed_cloud("s1", 0, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        let r0 = store.fuse_placed_cloud("s1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(!r0.skipped_duplicate);
         assert_eq!(r0.accepted_points, 1);
 
         // Re-fusing spin_seq 0 in memory must be skipped.
-        let r0_dup = store.fuse_placed_cloud("s1", 0, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        let r0_dup =
+            store.fuse_placed_cloud("s1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(r0_dup.skipped_duplicate);
         assert_eq!(r0_dup.accepted_points, 0);
 
@@ -801,13 +1025,117 @@ mod tests {
         let mut reloaded =
             VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
         reloaded.load_from_disk(tmp.path()).unwrap();
-        let r0_after = reloaded.fuse_placed_cloud("s1", 0, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        let r0_after =
+            reloaded.fuse_placed_cloud("s1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(r0_after.skipped_duplicate);
         assert_eq!(reloaded.sessions["s1"].summary.point_batches, 1);
 
         // Next spin_seq 1 fuses normally.
-        let r1 = reloaded.fuse_placed_cloud("s1", 1, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        let r1 =
+            reloaded.fuse_placed_cloud("s1", 1, 1_100_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(!r1.skipped_duplicate);
         assert_eq!(reloaded.sessions["s1"].summary.point_batches, 2);
+    }
+
+    #[test]
+    fn first_spin_trajectory_v3_and_trim_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = |pts: &[(f32, f32, f32, f32)]| {
+            let mut out = Vec::with_capacity(pts.len() * 16);
+            for &(x, y, z, i) in pts {
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+                out.extend_from_slice(&z.to_le_bytes());
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+            out
+        };
+
+        let mut store =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        let q = [0.0, 0.0, 0.0, 1.0];
+        // Spin 10 creates voxel A; spin 20 hits voxel A again and creates voxel B; spin 30 creates voxel C.
+        store.fuse_placed_cloud("t1", 10, 10_000_000, [1.0, 0.0, 0.0], q, &pack(&[(0.1, 0.1, 0.1, 80.0)]));
+        store.fuse_placed_cloud(
+            "t1",
+            20,
+            10_100_000,
+            [2.0, 0.0, 0.0],
+            q,
+            &pack(&[(-0.9, 0.1, 0.1, 90.0), (-0.5, 0.5, 0.1, 120.0)]),
+        );
+        store.fuse_placed_cloud("t1", 30, 10_200_000, [3.0, 0.0, 0.0], q, &pack(&[(-1.2, 0.8, 0.1, 150.0)]));
+
+        let key = ChunkKey { cx: 0, cy: 0, cz: 0 };
+        let d = store
+            .derive_chunk("t1", key, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+            .unwrap();
+        assert_eq!(d.point_count, 3);
+        assert_eq!(d.payload.len(), 3 * 11);
+        // Extract first_spin u32 LE from each 11-byte record.
+        let spins: Vec<u32> = d
+            .payload
+            .chunks_exact(11)
+            .map(|c| u32::from_le_bytes(c[7..11].try_into().unwrap()))
+            .collect();
+        assert_eq!(spins, vec![10, 20, 30]);
+
+        // Coarse LOD takes min(first_spin) of contributing voxels.
+        let d_coarse = store
+            .derive_chunk("t1", key, 0, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+            .unwrap();
+        assert!(d_coarse.point_count >= 1);
+        let min_coarse_spin = d_coarse
+            .payload
+            .chunks_exact(11)
+            .map(|c| u32::from_le_bytes(c[7..11].try_into().unwrap()))
+            .min()
+            .unwrap();
+        assert_eq!(min_coarse_spin, 10);
+
+        // Trim to [20, 25]: voxel A (first=10, last=20) & voxel B (20..20) survive; voxel C (30..30) excluded.
+        assert!(store.set_trim("t1", Some(20), Some(25)));
+        let d_trim = store
+            .derive_chunk("t1", key, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+            .unwrap();
+        assert_eq!(d_trim.point_count, 2);
+
+        // Persist & reload: trajectory + first_spin + trim all survive.
+        let tasks = store.drain_dirty_checkpoints();
+        write_checkpoints_to_disk(tmp.path(), &tasks).unwrap();
+
+        let mut reloaded =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        reloaded.load_from_disk(tmp.path()).unwrap();
+        let sess = &reloaded.sessions["t1"];
+        assert_eq!(sess.trajectory.len(), 3);
+        assert_eq!(sess.trajectory[0].spin_seq, 10);
+        assert_eq!(sess.trajectory[2].tx, 3.0);
+        assert_eq!(sess.summary.trim_min_spin, Some(20));
+        assert_eq!(sess.summary.trim_max_spin, Some(25));
+        assert_eq!(sess.chunks[&key].voxels[0].first_spin, 10);
+        assert_eq!(sess.chunks[&key].voxels[0].last_spin, 20);
+    }
+
+    #[test]
+    fn deserializes_legacy_pcvc_v1_chunk() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(CHUNK_MAGIC);
+        buf.extend_from_slice(&1u32.to_le_bytes()); // v1
+        buf.extend_from_slice(&5u32.to_le_bytes()); // opportunities
+        buf.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        buf.extend_from_slice(&42u32.to_le_bytes()); // local_key
+        buf.extend_from_slice(&0.5f32.to_le_bytes());
+        buf.extend_from_slice(&0.6f32.to_le_bytes());
+        buf.extend_from_slice(&0.7f32.to_le_bytes());
+        buf.extend_from_slice(&128.0f32.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes()); // n
+        buf.extend_from_slice(&1u32.to_le_bytes()); // o0
+
+        let ch = Chunk::deserialize_checkpoint(ChunkKey { cx: 0, cy: 0, cz: 0 }, &buf).unwrap();
+        assert_eq!(ch.voxels.len(), 1);
+        assert_eq!(ch.voxels[0].first_spin, 0);
+        assert_eq!(ch.voxels[0].last_spin, 0);
+        assert_eq!(ch.voxels[0].n, 3);
     }
 }
