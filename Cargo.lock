@@ -900,6 +900,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcv-head"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "pcv-vlp16",
+ "serde",
+]
+
+[[package]]
+name = "pcv-mapper"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "bytes",
+ "clap",
+ "futures-util",
+ "pcv-head",
+ "pcv-proto",
+ "pcv-vlp16",
+ "prost",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "pcv-proto"
 version = "2.0.0-alpha.1"
 dependencies = [
@@ -919,6 +947,14 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
+]
+
+[[package]]
+name = "pcv-vlp16"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "serde",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

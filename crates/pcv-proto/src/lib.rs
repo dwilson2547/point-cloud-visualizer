@@ -7,6 +7,7 @@ use prost::Message;
 
 pub const NATS_STREAM_META: &str = "RIG_META";
 pub const NATS_STREAM_RAW: &str = "RIG_RAW";
+pub const NATS_STREAM_PLACED: &str = "RIG_PLACED";
 
 pub fn meta_subject(capture_id: &str) -> String {
     format!("rig.{capture_id}.meta")
@@ -16,8 +17,24 @@ pub fn batch_subject(capture_id: &str) -> String {
     format!("rig.{capture_id}.batch")
 }
 
+pub fn placed_subject(capture_id: &str) -> String {
+    format!("rig.{capture_id}.placed")
+}
+
+pub fn mapped_subject(capture_id: &str) -> String {
+    format!("rig.{capture_id}.mapped")
+}
+
 pub fn batch_msg_id(capture_id: &str, batch_seq: u64) -> String {
     format!("{capture_id}:batch:{batch_seq}")
+}
+
+pub fn placed_msg_id(capture_id: &str, spin_seq: u64) -> String {
+    format!("{capture_id}:placed:{spin_seq}")
+}
+
+pub fn mapped_msg_id(capture_id: &str) -> String {
+    format!("{capture_id}:mapped")
 }
 
 pub fn meta_msg_id(capture_id: &str, kind: &str) -> String {

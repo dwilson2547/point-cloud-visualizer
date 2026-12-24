@@ -3,8 +3,11 @@ resolver = "2"
 members = [
     "crates/pcv-proto",
     "crates/pcv-spool",
+    "crates/pcv-vlp16",
+    "crates/pcv-head",
     "crates/pcv-edge-forwarder",
     "crates/pcv-archiver",
+    "crates/pcv-mapper",
 ]
 
 [workspace.package]

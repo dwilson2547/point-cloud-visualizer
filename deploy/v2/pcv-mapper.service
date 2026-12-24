@@ -1,0 +1,19 @@
+[Unit]
+Description=PCV v2 Unified Dual-Lidar + IMU RKO-LIO Mapper
+After=network-online.target pcv-nats.service
+Wants=pcv-nats.service
+
+[Service]
+Type=simple
+User=daniel
+Group=daniel
+Environment=RUST_LOG=info
+Environment=PCV_NATS_URL=nats://127.0.0.1:4222
+Environment=PCV_VOXEL_SIZE=0.25
+Environment=PCV_RKO_THREADS=1
+ExecStart=/usr/local/bin/pcv-mapper
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

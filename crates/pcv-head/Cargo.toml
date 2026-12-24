@@ -1,0 +1,9 @@
+[package]
+name = "pcv-head"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pcv-vlp16 = { path = "../pcv-vlp16" }
+serde.workspace = true
