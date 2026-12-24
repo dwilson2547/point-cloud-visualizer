@@ -2,11 +2,11 @@ mod pipeline;
 mod rko_worker;
 mod v1_raw;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use async_nats::jetstream::{self, stream};
@@ -15,12 +15,13 @@ use clap::Parser;
 use futures_util::StreamExt;
 use pcv_head::extrinsics::RigExtrinsicsConfig;
 use pcv_proto::v2::{
-    archive_record, capture_meta, ArchiveRecord, CaptureMeta, CaptureStart, CaptureStop,
-    PlacedCloud, RawBatch,
+    archive_record, capture_meta, map_run_meta, ArchiveRecord, CaptureMeta, CaptureStart,
+    CaptureStop, MapRunDone, MapRunMeta, MapRunStart, PlacedCloud, RawBatch,
 };
 use pcv_proto::{
-    batch_msg_id, batch_subject, mapped_msg_id, mapped_subject, meta_msg_id, meta_subject,
-    placed_msg_id, placed_subject, read_length_delimited, NATS_STREAM_PLACED, NATS_STREAM_RAW,
+    batch_msg_id, batch_subject, map_meta_msg_id, map_meta_subject, mapped_msg_id, mapped_subject,
+    meta_msg_id, meta_subject, placed_msg_id, placed_subject, read_length_delimited,
+    NATS_STREAM_PLACED, NATS_STREAM_RAW,
 };
 use prost::Message;
 use serde::Serialize;
@@ -96,9 +97,17 @@ struct Cli {
     #[arg(long)]
     trajectory_out: Option<PathBuf>,
 
-    /// Mode: replay a v2 `rig.pbseq` archive file offline (optionally publishing PlacedCloud to NATS)
+    /// Opaque map run identifier (defaults to "live" for live NATS mapping)
+    #[arg(long, env = "PCV_MAP_RUN_ID", default_value = "live")]
+    map_run_id: String,
+
+    /// Mode: replay a v2 `rig.pbseq` archive file offline
     #[arg(long)]
     replay_pbseq: Option<PathBuf>,
+
+    /// Publish PlacedCloud + MapRunMeta to NATS RIG_PLACED during --replay-pbseq
+    #[arg(long)]
+    publish: bool,
 
     /// Mode: publish a legacy v1 `<dir>/{a.raw,b.raw}` recording into NATS RIG_META + RIG_RAW
     #[arg(long)]
@@ -193,10 +202,23 @@ fn write_trajectory(path: &PathBuf, capture_id: &str, samples: &[TrajectorySampl
     Ok(())
 }
 
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
 async fn ensure_placed_stream(js: &jetstream::Context) -> Result<()> {
+    let subjects = vec![
+        "rig.*.placed".into(),
+        "rig.*.mapped".into(),
+        "rig.*.map.*.placed".into(),
+        "rig.*.map.*.meta".into(),
+    ];
     let cfg = stream::Config {
         name: NATS_STREAM_PLACED.into(),
-        subjects: vec!["rig.*.placed".into(), "rig.*.mapped".into()],
+        subjects: subjects.clone(),
         storage: stream::StorageType::File,
         max_bytes: 16 * 1024 * 1024 * 1024, // 16 GiB
         duplicate_window: Duration::from_secs(600),
@@ -204,17 +226,80 @@ async fn ensure_placed_stream(js: &jetstream::Context) -> Result<()> {
     };
     let mut stream = js.get_or_create_stream(cfg.clone()).await?;
     let info = stream.info().await?;
-    if !info.config.subjects.iter().any(|s| s == "rig.*.mapped") {
+    if subjects.iter().any(|s| !info.config.subjects.contains(s)) {
         js.update_stream(cfg).await?;
     }
     Ok(())
 }
 
-async fn publish_placed(js: &jetstream::Context, cloud: &PlacedCloud) -> Result<()> {
+async fn publish_map_start(
+    js: &jetstream::Context,
+    capture_id: &str,
+    map_run_id: &str,
+    cli: &Cli,
+    source: &str,
+) -> Result<()> {
+    let meta = MapRunMeta {
+        capture_id: capture_id.to_string(),
+        map_run_id: map_run_id.to_string(),
+        event: Some(map_run_meta::Event::Start(MapRunStart {
+            started_at_us: now_us(),
+            voxel_size: cli.voxel_size,
+            rko_threads: cli.rko_threads as u32,
+            heights: cli.heights,
+            keep_body: cli.keep_body,
+            source: source.to_string(),
+        })),
+    };
     let mut headers = async_nats::HeaderMap::new();
-    let msg_id = placed_msg_id(&cloud.capture_id, cloud.spin_seq);
+    let msg_id = map_meta_msg_id(capture_id, map_run_id, "start");
     headers.insert("Nats-Msg-Id", msg_id.as_str());
-    let subj = placed_subject(&cloud.capture_id);
+    let subj = map_meta_subject(capture_id, map_run_id);
+    let ack = js
+        .publish_with_headers(subj, headers, Bytes::from(meta.encode_to_vec()))
+        .await?;
+    ack.await?;
+    Ok(())
+}
+
+async fn publish_map_done(
+    js: &jetstream::Context,
+    capture_id: &str,
+    map_run_id: &str,
+    spin_count: u64,
+    error: Option<String>,
+) -> Result<()> {
+    let meta = MapRunMeta {
+        capture_id: capture_id.to_string(),
+        map_run_id: map_run_id.to_string(),
+        event: Some(map_run_meta::Event::Done(MapRunDone {
+            finished_at_us: now_us(),
+            spin_count,
+            failed: error.is_some(),
+            error: error.unwrap_or_default(),
+        })),
+    };
+    let mut headers = async_nats::HeaderMap::new();
+    let msg_id = map_meta_msg_id(capture_id, map_run_id, "done");
+    headers.insert("Nats-Msg-Id", msg_id.as_str());
+    let subj = map_meta_subject(capture_id, map_run_id);
+    let ack = js
+        .publish_with_headers(subj, headers, Bytes::from(meta.encode_to_vec()))
+        .await?;
+    ack.await?;
+    Ok(())
+}
+
+async fn publish_placed(js: &jetstream::Context, cloud: &PlacedCloud) -> Result<()> {
+    let map_run_id = if cloud.map_run_id.is_empty() {
+        "default"
+    } else {
+        cloud.map_run_id.as_str()
+    };
+    let mut headers = async_nats::HeaderMap::new();
+    let msg_id = placed_msg_id(&cloud.capture_id, map_run_id, cloud.spin_seq);
+    headers.insert("Nats-Msg-Id", msg_id.as_str());
+    let subj = placed_subject(&cloud.capture_id, map_run_id);
     let ack = js
         .publish_with_headers(subj, headers, Bytes::from(cloud.encode_to_vec()))
         .await?;
@@ -367,36 +452,83 @@ async fn run_publish_v1_raw(cli: &Cli, dir: &PathBuf) -> Result<()> {
 
 async fn run_replay_pbseq(cli: &Cli, path: &PathBuf) -> Result<()> {
     let t0 = Instant::now();
+    let js = if cli.publish {
+        let client = async_nats::connect(&cli.nats_url).await?;
+        let js = jetstream::new(client);
+        ensure_placed_stream(&js).await?;
+        Some(js)
+    } else {
+        None
+    };
+
     let f = File::open(path)?;
     let mut r = BufReader::with_capacity(1024 * 1024, f);
     let mut pipe: Option<MapperPipeline> = None;
     let mut cap_id = String::new();
     let mut samples = Vec::new();
+    let mut seen_batches: HashSet<u64> = HashSet::new();
+    let mut published_start = false;
+    let mut emitted_spins = 0u64;
 
     while let Some(rec) = read_length_delimited::<ArchiveRecord, _>(&mut r)? {
         match rec.record {
-            Some(archive_record::Record::Meta(meta)) => {
-                if let Some(capture_meta::Event::Start(start)) = meta.event {
-                    cap_id = meta.capture_id.clone();
+            Some(archive_record::Record::Meta(meta)) => match meta.event {
+                Some(capture_meta::Event::Start(start)) => {
+                    // Guard against doubled archives: ignore any second CaptureStart once running.
+                    if pipe.is_some() {
+                        tracing::warn!(capture_id = %meta.capture_id, "ignoring duplicate CaptureStart in pbseq archive");
+                        continue;
+                    }
+                    cap_id = cli.capture_id.clone().unwrap_or_else(|| meta.capture_id.clone());
                     let ext_off = serde_json::from_slice::<serde_json::Value>(&start.extrinsics_json)
                         .ok()
                         .and_then(|v| v.get("imu_offset_us").and_then(|x| x.as_f64()));
                     pipe = Some(MapperPipeline::new(
                         cap_id.clone(),
+                        cli.map_run_id.clone(),
                         make_pipeline_opts(cli, ext_off),
                     )?);
+                    if let Some(js) = &js {
+                        publish_map_start(js, &cap_id, &cli.map_run_id, cli, "refine").await?;
+                        published_start = true;
+                    }
                 }
-            }
+                Some(capture_meta::Event::Stop(_)) => {
+                    if !seen_batches.is_empty() {
+                        tracing::info!(
+                            capture_id = %cap_id,
+                            batches = seen_batches.len(),
+                            "reached CaptureStop in pbseq archive; stopping replay"
+                        );
+                        break;
+                    }
+                }
+                None => {}
+            },
             Some(archive_record::Record::Batch(batch)) => {
+                if !seen_batches.insert(batch.batch_seq) {
+                    continue;
+                }
                 if pipe.is_none() {
-                    cap_id = batch.capture_id.clone();
+                    cap_id = cli.capture_id.clone().unwrap_or_else(|| batch.capture_id.clone());
                     pipe = Some(MapperPipeline::new(
                         cap_id.clone(),
+                        cli.map_run_id.clone(),
                         make_pipeline_opts(cli, None),
                     )?);
                 }
+                if !published_start {
+                    if let Some(js) = &js {
+                        publish_map_start(js, &cap_id, &cli.map_run_id, cli, "refine").await?;
+                        published_start = true;
+                    }
+                }
                 let clouds = pipe.as_mut().unwrap().feed_batch(&batch)?;
                 for c in clouds {
+                    if let Some(js) = &js {
+                        publish_placed(js, &c).await?;
+                    }
+                    emitted_spins += 1;
                     samples.push(TrajectorySample {
                         spin_seq: c.spin_seq,
                         timestamp_us: c.timestamp_us,
@@ -412,6 +544,10 @@ async fn run_replay_pbseq(cli: &Cli, path: &PathBuf) -> Result<()> {
 
     if let Some(mut p) = pipe {
         for c in p.finish()? {
+            if let Some(js) = &js {
+                publish_placed(js, &c).await?;
+            }
+            emitted_spins += 1;
             samples.push(TrajectorySample {
                 spin_seq: c.spin_seq,
                 timestamp_us: c.timestamp_us,
@@ -420,7 +556,17 @@ async fn run_replay_pbseq(cli: &Cli, path: &PathBuf) -> Result<()> {
                 point_count: c.point_count,
             });
         }
-        tracing::info!(stats = ?p.stats, wall_s = format!("{:.2}", t0.elapsed().as_secs_f64()), "pbseq replay complete");
+        if let Some(js) = &js {
+            publish_map_done(js, &cap_id, &cli.map_run_id, emitted_spins, None).await?;
+        }
+        tracing::info!(
+            capture_id = %cap_id,
+            map_run_id = %cli.map_run_id,
+            spins = emitted_spins,
+            stats = ?p.stats,
+            wall_s = format!("{:.2}", t0.elapsed().as_secs_f64()),
+            "pbseq replay complete"
+        );
     }
 
     if let Some(out) = &cli.trajectory_out {
@@ -534,6 +680,7 @@ async fn run_nats_mapper(cli: &Cli) -> Result<()> {
                                                 point_count: c.point_count,
                                             });
                                         }
+                                        publish_map_done(&js, &meta.capture_id, &cli.map_run_id, p.stats.spins_emitted, None).await?;
                                         publish_mapped_done(&js, &meta.capture_id).await?;
                                         completed_captures.insert(meta.capture_id.clone());
                                         tracing::info!(capture_id = %meta.capture_id, stats = ?p.stats, "capture mapping complete");
@@ -567,7 +714,12 @@ async fn run_nats_mapper(cli: &Cli) -> Result<()> {
                 let seq = batch.batch_seq;
                 if !pipelines.contains_key(&cid) {
                     let off = meta_offsets.get(&cid).copied();
-                    let p = MapperPipeline::new(cid.clone(), make_pipeline_opts(cli, off))?;
+                    let p = MapperPipeline::new(
+                        cid.clone(),
+                        cli.map_run_id.clone(),
+                        make_pipeline_opts(cli, off),
+                    )?;
+                    publish_map_start(&js, &cid, &cli.map_run_id, cli, "live").await?;
                     pipelines.insert(cid.clone(), p);
                 }
                 let p = pipelines.get_mut(&cid).unwrap();
@@ -610,6 +762,7 @@ async fn run_nats_mapper(cli: &Cli) -> Result<()> {
                                 point_count: c.point_count,
                             });
                         }
+                        publish_map_done(&js, &cid, &cli.map_run_id, p.stats.spins_emitted, None).await?;
                         publish_mapped_done(&js, &cid).await?;
                         completed_captures.insert(cid.clone());
                         tracing::info!(capture_id = %cid, stats = ?p.stats, "capture mapping complete");

@@ -9,7 +9,7 @@ User=daniel
 Group=daniel
 Environment=RUST_LOG=info
 Environment=PCV_NATS_URL=nats://127.0.0.1:4222
-Environment=PCV_VOXEL_SIZE=0.10
+Environment=PCV_VOXEL_SIZE=0.25
 Environment=PCV_RKO_THREADS=2
 ExecStart=/usr/local/bin/pcv-mapper
 Restart=always

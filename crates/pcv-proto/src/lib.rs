@@ -17,8 +17,12 @@ pub fn batch_subject(capture_id: &str) -> String {
     format!("rig.{capture_id}.batch")
 }
 
-pub fn placed_subject(capture_id: &str) -> String {
-    format!("rig.{capture_id}.placed")
+pub fn placed_subject(capture_id: &str, map_run_id: &str) -> String {
+    format!("rig.{capture_id}.map.{map_run_id}.placed")
+}
+
+pub fn map_meta_subject(capture_id: &str, map_run_id: &str) -> String {
+    format!("rig.{capture_id}.map.{map_run_id}.meta")
 }
 
 pub fn mapped_subject(capture_id: &str) -> String {
@@ -29,8 +33,12 @@ pub fn batch_msg_id(capture_id: &str, batch_seq: u64) -> String {
     format!("{capture_id}:batch:{batch_seq}")
 }
 
-pub fn placed_msg_id(capture_id: &str, spin_seq: u64) -> String {
-    format!("{capture_id}:placed:{spin_seq}")
+pub fn placed_msg_id(capture_id: &str, map_run_id: &str, spin_seq: u64) -> String {
+    format!("{capture_id}:{map_run_id}:placed:{spin_seq}")
+}
+
+pub fn map_meta_msg_id(capture_id: &str, map_run_id: &str, kind: &str) -> String {
+    format!("{capture_id}:{map_run_id}:meta:{kind}")
 }
 
 pub fn mapped_msg_id(capture_id: &str) -> String {

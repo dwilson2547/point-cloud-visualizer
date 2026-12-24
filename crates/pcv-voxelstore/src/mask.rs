@@ -767,16 +767,16 @@ mod tests {
         spin1.push([0.02, 5.02, 0.02, 180.0]); // isolated floater (hits >= 2 so it survives ray-clean)
 
         let bytes1 = pack_pts(&spin1);
-        store.fuse_placed_cloud("s1", 1, 1_000_000, [0.0, 0.0, 0.0], id_q, &bytes1);
+        store.fuse_placed_cloud("s1", "live", 1, 1_000_000, [0.0, 0.0, 0.0], id_q, &bytes1);
         // Hit the wall and floater again, and shoot 5 rays straight through (1.02, 0.02, 0.02) to (3.02, 0.02, 0.02)!
         let mut spin2 = wall_pts.clone();
         spin2.push([0.02, 5.02, 0.02, 180.0]);
         let bytes2 = pack_pts(&spin2);
         for seq in 2..=6 {
-            store.fuse_placed_cloud("s1", seq, 1_000_000 + seq * 100_000, [0.0, 0.0, 0.0], id_q, &bytes2);
+            store.fuse_placed_cloud("s1", "live", seq, 1_000_000 + seq * 100_000, [0.0, 0.0, 0.0], id_q, &bytes2);
         }
 
-        let sess = store.sessions.get("s1").unwrap();
+        let sess = store.get_map("s1", "live").unwrap();
         let tracer = RayTracer::from_session(sess, DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M);
         tracer.trace_spin([0.0, 0.0, 0.0], id_q, &bytes1, 1);
         for _ in 2..=6 {
@@ -813,20 +813,21 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         assert_eq!(loaded.total_masked(), 2);
 
-        let sess_mut = store.sessions.get_mut("s1").unwrap();
+        let sess_mut = store.get_map_mut("s1", "live").unwrap();
         sess_mut.masks.insert("run_chain".into(), loaded);
         sess_mut.default_mask_id = Some("run_chain".into());
 
         // Chunk (0, 0, 0) contains the transient voxel (1.0, 0.0, 0.0): raw has 1 pt, masked has 0.
         let key_transient = ChunkKey { cx: 0, cy: 0, cz: 0 };
         let raw_chunk = store
-            .derive_chunk("s1", key_transient, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV2)
+            .derive_chunk("s1", "live", key_transient, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV2)
             .unwrap();
         assert_eq!(raw_chunk.point_count, 1);
 
         let masked_chunk = store
             .derive_chunk(
                 "s1",
+                "live",
                 key_transient,
                 3,
                 &ObservationFilter {

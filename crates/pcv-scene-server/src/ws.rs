@@ -31,6 +31,7 @@ pub struct ViewerHandle {
     #[allow(dead_code)]
     pub id: u64,
     pub session_id: String,
+    pub map_run_id: String,
     pub format: ServeFormat,
     pub lod_mode: bool,
     pub frustum: Option<Frustum>,
@@ -56,11 +57,12 @@ impl ViewerHandle {
         }
     }
 
-    pub fn send_derived(&mut self, session_id: &str, d: DerivedChunk) -> bool {
+    pub fn send_derived(&mut self, session_id: &str, map_run_id: &str, d: DerivedChunk) -> bool {
         let msg_type = if d.is_delta { "chunk_delta" } else { "chunk_lod" };
         let hdr = serde_json::json!({
             "type": msg_type,
             "session_id": session_id,
+            "map_run_id": map_run_id,
             "chunk_key": d.chunk_key.as_wire_key(),
             "level": d.level,
             "spacing_m": d.spacing_m,
@@ -83,6 +85,7 @@ impl ViewerHandle {
         &mut self,
         store: &VoxelStore,
         session_id: &str,
+        map_run_id: &str,
         spin_seq: u64,
         timestamp_us: u64,
         pose_t: [f64; 3],
@@ -90,7 +93,7 @@ impl ViewerHandle {
         points_xyzi_f32le: &[u8],
         touched_keys: &[ChunkKey],
     ) {
-        if self.session_id != session_id {
+        if self.session_id != session_id || self.map_run_id != map_run_id {
             return;
         }
 
@@ -98,6 +101,7 @@ impl ViewerHandle {
         let traj_msg = serde_json::json!({
             "type": "trajectory_point",
             "session_id": session_id,
+            "map_run_id": map_run_id,
             "spin_seq": spin_seq,
             "timestamp_us": timestamp_us,
             "pose": {
@@ -125,6 +129,7 @@ impl ViewerHandle {
                 let hdr = serde_json::json!({
                     "type": "chunk_update",
                     "session_id": session_id,
+                    "map_run_id": map_run_id,
                     "sequence": spin_seq,
                     "pose_sequence": spin_seq,
                     "point_count": count,
@@ -147,7 +152,7 @@ impl ViewerHandle {
         let Some(frustum) = self.frustum.clone() else {
             return;
         };
-        let Some(sess) = store.sessions.get(session_id) else {
+        let Some(sess) = store.get_map(session_id, map_run_id) else {
             return;
         };
 
@@ -166,13 +171,14 @@ impl ViewerHandle {
                 .and_then(|&(held_lvl, ver)| if held_lvl == level { Some(ver) } else { None });
             if let Some(derived) = store.derive_chunk(
                 session_id,
+                map_run_id,
                 key,
                 level,
                 &self.filter,
                 since_ver,
                 self.format,
             ) {
-                self.send_derived(session_id, derived);
+                self.send_derived(session_id, map_run_id, derived);
             }
         }
     }
@@ -208,7 +214,7 @@ impl ViewerHandle {
         let frustum = build_frustum(&cam);
         self.frustum = Some(frustum.clone());
 
-        let Some(sess) = store.sessions.get(&self.session_id) else {
+        let Some(sess) = store.get_map(&self.session_id, &self.map_run_id) else {
             return;
         };
 
@@ -227,6 +233,7 @@ impl ViewerHandle {
             let drop_msg = serde_json::json!({
                 "type": "chunk_drop",
                 "session_id": self.session_id,
+                "map_run_id": self.map_run_id,
                 "chunk_key": key.as_wire_key(),
             });
             self.try_send(ViewerOut::Text(drop_msg.to_string()));
@@ -260,6 +267,7 @@ impl ViewerHandle {
             };
             if let Some(derived) = store.derive_chunk(
                 &self.session_id,
+                &self.map_run_id,
                 key,
                 level,
                 &self.filter,
@@ -267,7 +275,8 @@ impl ViewerHandle {
                 self.format,
             ) {
                 let sid = self.session_id.clone();
-                self.send_derived(&sid, derived);
+                let mid = self.map_run_id.clone();
+                self.send_derived(&sid, &mid, derived);
             }
         }
     }
@@ -290,6 +299,7 @@ struct ViewerFilterMsg {
 #[derive(Debug, Deserialize)]
 pub struct ViewerViewMsg {
     pub session_id: Option<String>,
+    pub map_run_id: Option<String>,
     pub position: [f64; 3],
     pub forward: [f64; 3],
     pub up: [f64; 3],
@@ -308,15 +318,47 @@ struct ViewerSessionStateMsg<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     session_id: &'a str,
+    map_run_id: &'a str,
     point_batches: u64,
     total_points: u64,
     last_sequence: u64,
     last_pose_sequence: Option<u64>,
 }
 
+fn send_session_state(
+    tx: &mpsc::Sender<ViewerOut>,
+    store: &VoxelStore,
+    session_id: &str,
+    map_run_id: &str,
+) {
+    let state_msg = if let Some(sess) = store.get_map(session_id, map_run_id) {
+        ViewerSessionStateMsg {
+            kind: "viewer_session_state",
+            session_id,
+            map_run_id,
+            point_batches: sess.summary.point_batches,
+            total_points: sess.summary.total_points,
+            last_sequence: sess.summary.last_sequence,
+            last_pose_sequence: sess.summary.last_pose_sequence,
+        }
+    } else {
+        ViewerSessionStateMsg {
+            kind: "viewer_session_state",
+            session_id,
+            map_run_id,
+            point_batches: 0,
+            total_points: 0,
+            last_sequence: 0,
+            last_pose_sequence: None,
+        }
+    };
+    let _ = tx.try_send(ViewerOut::Text(serde_json::to_string(&state_msg).unwrap()));
+}
+
 pub async fn handle_viewer_ws(
     socket: WebSocket,
     session_id: String,
+    map_run_id: Option<String>,
     lod_mode: bool,
     format: ServeFormat,
     store: Arc<RwLock<VoxelStore>>,
@@ -325,9 +367,18 @@ pub async fn handle_viewer_ws(
     let viewer_id = NEXT_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<ViewerOut>(4096);
 
+    let resolved_map_run_id = {
+        let st = store.read().unwrap();
+        map_run_id
+            .filter(|s| !s.is_empty())
+            .or_else(|| st.default_map_run_id(&session_id))
+            .unwrap_or_else(|| "default".into())
+    };
+
     let handle = ViewerHandle {
         id: viewer_id,
         session_id: session_id.clone(),
+        map_run_id: resolved_map_run_id.clone(),
         format,
         lod_mode,
         frustum: None,
@@ -348,26 +399,7 @@ pub async fn handle_viewer_ws(
     // Send initial viewer_session_state.
     {
         let st = store.read().unwrap();
-        let state_msg = if let Some(sess) = st.sessions.get(&session_id) {
-            ViewerSessionStateMsg {
-                kind: "viewer_session_state",
-                session_id: &session_id,
-                point_batches: sess.summary.point_batches,
-                total_points: sess.summary.total_points,
-                last_sequence: sess.summary.last_sequence,
-                last_pose_sequence: sess.summary.last_pose_sequence,
-            }
-        } else {
-            ViewerSessionStateMsg {
-                kind: "viewer_session_state",
-                session_id: &session_id,
-                point_batches: 0,
-                total_points: 0,
-                last_sequence: 0,
-                last_pose_sequence: None,
-            }
-        };
-        let _ = tx.try_send(ViewerOut::Text(serde_json::to_string(&state_msg).unwrap()));
+        send_session_state(&tx, &st, &session_id, &resolved_map_run_id);
     }
 
     let (mut ws_sink, mut ws_stream) = socket.split();
@@ -402,11 +434,28 @@ pub async fn handle_viewer_ws(
                             let st = store.read().unwrap();
                             let mut map = viewers.write().unwrap();
                             if let Some(vh) = map.get_mut(&viewer_id) {
+                                let mut target_changed = false;
                                 if let Some(ref sid) = view_msg.session_id {
                                     if sid != &vh.session_id {
                                         vh.session_id = sid.clone();
-                                        vh.held.clear();
+                                        vh.map_run_id = view_msg
+                                            .map_run_id
+                                            .clone()
+                                            .filter(|s| !s.is_empty())
+                                            .or_else(|| st.default_map_run_id(sid))
+                                            .unwrap_or_else(|| "default".into());
+                                        target_changed = true;
                                     }
+                                }
+                                if let Some(ref mid) = view_msg.map_run_id {
+                                    if !mid.is_empty() && mid != &vh.map_run_id {
+                                        vh.map_run_id = mid.clone();
+                                        target_changed = true;
+                                    }
+                                }
+                                if target_changed {
+                                    vh.held.clear();
+                                    send_session_state(&vh.tx, &st, &vh.session_id, &vh.map_run_id);
                                 }
                                 vh.apply_view(&st, view_msg);
                             }

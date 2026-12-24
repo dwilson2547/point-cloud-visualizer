@@ -390,10 +390,37 @@ impl Chunk {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MapKey {
+    pub session_id: String,
+    pub map_run_id: String,
+}
+
+impl MapKey {
+    pub fn new(session_id: impl Into<String>, map_run_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            map_run_id: map_run_id.into(),
+        }
+    }
+}
+
+fn default_map_run_id() -> String {
+    "default".into()
+}
+
+fn default_status_done() -> String {
+    "done".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub session_id: String,
+    #[serde(default = "default_map_run_id")]
+    pub map_run_id: String,
+    #[serde(default = "default_status_done")]
+    pub status: String, // "running" | "done" | "failed"
     pub publisher_id: String,
     pub started_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
@@ -402,6 +429,20 @@ pub struct SessionSummary {
     pub total_points: u64,
     pub last_sequence: u64,
     pub last_pose_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_spins: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voxel_size: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rko_threads: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heights: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_body: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>, // "live" | "refine" | "legacy"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trim_min_spin: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,7 +453,7 @@ pub struct SessionData {
     pub summary: SessionSummary,
     pub chunks: FxHashMap<ChunkKey, Chunk>,
     pub trajectory: Vec<TrajectoryPose>,
-    /// Exact set of spin_seqs already fused into this session (reconstructed from
+    /// Exact set of spin_seqs already fused into this map run (reconstructed from
     /// `trajectory.bin` on reload) so out-of-order JetStream redeliveries after a
     /// crash are fused instead of dropped while true duplicates are still skipped.
     pub fused_spins: FxHashSet<u64>,
@@ -425,11 +466,13 @@ pub struct SessionData {
 }
 
 impl SessionData {
-    pub fn new(session_id: String) -> Self {
+    pub fn new(session_id: String, map_run_id: String) -> Self {
         let now = Utc::now();
         Self {
             summary: SessionSummary {
                 session_id,
+                map_run_id,
+                status: "running".into(),
                 publisher_id: "pcv-mapper".into(),
                 started_at: now,
                 last_seen_at: now,
@@ -438,6 +481,13 @@ impl SessionData {
                 total_points: 0,
                 last_sequence: 0,
                 last_pose_sequence: None,
+                expected_spins: None,
+                voxel_size: None,
+                rko_threads: None,
+                heights: None,
+                keep_body: None,
+                source: None,
+                error: None,
                 trim_min_spin: None,
                 trim_max_spin: None,
             },
@@ -510,6 +560,7 @@ pub struct DerivedChunk {
 
 pub struct CheckpointTask {
     pub session_id: String,
+    pub map_run_id: String,
     pub summary: Option<SessionSummary>,
     pub trajectory: Option<Vec<u8>>,
     pub chunks: Vec<(ChunkKey, Vec<u8>)>,
@@ -518,7 +569,7 @@ pub struct CheckpointTask {
 pub struct VoxelStore {
     pub chunk_size_m: f64,
     pub ladder: LodLadder,
-    pub sessions: HashMap<String, SessionData>,
+    pub maps: HashMap<MapKey, SessionData>,
     pub total_fuse_us: u64,
     pub total_fused_batches: u64,
 }
@@ -531,7 +582,7 @@ impl VoxelStore {
                 fuse_voxel_m,
                 num_levels,
             },
-            sessions: HashMap::new(),
+            maps: HashMap::new(),
             total_fuse_us: 0,
             total_fused_batches: 0,
         }
@@ -545,13 +596,147 @@ impl VoxelStore {
         }
     }
 
-    pub fn list_sessions(&self) -> Vec<SessionSummary> {
-        self.sessions.values().map(|s| s.summary.clone()).collect()
+    pub fn get_map(&self, session_id: &str, map_run_id: &str) -> Option<&SessionData> {
+        self.maps.get(&MapKey::new(session_id, map_run_id))
     }
 
-    pub fn finalize_session(&mut self, session_id: &str) -> bool {
-        if let Some(s) = self.sessions.get_mut(session_id) {
+    pub fn get_map_mut(&mut self, session_id: &str, map_run_id: &str) -> Option<&mut SessionData> {
+        self.maps.get_mut(&MapKey::new(session_id, map_run_id))
+    }
+
+    pub fn session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .maps
+            .keys()
+            .map(|k| k.session_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn maps_for_session(&self, session_id: &str) -> Vec<&SessionData> {
+        let mut out: Vec<&SessionData> = self
+            .maps
+            .iter()
+            .filter(|(k, _)| k.session_id == session_id)
+            .map(|(_, v)| v)
+            .collect();
+        out.sort_by(|a, b| b.summary.started_at.cmp(&a.summary.started_at));
+        out
+    }
+
+    /// Default map run for viewing a session: latest `"done"` map run (by `started_at`).
+    /// Falls back to a `"running"` map run ONLY when no `"done"` map exists yet (live walk in progress).
+    /// Never returns a `"failed"` map run as default.
+    pub fn default_map_run_id(&self, session_id: &str) -> Option<String> {
+        let maps = self.maps_for_session(session_id);
+        if let Some(m) = maps.iter().find(|m| m.summary.status == "done") {
+            return Some(m.summary.map_run_id.clone());
+        }
+        if let Some(m) = maps.iter().find(|m| m.summary.status == "running") {
+            return Some(m.summary.map_run_id.clone());
+        }
+        None
+    }
+
+    pub fn has_running_live_map(&self) -> bool {
+        self.maps.values().any(|m| {
+            m.summary.status == "running" && m.summary.source.as_deref() == Some("live")
+        })
+    }
+
+    pub fn on_map_run_start(
+        &mut self,
+        session_id: &str,
+        map_run_id: &str,
+        voxel_size: Option<f64>,
+        rko_threads: Option<u32>,
+        heights: Option<bool>,
+        keep_body: Option<bool>,
+        source: Option<String>,
+    ) {
+        let key = MapKey::new(session_id, map_run_id);
+        let sess = self
+            .maps
+            .entry(key)
+            .or_insert_with(|| SessionData::new(session_id.to_string(), map_run_id.to_string()));
+        if sess.summary.status != "done" {
+            sess.summary.status = "running".into();
+        }
+        if voxel_size.is_some() {
+            sess.summary.voxel_size = voxel_size;
+        }
+        if rko_threads.is_some() {
+            sess.summary.rko_threads = rko_threads;
+        }
+        if heights.is_some() {
+            sess.summary.heights = heights;
+        }
+        if keep_body.is_some() {
+            sess.summary.keep_body = keep_body;
+        }
+        if source.is_some() {
+            sess.summary.source = source;
+        }
+        sess.summary.error = None;
+        sess.summary_dirty = true;
+    }
+
+    /// Record MapRunDone from NATS. Returns `true` if the map run transitioned to `"done"` now.
+    pub fn on_map_run_done(
+        &mut self,
+        session_id: &str,
+        map_run_id: &str,
+        spin_count: u64,
+        failed: bool,
+        error: Option<String>,
+    ) -> bool {
+        let key = MapKey::new(session_id, map_run_id);
+        let sess = self
+            .maps
+            .entry(key)
+            .or_insert_with(|| SessionData::new(session_id.to_string(), map_run_id.to_string()));
+        sess.summary.expected_spins = Some(spin_count);
+        sess.summary.closed = true;
+        sess.summary_dirty = true;
+        if failed {
+            sess.summary.status = "failed".into();
+            sess.summary.error = error.or_else(|| Some("mapping failed".into()));
+            return false;
+        }
+        if (sess.fused_spins.len() as u64) >= spin_count {
+            let was_done = sess.summary.status == "done";
+            sess.summary.status = "done".into();
+            return !was_done;
+        }
+        false
+    }
+
+    pub fn mark_map_failed(&mut self, session_id: &str, map_run_id: &str, error: String) -> bool {
+        if let Some(s) = self.get_map_mut(session_id, map_run_id) {
+            if s.summary.status != "done" {
+                s.summary.status = "failed".into();
+                s.summary.error = Some(error);
+                s.summary.closed = true;
+                s.summary_dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn remove_map(&mut self, session_id: &str, map_run_id: &str) -> bool {
+        self.maps.remove(&MapKey::new(session_id, map_run_id)).is_some()
+    }
+
+    pub fn finalize_session(&mut self, session_id: &str, map_run_id: &str) -> bool {
+        if let Some(s) = self.get_map_mut(session_id, map_run_id) {
             s.summary.closed = true;
+            if s.summary.status == "running" {
+                s.summary.status = "done".into();
+            }
             s.summary_dirty = true;
             true
         } else {
@@ -562,10 +747,11 @@ impl VoxelStore {
     pub fn set_trim(
         &mut self,
         session_id: &str,
+        map_run_id: &str,
         min_spin: Option<u32>,
         max_spin: Option<u32>,
     ) -> bool {
-        if let Some(s) = self.sessions.get_mut(session_id) {
+        if let Some(s) = self.get_map_mut(session_id, map_run_id) {
             s.summary.trim_min_spin = min_spin;
             s.summary.trim_max_spin = max_spin;
             s.summary_dirty = true;
@@ -575,16 +761,17 @@ impl VoxelStore {
         }
     }
 
-    pub fn serialize_session_trajectory(&self, session_id: &str) -> Option<Vec<u8>> {
-        let sess = self.sessions.get(session_id)?;
+    pub fn serialize_session_trajectory(&self, session_id: &str, map_run_id: &str) -> Option<Vec<u8>> {
+        let sess = self.get_map(session_id, map_run_id)?;
         Some(serialize_trajectory(&sess.trajectory))
     }
 
     /// Fuse a single `PlacedCloud`'s local-frame `points_xyzi_f32le` (16 B/pt) into the
-    /// session's 2 m × 4 cm voxel chunks. Returns ONLY the chunk keys touched by this spin.
+    /// map run's 2 m × 4 cm voxel chunks. Returns ONLY the chunk keys touched by this spin.
     pub fn fuse_placed_cloud(
         &mut self,
         session_id: &str,
+        map_run_id: &str,
         spin_seq: u64,
         timestamp_us: u64,
         pose_t: [f64; 3],
@@ -592,10 +779,12 @@ impl VoxelStore {
         points_xyzi_f32le: &[u8],
     ) -> FuseResult {
         let t0 = Instant::now();
+        let map_run_id = if map_run_id.is_empty() { "default" } else { map_run_id };
+        let key = MapKey::new(session_id, map_run_id);
         let session = self
-            .sessions
-            .entry(session_id.to_string())
-            .or_insert_with(|| SessionData::new(session_id.to_string()));
+            .maps
+            .entry(key)
+            .or_insert_with(|| SessionData::new(session_id.to_string(), map_run_id.to_string()));
 
         // Idempotency guard: skip exact spin_seqs that were already fused, while still
         // accepting out-of-order JetStream redeliveries of uncheckpointed spins after a crash.
@@ -707,6 +896,13 @@ impl VoxelStore {
                 .unwrap_or(0)
                 .max(spin_seq),
         );
+        if session.summary.status == "running" {
+            if let Some(exp) = session.summary.expected_spins {
+                if (session.fused_spins.len() as u64) >= exp {
+                    session.summary.status = "done".into();
+                }
+            }
+        }
         session.summary_dirty = true;
 
         let fuse_us = t0.elapsed().as_micros() as u64;
@@ -726,13 +922,14 @@ impl VoxelStore {
     pub fn derive_chunk(
         &self,
         session_id: &str,
+        map_run_id: &str,
         key: ChunkKey,
         level: u8,
         filter: &ObservationFilter,
         since_version: Option<usize>,
         format: ServeFormat,
     ) -> Option<DerivedChunk> {
-        let session = self.sessions.get(session_id)?;
+        let session = self.get_map(session_id, map_run_id)?;
         let chunk = session.chunks.get(&key)?;
         let version = chunk.version();
         if version == 0 {
@@ -879,7 +1076,7 @@ impl VoxelStore {
     /// so disk I/O can run completely off-lock in a background Tokio blocking task.
     pub fn drain_dirty_checkpoints(&mut self) -> Vec<CheckpointTask> {
         let mut tasks = Vec::new();
-        for (sid, sess) in &mut self.sessions {
+        for (mkey, sess) in &mut self.maps {
             let mut chunks = Vec::new();
             for (&key, ch) in &mut sess.chunks {
                 if ch.dirty_for_disk {
@@ -901,7 +1098,8 @@ impl VoxelStore {
             };
             if !chunks.is_empty() || summary.is_some() || trajectory.is_some() {
                 tasks.push(CheckpointTask {
-                    session_id: sid.clone(),
+                    session_id: mkey.session_id.clone(),
+                    map_run_id: mkey.map_run_id.clone(),
                     summary,
                     trajectory,
                     chunks,
@@ -911,7 +1109,39 @@ impl VoxelStore {
         tasks
     }
 
-    /// Load previously checkpointed sessions, trajectories, and `.pcvc` chunks from `root_dir`.
+    /// One-time migration of legacy `<root>/<session_id>/{session.json,chunks,trajectory.bin,masks,runs,ray_counts.pcvr}`
+    /// into `<root>/<session_id>/maps/default/`.
+    fn migrate_legacy_session_dir(sess_dir: &Path) -> Result<()> {
+        let legacy_summary = sess_dir.join("session.json");
+        let maps_dir = sess_dir.join("maps");
+        if !legacy_summary.exists() || maps_dir.exists() {
+            return Ok(());
+        }
+        let default_dir = maps_dir.join("default");
+        fs::create_dir_all(&default_dir)?;
+        for name in ["chunks", "trajectory.bin", "masks", "runs", "ray_counts.pcvr"] {
+            let src = sess_dir.join(name);
+            if src.exists() {
+                fs::rename(&src, default_dir.join(name))?;
+            }
+        }
+        let mut summary: SessionSummary = serde_json::from_slice(&fs::read(&legacy_summary)?)
+            .with_context(|| format!("parsing legacy {}", legacy_summary.display()))?;
+        summary.map_run_id = "default".into();
+        summary.status = "done".into();
+        if summary.source.is_none() {
+            summary.source = Some("legacy".into());
+        }
+        let json = serde_json::to_vec_pretty(&summary)?;
+        let tmp = default_dir.join("map.json.tmp");
+        fs::write(&tmp, &json)?;
+        fs::rename(&tmp, default_dir.join("map.json"))?;
+        fs::remove_file(&legacy_summary)?;
+        Ok(())
+    }
+
+    /// Load previously checkpointed map runs, trajectories, and `.pcvc` chunks from `root_dir`.
+    /// Migrates any legacy top-level session directories once into `maps/default/`.
     pub fn load_from_disk(&mut self, root_dir: &Path) -> Result<usize> {
         if !root_dir.exists() {
             return Ok(0);
@@ -923,48 +1153,79 @@ impl VoxelStore {
                 continue;
             }
             let sess_dir = entry.path();
-            let summary_path = sess_dir.join("session.json");
-            if !summary_path.exists() {
+            if entry.file_name() == "exports" {
                 continue;
             }
-            let summary: SessionSummary = serde_json::from_slice(&fs::read(&summary_path)?)
-                .with_context(|| format!("parsing {}", summary_path.display()))?;
-            let sid = summary.session_id.clone();
-            let traj_path = sess_dir.join("trajectory.bin");
-            let trajectory = if traj_path.exists() {
-                deserialize_trajectory(&fs::read(&traj_path)?)
-                    .with_context(|| format!("parsing {}", traj_path.display()))?
-            } else {
-                Vec::new()
-            };
-            let fused_spins: FxHashSet<u64> =
-                trajectory.iter().map(|p| p.spin_seq as u64).collect();
-            let mut sess = SessionData {
-                summary,
-                chunks: FxHashMap::default(),
-                trajectory,
-                fused_spins,
-                trajectory_dirty: false,
-                summary_dirty: false,
-                masks: HashMap::new(),
-                default_mask_id: None,
-            };
-            let chunks_dir = sess_dir.join("chunks");
-            if chunks_dir.exists() {
-                for ce in fs::read_dir(&chunks_dir)? {
-                    let ce = ce?;
-                    let fname = ce.file_name();
-                    let Some(key) = ChunkKey::from_file_name(&fname.to_string_lossy()) else {
-                        continue;
-                    };
-                    let mut data = Vec::new();
-                    fs::File::open(ce.path())?.read_to_end(&mut data)?;
-                    let chunk = Chunk::deserialize_checkpoint(key, &data)?;
-                    sess.chunks.insert(key, chunk);
-                    loaded_chunks += 1;
-                }
+            Self::migrate_legacy_session_dir(&sess_dir)?;
+
+            let maps_dir = sess_dir.join("maps");
+            if !maps_dir.exists() {
+                continue;
             }
-            self.sessions.insert(sid, sess);
+            for me in fs::read_dir(&maps_dir)? {
+                let me = me?;
+                if !me.file_type()?.is_dir() {
+                    continue;
+                }
+                let map_dir = me.path();
+                let summary_path = map_dir.join("map.json");
+                if !summary_path.exists() {
+                    continue;
+                }
+                let mut summary: SessionSummary = serde_json::from_slice(&fs::read(&summary_path)?)
+                    .with_context(|| format!("parsing {}", summary_path.display()))?;
+                if summary.map_run_id.is_empty() {
+                    summary.map_run_id = me.file_name().to_string_lossy().to_string();
+                }
+                let mut summary_dirty = false;
+                if summary.status == "running" {
+                    summary.status = "failed".into();
+                    summary.error = Some("interrupted by server restart".into());
+                    summary.closed = true;
+                    summary_dirty = true;
+                    let json = serde_json::to_vec_pretty(&summary)?;
+                    let tmp = map_dir.join("map.json.tmp");
+                    fs::write(&tmp, &json)?;
+                    fs::rename(&tmp, &summary_path)?;
+                }
+                let sid = summary.session_id.clone();
+                let mid = summary.map_run_id.clone();
+                let traj_path = map_dir.join("trajectory.bin");
+                let trajectory = if traj_path.exists() {
+                    deserialize_trajectory(&fs::read(&traj_path)?)
+                        .with_context(|| format!("parsing {}", traj_path.display()))?
+                } else {
+                    Vec::new()
+                };
+                let fused_spins: FxHashSet<u64> =
+                    trajectory.iter().map(|p| p.spin_seq as u64).collect();
+                let mut sess = SessionData {
+                    summary,
+                    chunks: FxHashMap::default(),
+                    trajectory,
+                    fused_spins,
+                    trajectory_dirty: false,
+                    summary_dirty,
+                    masks: HashMap::new(),
+                    default_mask_id: None,
+                };
+                let chunks_dir = map_dir.join("chunks");
+                if chunks_dir.exists() {
+                    for ce in fs::read_dir(&chunks_dir)? {
+                        let ce = ce?;
+                        let fname = ce.file_name();
+                        let Some(key) = ChunkKey::from_file_name(&fname.to_string_lossy()) else {
+                            continue;
+                        };
+                        let mut data = Vec::new();
+                        fs::File::open(ce.path())?.read_to_end(&mut data)?;
+                        let chunk = Chunk::deserialize_checkpoint(key, &data)?;
+                        sess.chunks.insert(key, chunk);
+                        loaded_chunks += 1;
+                    }
+                }
+                self.maps.insert(MapKey::new(sid, mid), sess);
+            }
         }
         Ok(loaded_chunks)
     }
@@ -975,8 +1236,11 @@ pub fn write_checkpoints_to_disk(root_dir: &Path, tasks: &[CheckpointTask]) -> R
     fs::create_dir_all(root_dir)?;
     let mut bytes_written = 0u64;
     for task in tasks {
-        let sess_dir = root_dir.join(&task.session_id);
-        let chunks_dir = sess_dir.join("chunks");
+        let map_dir = root_dir
+            .join(&task.session_id)
+            .join("maps")
+            .join(&task.map_run_id);
+        let chunks_dir = map_dir.join("chunks");
         fs::create_dir_all(&chunks_dir)?;
 
         for (key, data) in &task.chunks {
@@ -992,16 +1256,16 @@ pub fn write_checkpoints_to_disk(root_dir: &Path, tasks: &[CheckpointTask]) -> R
 
         if let Some(summary) = &task.summary {
             let json = serde_json::to_vec_pretty(summary)?;
-            let final_path = sess_dir.join("session.json");
-            let tmp_path = sess_dir.join("session.json.tmp");
+            let final_path = map_dir.join("map.json");
+            let tmp_path = map_dir.join("map.json.tmp");
             fs::write(&tmp_path, &json)?;
             fs::rename(&tmp_path, &final_path)?;
             bytes_written += json.len() as u64;
         }
 
         if let Some(traj) = &task.trajectory {
-            let final_path = sess_dir.join("trajectory.bin");
-            let tmp_path = sess_dir.join("trajectory.bin.tmp");
+            let final_path = map_dir.join("trajectory.bin");
+            let tmp_path = map_dir.join("trajectory.bin.tmp");
             fs::write(&tmp_path, traj)?;
             fs::rename(&tmp_path, &final_path)?;
             bytes_written += traj.len() as u64;
@@ -1043,13 +1307,13 @@ mod tests {
 
         let mut store =
             VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
-        let r0 = store.fuse_placed_cloud("s1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        let r0 = store.fuse_placed_cloud("s1", "m1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(!r0.skipped_duplicate);
         assert_eq!(r0.accepted_points, 1);
 
         // Re-fusing spin_seq 0 in memory must be skipped.
         let r0_dup =
-            store.fuse_placed_cloud("s1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+            store.fuse_placed_cloud("s1", "m1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(r0_dup.skipped_duplicate);
         assert_eq!(r0_dup.accepted_points, 0);
 
@@ -1061,15 +1325,15 @@ mod tests {
             VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
         reloaded.load_from_disk(tmp.path()).unwrap();
         let r0_after =
-            reloaded.fuse_placed_cloud("s1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+            reloaded.fuse_placed_cloud("s1", "m1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(r0_after.skipped_duplicate);
-        assert_eq!(reloaded.sessions["s1"].summary.point_batches, 1);
+        assert_eq!(reloaded.get_map("s1", "m1").unwrap().summary.point_batches, 1);
 
         // Next spin_seq 1 fuses normally.
         let r1 =
-            reloaded.fuse_placed_cloud("s1", 1, 1_100_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+            reloaded.fuse_placed_cloud("s1", "m1", 1, 1_100_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(!r1.skipped_duplicate);
-        assert_eq!(reloaded.sessions["s1"].summary.point_batches, 2);
+        assert_eq!(reloaded.get_map("s1", "m1").unwrap().summary.point_batches, 2);
     }
 
     #[test]
@@ -1090,20 +1354,21 @@ mod tests {
             VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
         let q = [0.0, 0.0, 0.0, 1.0];
         // Spin 10 creates voxel A; spin 20 hits voxel A again and creates voxel B; spin 30 creates voxel C.
-        store.fuse_placed_cloud("t1", 10, 10_000_000, [1.0, 0.0, 0.0], q, &pack(&[(0.1, 0.1, 0.1, 80.0)]));
+        store.fuse_placed_cloud("t1", "m1", 10, 10_000_000, [1.0, 0.0, 0.0], q, &pack(&[(0.1, 0.1, 0.1, 80.0)]));
         store.fuse_placed_cloud(
             "t1",
+            "m1",
             20,
             10_100_000,
             [2.0, 0.0, 0.0],
             q,
             &pack(&[(-0.9, 0.1, 0.1, 90.0), (-0.5, 0.5, 0.1, 120.0)]),
         );
-        store.fuse_placed_cloud("t1", 30, 10_200_000, [3.0, 0.0, 0.0], q, &pack(&[(-1.2, 0.8, 0.1, 150.0)]));
+        store.fuse_placed_cloud("t1", "m1", 30, 10_200_000, [3.0, 0.0, 0.0], q, &pack(&[(-1.2, 0.8, 0.1, 150.0)]));
 
         let key = ChunkKey { cx: 0, cy: 0, cz: 0 };
         let d = store
-            .derive_chunk("t1", key, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+            .derive_chunk("t1", "m1", key, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
             .unwrap();
         assert_eq!(d.point_count, 3);
         assert_eq!(d.payload.len(), 3 * 11);
@@ -1117,7 +1382,7 @@ mod tests {
 
         // Coarse LOD takes min(first_spin) of contributing voxels.
         let d_coarse = store
-            .derive_chunk("t1", key, 0, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+            .derive_chunk("t1", "m1", key, 0, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
             .unwrap();
         assert!(d_coarse.point_count >= 1);
         let min_coarse_spin = d_coarse
@@ -1129,9 +1394,9 @@ mod tests {
         assert_eq!(min_coarse_spin, 10);
 
         // Trim to [20, 25]: voxel A (first=10, last=20) & voxel B (20..20) survive; voxel C (30..30) excluded.
-        assert!(store.set_trim("t1", Some(20), Some(25)));
+        assert!(store.set_trim("t1", "m1", Some(20), Some(25)));
         let d_trim = store
-            .derive_chunk("t1", key, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+            .derive_chunk("t1", "m1", key, 3, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
             .unwrap();
         assert_eq!(d_trim.point_count, 2);
 
@@ -1142,7 +1407,7 @@ mod tests {
         let mut reloaded =
             VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
         reloaded.load_from_disk(tmp.path()).unwrap();
-        let sess = &reloaded.sessions["t1"];
+        let sess = reloaded.get_map("t1", "m1").unwrap();
         assert_eq!(sess.trajectory.len(), 3);
         assert_eq!(sess.trajectory[0].spin_seq, 10);
         assert_eq!(sess.trajectory[2].tx, 3.0);
@@ -1190,7 +1455,7 @@ mod tests {
         {
             let mut store = VoxelStore::new(2.0, 0.02, 4);
             for s in 1..=5u64 {
-                store.fuse_placed_cloud("crash-walk", s, s * 100_000, [s as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.1 * s as f32));
+                store.fuse_placed_cloud("crash-walk", "live", s, s * 100_000, [s as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.1 * s as f32));
             }
             let tasks = store.drain_dirty_checkpoints();
             write_checkpoints_to_disk(tmp.path(), &tasks).unwrap();
@@ -1202,17 +1467,58 @@ mod tests {
         reloaded.load_from_disk(tmp.path()).unwrap();
 
         for s in [9u64, 10, 6, 7, 8] {
-            let res = reloaded.fuse_placed_cloud("crash-walk", s, s * 100_000, [s as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.1 * s as f32));
+            let res = reloaded.fuse_placed_cloud("crash-walk", "live", s, s * 100_000, [s as f64, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.1 * s as f32));
             assert!(!res.skipped_duplicate, "uncheckpointed spin {s} must not be dropped");
         }
         // True duplicate (already checkpointed spin 3) must still be skipped.
-        let dup = reloaded.fuse_placed_cloud("crash-walk", 3, 300_000, [3.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.3));
+        let dup = reloaded.fuse_placed_cloud("crash-walk", "live", 3, 300_000, [3.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &make_pt(0.3));
         assert!(dup.skipped_duplicate);
 
-        let sess = &reloaded.sessions["crash-walk"];
+        let sess = reloaded.get_map("crash-walk", "live").unwrap();
         assert_eq!(sess.summary.point_batches, 10);
         assert_eq!(sess.summary.last_sequence, 10);
         let seqs: Vec<u32> = sess.trajectory.iter().map(|p| p.spin_seq).collect();
         assert_eq!(seqs, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn legacy_layout_migrates_to_maps_default_and_multiple_maps_coexist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sess_dir = tmp.path().join("walk-legacy");
+        fs::create_dir_all(sess_dir.join("chunks")).unwrap();
+        let legacy_json = serde_json::json!({
+            "sessionId": "walk-legacy",
+            "publisherId": "pcv-mapper",
+            "startedAt": "2026-12-23T00:00:00Z",
+            "lastSeenAt": "2026-12-23T00:02:00Z",
+            "closed": true,
+            "pointBatches": 1,
+            "totalPoints": 1,
+            "lastSequence": 0,
+            "lastPoseSequence": 0
+        });
+        fs::write(sess_dir.join("session.json"), serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+
+        let mut store = VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        store.load_from_disk(tmp.path()).unwrap();
+
+        assert!(!sess_dir.join("session.json").exists());
+        assert!(sess_dir.join("maps/default/map.json").exists());
+        let def = store.get_map("walk-legacy", "default").unwrap();
+        assert_eq!(def.summary.status, "done");
+        assert_eq!(store.default_map_run_id("walk-legacy").as_deref(), Some("default"));
+
+        // Start a second map run on the same capture; while running, default stays "default".
+        store.on_map_run_start("walk-legacy", "map-2", Some(0.10), Some(2), Some(false), Some(false), Some("refine".into()));
+        assert_eq!(store.default_map_run_id("walk-legacy").as_deref(), Some("default"));
+
+        // Fuse its spin and mark done -> default advances to "map-2".
+        let mut pts = Vec::new();
+        for v in [0.5f32, 0.5, 0.5, 100.0] {
+            pts.extend_from_slice(&v.to_le_bytes());
+        }
+        store.fuse_placed_cloud("walk-legacy", "map-2", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        assert!(store.on_map_run_done("walk-legacy", "map-2", 1, false, None));
+        assert_eq!(store.default_map_run_id("walk-legacy").as_deref(), Some("map-2"));
     }
 }

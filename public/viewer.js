@@ -691,22 +691,45 @@ controls.addEventListener('start', stopAutoFrame); // drag, wheel or touch
 let ws = null;
 let pendingHeader = null;
 let currentSession = null;
+let currentMapRunId = null;
+let expandedSessionId = null;
+let lastSessions = [];
 
-function connect(sessionId) {
+function mapQuery() {
+  return currentMapRunId ? `?map_run_id=${encodeURIComponent(currentMapRunId)}` : '';
+}
+
+function updateSessionHudLabel() {
+  if (!currentSession) {
+    els.session.textContent = '—';
+  } else if (currentMapRunId) {
+    els.session.textContent = `${currentSession} / ${currentMapRunId}`;
+  } else {
+    els.session.textContent = currentSession;
+  }
+}
+
+function connect(sessionId, mapRunId = null, maskId = null) {
   if (ws) {
     ws.onclose = null;
     ws.close();
   }
   resetCloud();
   currentSession = sessionId;
+  currentMapRunId = mapRunId || null;
+  expandedSessionId = sessionId;
+  activeMaskId = maskId || null;
+  rayCleanOn = Boolean(activeMaskId);
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const mapParam = currentMapRunId ? `&map_run_id=${encodeURIComponent(currentMapRunId)}` : '';
   // lod=1 → view-driven base layer (chunk_lod/chunk_drop) instead of a full bootstrap.
-  ws = new WebSocket(`${proto}://${location.host}/ws/view?session_id=${encodeURIComponent(sessionId)}&lod=1&fmt=${BASE_FORMAT}`);
+  ws = new WebSocket(`${proto}://${location.host}/ws/view?session_id=${encodeURIComponent(sessionId)}${mapParam}&lod=1&fmt=${BASE_FORMAT}`);
   ws.binaryType = 'arraybuffer';
   setStatus('connecting', false);
-  els.session.textContent = sessionId;
+  updateSessionHudLabel();
   heldCorrections = null; // the held corrections belong to the previous session
   void refreshTrimBadge();
+  if (railOpen) void refreshRail();
 
   ws.onopen = () => {
     setStatus('connected', true);
@@ -723,14 +746,22 @@ function connect(sessionId) {
       } else if (msg.type === 'chunk_drop') {
         disposeBaseChunk(msg.chunk_key);
       } else if (msg.type === 'session_rebuilt') {
-        // Pose corrections changed: everything held is in the old frame. Clear both
-        // layers and ask for the base layer again from the current camera.
+        // Mask or trim changed: clear held chunks and re-fetch from the current camera.
         resetCloud();
-        firstData = true;
         viewDirty = true;
-        setStatus(`rebuilt (${msg.batches} batches)`, true);
+        setStatus(`rebuilt (${msg.batches ?? ''} batches)`, true);
+        void refreshSessions();
+        if (railOpen) void refreshRail();
+      } else if (msg.type === 'map_run_updated') {
+        void refreshSessions();
       } else if (msg.type === 'viewer_session_state') {
         stats.lastSeq = msg.last_sequence ?? '—';
+        if (msg.map_run_id && !currentMapRunId) {
+          currentMapRunId = msg.map_run_id;
+          updateSessionHudLabel();
+          if (lastSessions.length) renderSessions(lastSessions, Date.now());
+          if (railOpen) void refreshRail();
+        }
       } else if (msg.type === 'trajectory_point') {
         if (timelineActive && msg.pose) {
           appendLiveTrajectoryPoint(msg);
@@ -751,6 +782,30 @@ function connect(sessionId) {
       ingestOverlay(header, ev.data); // chunk_update or chunk_bootstrap
     }
   };
+}
+
+function switchDerivation(sessionId, mapRunId, maskId = null) {
+  if (sessionId !== currentSession) {
+    firstData = true; // recenter onto the new session's bounds
+    sessionInput.value = sessionId;
+    connect(sessionId, mapRunId, maskId);
+    if (lastSessions.length) renderSessions(lastSessions, Date.now());
+    return;
+  }
+  const mapChanged = mapRunId && mapRunId !== currentMapRunId;
+  if (mapChanged) {
+    // Instant A/B map switch on the same WebSocket without moving the camera!
+    resetCloud();
+    currentMapRunId = mapRunId;
+    updateSessionHudLabel();
+    void refreshTrimBadge();
+  }
+  activeMaskId = maskId || null;
+  rayCleanOn = Boolean(activeMaskId);
+  viewDirty = true;
+  sendView();
+  if (lastSessions.length) renderSessions(lastSessions, Date.now());
+  if (railOpen) void refreshRail();
 }
 
 function resetCloud() {
@@ -783,6 +838,7 @@ function sendView() {
     JSON.stringify({
       type: 'viewer_view',
       session_id: currentSession,
+      map_run_id: currentMapRunId || undefined,
       position: [camera.position.x, camera.position.y, camera.position.z],
       forward: [viewDir.x, viewDir.y, viewDir.z],
       up: [camera.up.x, camera.up.y, camera.up.z],
@@ -1038,20 +1094,41 @@ const sessionList = document.getElementById('session-list');
 let sidebarOpen = sidebar.classList.contains('open');
 const compactPts = new Intl.NumberFormat('en', { notation: 'compact' }).format;
 
+function formatMapLabel(m) {
+  const id = m.mapRunId || m.map_run_id || 'default';
+  const vs = m.voxelSize != null ? `${Number(m.voxelSize).toFixed(2)}m` : null;
+  const src = m.source || (id === 'live' ? 'live' : id === 'default' ? 'legacy' : 'map');
+  if (vs) return `${vs} (${src})`;
+  return id;
+}
+
 function renderSessions(sessions, nowMs) {
+  lastSessions = sessions;
   const isLive = (s) => !s.closed && nowMs - Date.parse(s.lastSeenAt) < LIVE_GRACE_MS;
   const bySeen = (a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt);
   const live = sessions.filter(isLive).sort(bySeen);
   const rest = sessions.filter((s) => !isLive(s)).sort(bySeen);
+
   sessionList.replaceChildren(
     ...[...live, ...rest].map((s) => {
+      const sid = s.sessionId || s.session_id;
+      const group = document.createElement('div');
+      group.className = 'session-group';
+      const isExpanded = expandedSessionId === sid;
+
       const item = document.createElement('div');
-      item.className = 'session-item' + (s.sessionId === currentSession ? ' current' : '');
+      item.className = 'session-item' + (sid === currentSession ? ' current' : '');
       item.style.cursor = 'pointer';
+
+      const caret = document.createElement('span');
+      caret.className = 'caret';
+      caret.textContent = isExpanded ? '▾' : '▸';
+
       const name = document.createElement('span');
       name.className = 'name';
-      name.textContent = s.sessionId;
-      name.title = `${s.sessionId} — ${s.publisherId}`;
+      name.textContent = sid;
+      name.title = `${sid} (${(s.maps || []).length} map runs)`;
+
       const meta = document.createElement('span');
       meta.className = 'meta';
       if (isLive(s)) {
@@ -1060,8 +1137,9 @@ function renderSessions(sessions, nowMs) {
         liveTag.textContent = 'live';
         meta.append(liveTag, '·');
       }
-      meta.append(`${compactPts(s.totalPoints)} pts`);
-      item.append(name, meta);
+      meta.append(`${compactPts(s.totalPoints || 0)} pts`);
+      item.append(caret, name, meta);
+
       if (isLive(s)) {
         const finalize = document.createElement('button');
         finalize.className = 'finalize';
@@ -1069,21 +1147,158 @@ function renderSessions(sessions, nowMs) {
         finalize.title = 'mark this session closed (finalize the capture)';
         finalize.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          if (!confirm(`Finalize ${s.sessionId}? It is marked closed; its data is untouched.`)) return;
-          fetch(`/sessions/${encodeURIComponent(s.sessionId)}/finalize`, { method: 'POST' })
+          if (!confirm(`Finalize ${sid}? It is marked closed; its data is untouched.`)) return;
+          fetch(`/sessions/${encodeURIComponent(sid)}/finalize`, { method: 'POST' })
             .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
             .then(() => refreshSessions())
             .catch((err) => alert(`finalize failed: ${err.message}`));
         });
         item.append(finalize);
       }
+
       item.addEventListener('click', () => {
-        if (s.sessionId === currentSession) return;
-        firstData = true; // recenter onto the new session's bounds
-        sessionInput.value = s.sessionId;
-        connect(s.sessionId);
+        // Selecting a session expands it (collapsing any previous session) and
+        // immediately displays its latest successful derivation.
+        if (sid !== currentSession) {
+          expandedSessionId = sid;
+          const targetMap = s.defaultMapRunId || s.default_map_run_id || null;
+          const targetRun = s.defaultRunId || s.default_run_id || null;
+          switchDerivation(sid, targetMap, targetRun);
+        } else {
+          expandedSessionId = isExpanded ? null : sid;
+          renderSessions(lastSessions, Date.now());
+        }
       });
-      return item;
+
+      group.append(item);
+
+      if (isExpanded) {
+        const tree = document.createElement('div');
+        tree.className = 'session-tree';
+
+        if (s.hasArchive || s.has_archive) {
+          const actions = document.createElement('div');
+          actions.className = 'tree-actions';
+          const refineBtn = document.createElement('button');
+          refineBtn.className = 'refine-btn';
+          refineBtn.textContent = '+ Refine 0.10 m';
+          refineBtn.title = 'Run offline RKO-LIO SLAM at 0.10 m voxel size from rig.pbseq';
+          refineBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            refineBtn.disabled = true;
+            refineBtn.textContent = 'Starting…';
+            try {
+              const res = await fetch(`/sessions/${encodeURIComponent(sid)}/maps`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ voxel_size: 0.10, rko_threads: 2 }),
+              });
+              const body = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+              await refreshSessions();
+            } catch (err) {
+              alert(`Refine failed: ${err.message}`);
+              refineBtn.disabled = false;
+              refineBtn.textContent = '+ Refine 0.10 m';
+            }
+          });
+          actions.append(refineBtn);
+          tree.append(actions);
+        }
+
+        const maps = s.maps || [];
+        for (const m of maps) {
+          const mid = m.mapRunId || m.map_run_id || 'default';
+          const mStatus = m.status || 'done';
+          const mapNode = document.createElement('div');
+          const isMapActive = sid === currentSession && mid === currentMapRunId && !activeMaskId;
+          mapNode.className = 'tree-node map-node' + (isMapActive ? ' active' : '');
+          mapNode.title = `map_run_id: ${mid}${m.error ? ` — ${m.error}` : ''}`;
+
+          const lbl = document.createElement('span');
+          lbl.textContent = formatMapLabel(m);
+          const badge = document.createElement('span');
+          badge.className = `badge ${mStatus}`;
+          badge.textContent = mStatus;
+          const mMeta = document.createElement('span');
+          mMeta.className = 'node-meta';
+          mMeta.textContent = `${compactPts(m.totalPoints || 0)}`;
+
+          mapNode.append(lbl, badge, mMeta);
+
+          if (mStatus !== 'running' && maps.length > 1) {
+            const delBtn = document.createElement('button');
+            delBtn.className = 'del-btn';
+            delBtn.textContent = '×';
+            delBtn.title = `Delete map run ${mid}`;
+            delBtn.addEventListener('click', async (ev) => {
+              ev.stopPropagation();
+              if (!confirm(`Delete map run ${mid} and all its stage runs?`)) return;
+              try {
+                const res = await fetch(
+                  `/sessions/${encodeURIComponent(sid)}/maps/${encodeURIComponent(mid)}`,
+                  { method: 'DELETE' },
+                );
+                if (!res.ok) {
+                  const b = await res.json().catch(() => ({}));
+                  throw new Error(b.error || `HTTP ${res.status}`);
+                }
+                await refreshSessions();
+              } catch (err) {
+                alert(`Delete failed: ${err.message}`);
+              }
+            });
+            mapNode.append(delBtn);
+          }
+
+          mapNode.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (mStatus === 'failed') return;
+            switchDerivation(sid, mid, null);
+          });
+          tree.append(mapNode);
+
+          const runs = m.runs || [];
+          for (const r of runs) {
+            const rNode = document.createElement('div');
+            const isMaskRun = Boolean(r.mask_file);
+            const isRunActive =
+              sid === currentSession && mid === currentMapRunId && activeMaskId === r.id;
+            rNode.className = 'tree-node stage-node' + (isRunActive ? ' active' : '');
+            rNode.title = `run_id: ${r.id}${r.parent_run_id ? ` ← ${r.parent_run_id}` : ''}`;
+
+            const rLbl = document.createElement('span');
+            rLbl.textContent = `${r.parent_run_id ? '↳ ' : '· '}${r.stage}`;
+            const rBadge = document.createElement('span');
+            rBadge.className = `badge ${r.status}`;
+            rBadge.textContent = r.status;
+            const rMeta = document.createElement('span');
+            rMeta.className = 'node-meta';
+            if (r.summary && r.summary.kept_voxels != null) {
+              rMeta.textContent = compactPts(r.summary.kept_voxels);
+            } else if (r.summary && r.summary.file) {
+              const a = document.createElement('a');
+              a.href = `/exports/${encodeURIComponent(r.summary.file)}`;
+              a.textContent = 'ply';
+              a.className = 'download';
+              a.addEventListener('click', (ev) => ev.stopPropagation());
+              rMeta.append(a);
+            }
+
+            rNode.append(rLbl, rBadge, rMeta);
+            rNode.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              if (r.status !== 'done' || !isMaskRun) return;
+              switchDerivation(sid, mid, r.id);
+            });
+            tree.append(rNode);
+          }
+        }
+
+        group.append(tree);
+      }
+
+      return group;
     }),
   );
 }
@@ -1250,7 +1465,7 @@ async function loadTimeline() {
   tlBar.classList.add('open');
   tlInfo.textContent = 'loading…';
   try {
-    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trajectory`);
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trajectory${mapQuery()}`);
     if (!res.ok) {
       tlInfo.textContent = `error ${res.status}`;
       return;
@@ -1297,7 +1512,7 @@ async function loadTimeline() {
     trimStartSeq = undefined;
     trimEndSeq = undefined;
     try {
-      const trimRes = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`);
+      const trimRes = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim${mapQuery()}`);
       if (trimRes.ok) {
         const trimData = await trimRes.json();
         trimStartSeq = trimData.min_sequence;
@@ -1357,10 +1572,11 @@ tlApplyTrim.addEventListener('click', async () => {
     return;
   tlInfo.textContent = 'trimming…';
   try {
-    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, {
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim${mapQuery()}`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
+        ...(currentMapRunId ? { map_run_id: currentMapRunId } : {}),
         ...(trimStartSeq !== undefined ? { min_sequence: trimStartSeq } : {}),
         ...(trimEndSeq !== undefined ? { max_sequence: trimEndSeq } : {}),
       }),
@@ -1380,7 +1596,7 @@ tlClearTrim.addEventListener('click', async () => {
   if (!confirm('Clear the trim and rebuild the full session?')) return;
   tlInfo.textContent = 'clearing trim…';
   try {
-    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, { method: 'DELETE' });
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim${mapQuery()}`, { method: 'DELETE' });
     if (!res.ok) {
       tlInfo.textContent = `clear error ${res.status}`;
       return;
@@ -1492,7 +1708,7 @@ async function refreshRail() {
   }
   let runs;
   try {
-    runs = (await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs`)).runs;
+    runs = (await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs${mapQuery()}`)).runs;
   } catch (error) {
     railCards.innerHTML = `<div class="hint">runs unavailable: ${escapeHtml(error.message)}</div>`;
     return;
@@ -1531,7 +1747,7 @@ async function refreshTrimBadge() {
     return;
   }
   try {
-    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`);
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim${mapQuery()}`);
     const data = res.ok ? await res.json() : null;
     sessionTrim =
       data && (data.min_sequence != null || data.max_sequence != null) ? data : null;
@@ -1551,7 +1767,7 @@ trimBadge.addEventListener('click', async () => {
   if (!currentSession || !sessionTrim) return;
   if (!confirm('Clear the trim and rebuild the full session?')) return;
   try {
-    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim`, { method: 'DELETE' });
+    const res = await fetch(`/sessions/${encodeURIComponent(currentSession)}/trim${mapQuery()}`, { method: 'DELETE' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     await refreshTrimBadge();
   } catch (err) {
@@ -1797,8 +2013,11 @@ function wireStageCards() {
         rayCleanOn = false;
         viewDirty = true;
       }
-      void railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs/${runId}`, { method: 'DELETE' })
-        .then(refreshRail)
+      void railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs/${runId}${mapQuery()}`, { method: 'DELETE' })
+        .then(() => {
+          refreshRail();
+          void refreshSessions();
+        })
         .catch((error) => alert(`delete failed: ${error.message}`));
     });
   }
@@ -1815,16 +2034,21 @@ function readStageParams(stageId) {
 
 async function startStageRun(stage, params, parentRunId = null) {
   if (!currentSession) return;
+  if (!currentMapRunId) {
+    alert('Select a finished map run first before starting a pipeline stage.');
+    return;
+  }
   const runBtn = document.getElementById(`${stage}-run`);
   if (runBtn) runBtn.disabled = true;
   try {
-    const body = { stage, params };
+    const body = { map_run_id: currentMapRunId, stage, params };
     if (parentRunId) body.parent_run_id = parentRunId;
     const run = await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
+    void refreshSessions();
     pollRun(run.id);
   } catch (error) {
     alert(`run failed to start: ${error.message}`);
@@ -1896,7 +2120,7 @@ function pollRun(runId) {
   if (railPollTimer) clearTimeout(railPollTimer);
   const tick = async () => {
     try {
-      const run = await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs/${runId}`);
+      const run = await railJSON(`/sessions/${encodeURIComponent(currentSession)}/runs/${runId}${mapQuery()}`);
       if (run.status === 'running') {
         railPollTimer = setTimeout(tick, 1500);
         return;
@@ -1906,6 +2130,7 @@ function pollRun(runId) {
     }
     railPollTimer = null;
     refreshRail();
+    void refreshSessions();
   };
   railPollTimer = setTimeout(tick, 1200);
   refreshRail();

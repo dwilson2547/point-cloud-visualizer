@@ -35,6 +35,7 @@ pub struct PipelineStats {
 /// Identical code path for live JetStream consumption and offline file replay.
 pub struct MapperPipeline {
     capture_id: String,
+    map_run_id: String,
     opts: PipelineOptions,
     a_from_b: ExtrinsicMatrix,
     asm_a: SpinAssembler,
@@ -53,7 +54,7 @@ pub struct MapperPipeline {
 }
 
 impl MapperPipeline {
-    pub fn new(capture_id: String, opts: PipelineOptions) -> Result<Self> {
+    pub fn new(capture_id: String, map_run_id: String, opts: PipelineOptions) -> Result<Self> {
         let cal_a = LaserCalibration::default_vlp16(opts.with_heights);
         let cal_b = LaserCalibration::default_vlp16(opts.with_heights);
         let a_from_b = ExtrinsicMatrix::from_extrinsics(&opts.extrinsics.a_from_b);
@@ -61,6 +62,7 @@ impl MapperPipeline {
 
         Ok(Self {
             capture_id,
+            map_run_id,
             opts,
             a_from_b,
             asm_a: SpinAssembler::new(cal_a, DEFAULT_MINIMUM_POINTS)?,
@@ -305,6 +307,7 @@ impl MapperPipeline {
                 pose_q: res.rotation_xyzw.to_vec(),
                 point_count: n_pts as u32,
                 points_xyzi_f32le: Bytes::from(xyzi),
+                map_run_id: self.map_run_id.clone(),
             });
         }
 

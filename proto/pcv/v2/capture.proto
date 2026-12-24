@@ -62,4 +62,31 @@ message PlacedCloud {
   repeated double pose_q            = 5; // [qx, qy, qz, qw] unit quaternion
   uint32          point_count       = 6;
   bytes           points_xyzi_f32le = 7; // packed 16 B/point (x,y,z,intensity f32 LE)
+  string          map_run_id        = 8; // empty -> "default" for legacy messages
+}
+
+// Per-map-run lifecycle metadata emitted on rig.<capture_id>.map.<map_run_id>.meta
+message MapRunMeta {
+  string capture_id = 1;
+  string map_run_id = 2;
+  oneof event {
+    MapRunStart start = 3;
+    MapRunDone  done  = 4;
+  }
+}
+
+message MapRunStart {
+  uint64 started_at_us = 1;
+  double voxel_size    = 2;
+  uint32 rko_threads   = 3;
+  bool   heights       = 4;
+  bool   keep_body     = 5;
+  string source        = 6; // "live" | "refine"
+}
+
+message MapRunDone {
+  uint64 finished_at_us = 1;
+  uint64 spin_count     = 2;
+  bool   failed         = 3;
+  string error          = 4;
 }

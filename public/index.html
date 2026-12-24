@@ -121,6 +121,27 @@
       .session-item .finalize { margin-left: auto; background: #1b2740; border: 1px solid #2a3550;
         color: #9aa7bd; border-radius: 4px; padding: 1px 6px; font-size: 11px; cursor: pointer; }
       .session-item .finalize:hover { background: #24345a; color: #e6edf7; }
+      .session-group { margin-bottom: 4px; }
+      .session-item .caret { color: #6b7891; font-size: 10px; width: 12px; display: inline-block; }
+      .session-tree { margin: 2px 0 6px 10px; padding-left: 8px; border-left: 1px solid #24304a; }
+      .session-tree .tree-actions { display: flex; gap: 6px; margin: 4px 0 6px; }
+      .session-tree .refine-btn { background: #1d355e; border: 1px solid #3c5f9e; color: #dbe8ff;
+        border-radius: 4px; padding: 2px 8px; font: inherit; font-size: 11px; cursor: pointer; }
+      .session-tree .refine-btn:hover { background: #29497e; }
+      .session-tree .refine-btn:disabled { opacity: 0.5; cursor: default; }
+      .tree-node { display: flex; align-items: center; gap: 6px; padding: 3px 6px; margin: 2px 0;
+        border-radius: 4px; font-size: 11px; color: #b7c4d9; cursor: pointer; }
+      .tree-node:hover { background: rgba(74, 109, 179, 0.18); }
+      .tree-node.active { background: rgba(74, 109, 179, 0.34); color: #fff; outline: 1px solid #4a6db3; }
+      .tree-node.stage-node { margin-left: 14px; font-size: 11px; color: #95a6c2; }
+      .tree-node .badge { font-size: 10px; padding: 0 5px; border-radius: 3px; border: 1px solid #2a3550; }
+      .tree-node .badge.done { color: #57c77a; border-color: #2c5a3c; }
+      .tree-node .badge.running { color: #e8c468; border-color: #6b5a2c; }
+      .tree-node .badge.failed { color: #d4564b; border-color: #6b3430; }
+      .tree-node .node-meta { margin-left: auto; color: #6b7891; font-size: 10px; }
+      .tree-node .del-btn { background: none; border: none; color: #6b7891; cursor: pointer;
+        padding: 0 3px; font-size: 12px; line-height: 1; }
+      .tree-node .del-btn:hover { color: #d4564b; }
       .stage-card a.download { color: #8fb7ff; }
       .stage-card .corrections-file { font-size: 11px; }
     </style>

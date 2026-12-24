@@ -6,8 +6,9 @@
 //! inherits the parent's `.pcvm` voxel mask, and outputs a cumulative `.pcvm` mask applied
 //! at serve time — enabling arbitrary per-recording chains without duplicating chunk files.
 
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -23,10 +24,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use pcv_proto::v2::PlacedCloud;
-use pcv_proto::NATS_STREAM_PLACED;
+use pcv_proto::{placed_subject, read_length_delimited, NATS_STREAM_PLACED};
 use pcv_voxelstore::{
-    apply_floater_cleanup, apply_ray_threshold, export_ply, RayCounts, RayTracer, VoxelMask,
-    VoxelStore,
+    apply_floater_cleanup, apply_ray_threshold, export_ply, MapKey, RayCounts, RayTracer,
+    VoxelMask, VoxelStore,
 };
 
 use crate::ws::{ViewerHandle, ViewerOut};
@@ -126,10 +127,16 @@ pub fn registered_stages() -> Vec<StageSpec> {
     ]
 }
 
+fn default_map_run_id() -> String {
+    "default".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
     pub session_id: String,
+    #[serde(default = "default_map_run_id")]
+    pub map_run_id: String,
     pub stage: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
@@ -156,6 +163,8 @@ pub struct ChainStep {
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartRunRequest {
     #[serde(default)]
+    pub map_run_id: Option<String>,
+    #[serde(default)]
     pub stage: Option<String>,
     #[serde(default)]
     pub params: HashMap<String, f64>,
@@ -168,7 +177,7 @@ pub struct StartRunRequest {
 pub struct PipelineManager {
     pub data_dir: PathBuf,
     pub nats_url: String,
-    pub runs: RwLock<HashMap<String, Vec<RunRecord>>>,
+    pub runs: RwLock<HashMap<MapKey, Vec<RunRecord>>>,
 }
 
 impl PipelineManager {
@@ -184,16 +193,27 @@ impl PipelineManager {
         self.data_dir.join("exports")
     }
 
-    fn runs_dir(&self, session_id: &str) -> PathBuf {
-        self.data_dir.join(session_id).join("runs")
+    pub fn map_dir(&self, session_id: &str, map_run_id: &str) -> PathBuf {
+        self.data_dir
+            .join(session_id)
+            .join("maps")
+            .join(map_run_id)
     }
 
-    fn masks_dir(&self, session_id: &str) -> PathBuf {
-        self.data_dir.join(session_id).join("masks")
+    fn runs_dir(&self, session_id: &str, map_run_id: &str) -> PathBuf {
+        self.map_dir(session_id, map_run_id).join("runs")
     }
 
-    fn ray_counts_path(&self, session_id: &str) -> PathBuf {
-        self.data_dir.join(session_id).join("ray_counts.pcvr")
+    fn masks_dir(&self, session_id: &str, map_run_id: &str) -> PathBuf {
+        self.map_dir(session_id, map_run_id).join("masks")
+    }
+
+    fn ray_counts_path(&self, session_id: &str, map_run_id: &str) -> PathBuf {
+        self.map_dir(session_id, map_run_id).join("ray_counts.pcvr")
+    }
+
+    pub fn placed_pbseq_path(&self, session_id: &str, map_run_id: &str) -> PathBuf {
+        self.map_dir(session_id, map_run_id).join("placed.pbseq")
     }
 
     /// Reload all persisted run records and `.pcvm` masks from disk into `VoxelStore`.
@@ -201,7 +221,7 @@ impl PipelineManager {
         let Ok(entries) = fs::read_dir(&self.data_dir) else {
             return;
         };
-        let mut all_runs: HashMap<String, Vec<RunRecord>> = HashMap::new();
+        let mut all_runs: HashMap<MapKey, Vec<RunRecord>> = HashMap::new();
         for entry in entries.flatten() {
             if !entry.path().is_dir() {
                 continue;
@@ -210,71 +230,91 @@ impl PipelineManager {
             if session_id == "exports" {
                 continue;
             }
-            let rdir = self.runs_dir(&session_id);
-            let Ok(rentries) = fs::read_dir(&rdir) else {
+            let maps_dir = entry.path().join("maps");
+            let Ok(mentries) = fs::read_dir(&maps_dir) else {
                 continue;
             };
-            let mut sruns = Vec::new();
-            for re in rentries.flatten() {
-                if re.path().extension().and_then(|e| e.to_str()) != Some("json") {
+            for me in mentries.flatten() {
+                if !me.path().is_dir() {
                     continue;
                 }
-                if let Ok(txt) = fs::read_to_string(re.path()) {
-                    if let Ok(mut rec) = serde_json::from_str::<RunRecord>(&txt) {
-                        if rec.status == "running" {
-                            rec.status = "failed".into();
-                            rec.error = Some("interrupted by server restart".into());
-                        }
-                        if rec.status == "done" {
-                            if let Some(mf) = &rec.mask_file {
-                                let mpath = self.data_dir.join(&session_id).join(mf);
-                                if let Ok(mask) = VoxelMask::load(&mpath) {
-                                    if let Some(sess) = store.sessions.get_mut(&session_id) {
-                                        sess.masks.insert(rec.id.clone(), mask);
+                let map_run_id = me.file_name().to_string_lossy().to_string();
+                let rdir = self.runs_dir(&session_id, &map_run_id);
+                let Ok(rentries) = fs::read_dir(&rdir) else {
+                    continue;
+                };
+                let mut sruns = Vec::new();
+                for re in rentries.flatten() {
+                    if re.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    if let Ok(txt) = fs::read_to_string(re.path()) {
+                        if let Ok(mut rec) = serde_json::from_str::<RunRecord>(&txt) {
+                            rec.map_run_id = map_run_id.clone();
+                            if rec.status == "running" {
+                                rec.status = "failed".into();
+                                rec.error = Some("interrupted by server restart".into());
+                            }
+                            if rec.status == "done" {
+                                if let Some(mf) = &rec.mask_file {
+                                    let mpath = self.map_dir(&session_id, &map_run_id).join(mf);
+                                    if let Ok(mask) = VoxelMask::load(&mpath) {
+                                        if let Some(sess) =
+                                            store.get_map_mut(&session_id, &map_run_id)
+                                        {
+                                            sess.masks.insert(rec.id.clone(), mask);
+                                        }
                                     }
                                 }
                             }
+                            sruns.push(rec);
                         }
-                        sruns.push(rec);
                     }
                 }
-            }
-            sruns.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-            // Default mask = latest completed mask run.
-            if let Some(sess) = store.sessions.get_mut(&session_id) {
-                sess.default_mask_id = sruns
-                    .iter()
-                    .find(|r| r.status == "done" && r.mask_file.is_some())
-                    .map(|r| r.id.clone());
-            }
-            if !sruns.is_empty() {
-                all_runs.insert(session_id, sruns);
+                sruns.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+                // Default mask = latest completed mask run on this map.
+                if let Some(sess) = store.get_map_mut(&session_id, &map_run_id) {
+                    sess.default_mask_id = sruns
+                        .iter()
+                        .find(|r| r.status == "done" && r.mask_file.is_some())
+                        .map(|r| r.id.clone());
+                }
+                if !sruns.is_empty() {
+                    all_runs.insert(MapKey::new(session_id.clone(), map_run_id), sruns);
+                }
             }
         }
         *self.runs.write().unwrap() = all_runs;
     }
 
-    pub fn list_runs(&self, session_id: &str) -> Vec<RunRecord> {
+    pub fn list_runs(&self, session_id: &str, map_run_id: &str) -> Vec<RunRecord> {
         self.runs
             .read()
             .unwrap()
-            .get(session_id)
+            .get(&MapKey::new(session_id, map_run_id))
             .cloned()
             .unwrap_or_default()
     }
 
-    pub fn get_run(&self, session_id: &str, run_id: &str) -> Option<RunRecord> {
+    pub fn get_run(&self, session_id: &str, map_run_id: &str, run_id: &str) -> Option<RunRecord> {
         self.runs
             .read()
             .unwrap()
-            .get(session_id)?
+            .get(&MapKey::new(session_id, map_run_id))?
             .iter()
             .find(|r| r.id == run_id)
             .cloned()
     }
 
+    pub fn delete_map_runs(&self, session_id: &str, map_run_id: &str) {
+        self.runs
+            .write()
+            .unwrap()
+            .remove(&MapKey::new(session_id, map_run_id));
+    }
+
     fn save_run(&self, rec: &RunRecord) {
-        let dir = self.runs_dir(&rec.session_id);
+        let dir = self.runs_dir(&rec.session_id, &rec.map_run_id);
         let _ = fs::create_dir_all(&dir);
         let path = dir.join(format!("{}.json", rec.id));
         if let Ok(json) = serde_json::to_string_pretty(rec) {
@@ -284,7 +324,9 @@ impl PipelineManager {
             }
         }
         let mut map = self.runs.write().unwrap();
-        let list = map.entry(rec.session_id.clone()).or_default();
+        let list = map
+            .entry(MapKey::new(rec.session_id.clone(), rec.map_run_id.clone()))
+            .or_default();
         if let Some(existing) = list.iter_mut().find(|r| r.id == rec.id) {
             *existing = rec.clone();
         } else {
@@ -292,11 +334,18 @@ impl PipelineManager {
         }
     }
 
-    pub fn delete_run(&self, session_id: &str, run_id: &str, store: &Arc<RwLock<VoxelStore>>) -> bool {
+    pub fn delete_run(
+        &self,
+        session_id: &str,
+        map_run_id: &str,
+        run_id: &str,
+        store: &Arc<RwLock<VoxelStore>>,
+    ) -> bool {
+        let key = MapKey::new(session_id, map_run_id);
         let mut removed = None;
         {
             let mut map = self.runs.write().unwrap();
-            if let Some(list) = map.get_mut(session_id) {
+            if let Some(list) = map.get_mut(&key) {
                 if let Some(pos) = list.iter().position(|r| r.id == run_id) {
                     removed = Some(list.remove(pos));
                 }
@@ -305,9 +354,12 @@ impl PipelineManager {
         let Some(rec) = removed else {
             return false;
         };
-        let _ = fs::remove_file(self.runs_dir(session_id).join(format!("{run_id}.json")));
+        let _ = fs::remove_file(
+            self.runs_dir(session_id, map_run_id)
+                .join(format!("{run_id}.json")),
+        );
         if let Some(mf) = &rec.mask_file {
-            let _ = fs::remove_file(self.data_dir.join(session_id).join(mf));
+            let _ = fs::remove_file(self.map_dir(session_id, map_run_id).join(mf));
         }
         if let Some(file) = rec
             .summary
@@ -318,11 +370,11 @@ impl PipelineManager {
             let _ = fs::remove_file(self.exports_dir().join(file));
         }
         if let Ok(mut st) = store.write() {
-            if let Some(sess) = st.sessions.get_mut(session_id) {
+            if let Some(sess) = st.get_map_mut(session_id, map_run_id) {
                 sess.masks.remove(run_id);
                 if sess.default_mask_id.as_deref() == Some(run_id) {
                     sess.default_mask_id = self
-                        .list_runs(session_id)
+                        .list_runs(session_id, map_run_id)
                         .into_iter()
                         .find(|r| r.status == "done" && r.mask_file.is_some())
                         .map(|r| r.id);
@@ -333,7 +385,9 @@ impl PipelineManager {
     }
 
     /// Start a single stage run or a multi-stage chain asynchronously.
-    /// Returns the first created `RunRecord` (or all records for a chain).
+    /// Per confirmed rule: `map_run_id` MUST be explicitly provided (never defaults),
+    /// the map run must be `"done"`, and any `parent_run_id` must exist on the same
+    /// map run and be `"done"`.
     pub fn start_runs(
         self: &Arc<Self>,
         session_id: String,
@@ -341,10 +395,41 @@ impl PipelineManager {
         store: Arc<RwLock<VoxelStore>>,
         viewers: Arc<RwLock<HashMap<u64, ViewerHandle>>>,
     ) -> Result<Vec<RunRecord>> {
+        let map_run_id = req
+            .map_run_id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("map_run_id is required when starting a derivation"))?;
+
+        let parent_run_id = req.parent_run_id.filter(|s| !s.is_empty());
+
         {
             let st = store.read().unwrap();
-            if !st.sessions.contains_key(&session_id) {
-                bail!("session not found: {session_id}");
+            let sess = st
+                .get_map(&session_id, &map_run_id)
+                .ok_or_else(|| anyhow::anyhow!("map run not found: {session_id}/{map_run_id}"))?;
+            if sess.summary.status != "done" {
+                bail!(
+                    "cannot run stage on map run '{map_run_id}' while status is '{}'",
+                    sess.summary.status
+                );
+            }
+            if let Some(ref pid) = parent_run_id {
+                let parent_rec = self
+                    .get_run(&session_id, &map_run_id, pid)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "parent_run_id '{pid}' not found on map run '{map_run_id}'"
+                        )
+                    })?;
+                if parent_rec.status != "done" {
+                    bail!(
+                        "parent_run_id '{pid}' is not done (status='{}')",
+                        parent_rec.status
+                    );
+                }
+                if !sess.masks.contains_key(pid) {
+                    bail!("parent_run_id '{pid}' does not have a loaded voxel mask on '{map_run_id}'");
+                }
             }
         }
 
@@ -372,12 +457,13 @@ impl PipelineManager {
         // Pre-allocate run IDs and parent links so the caller gets the full chain immediately.
         let now_ms = Utc::now().timestamp_millis();
         let mut records = Vec::with_capacity(steps.len());
-        let mut prev_parent = req.parent_run_id.filter(|s| !s.is_empty());
+        let mut prev_parent = parent_run_id;
         for (idx, step) in steps.iter().enumerate() {
             let id = format!("{}-{}-{}", step.stage, now_ms, idx);
             let rec = RunRecord {
                 id: id.clone(),
                 session_id: session_id.clone(),
+                map_run_id: map_run_id.clone(),
                 stage: step.stage.clone(),
                 parent_run_id: prev_parent.clone(),
                 params: step.params.clone(),
@@ -407,6 +493,7 @@ impl PipelineManager {
                     mgr.save_run(&rec);
                     continue;
                 }
+                rec.started_at = Utc::now();
                 let t0 = Instant::now();
                 let res = mgr.execute_one(&rec, &store).await;
                 rec.duration_ms = Some(t0.elapsed().as_millis() as u64);
@@ -416,9 +503,10 @@ impl PipelineManager {
                         rec.summary = Some(summary);
                         rec.mask_file = mask_file;
                         mgr.save_run(&rec);
-                        broadcast_rebuilt(&viewers, &rec.session_id, &rec.id);
+                        broadcast_rebuilt(&viewers, &rec.session_id, &rec.map_run_id, &rec.id);
                         tracing::info!(
                             session_id = %rec.session_id,
+                            map_run_id = %rec.map_run_id,
                             run_id = %rec.id,
                             stage = %rec.stage,
                             duration_ms = rec.duration_ms.unwrap_or(0),
@@ -432,6 +520,7 @@ impl PipelineManager {
                         failed_upstream = true;
                         tracing::error!(
                             session_id = %rec.session_id,
+                            map_run_id = %rec.map_run_id,
                             run_id = %rec.id,
                             stage = %rec.stage,
                             error = %e,
@@ -477,38 +566,49 @@ impl PipelineManager {
             .unwrap_or(4.0)
             .max(1.0) as usize;
 
-        let pcvr_path = self.ray_counts_path(&rec.session_id);
+        let pcvr_path = self.ray_counts_path(&rec.session_id, &rec.map_run_id);
         let ray_counts = if pcvr_path.exists() {
             let p = pcvr_path.clone();
             tokio::task::spawn_blocking(move || RayCounts::load(&p))
                 .await
                 .context("join ray count load")??
         } else {
-            self.compute_and_cache_ray_counts(&rec.session_id, ray_stride, store, &pcvr_path)
-                .await?
+            self.compute_and_cache_ray_counts(
+                &rec.session_id,
+                &rec.map_run_id,
+                ray_stride,
+                store,
+                &pcvr_path,
+            )
+            .await?
         };
 
         let store_bg = Arc::clone(store);
         let sid = rec.session_id.clone();
+        let mid = rec.map_run_id.clone();
         let parent_id = rec.parent_run_id.clone();
         let run_id = rec.id.clone();
         let mask_rel = format!("masks/{run_id}.pcvm");
-        let mask_path = self.masks_dir(&sid).join(format!("{run_id}.pcvm"));
+        let mask_path = self.masks_dir(&sid, &mid).join(format!("{run_id}.pcvm"));
 
         let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
             let (mask, summary) = {
                 let st = store_bg.read().unwrap();
                 let sess = st
-                    .sessions
-                    .get(&sid)
-                    .ok_or_else(|| anyhow::anyhow!("session disappeared: {sid}"))?;
-                let parent_mask = parent_id.as_deref().and_then(|pid| sess.masks.get(pid));
+                    .get_map(&sid, &mid)
+                    .ok_or_else(|| anyhow::anyhow!("map run disappeared: {sid}/{mid}"))?;
+                let parent_mask = match parent_id.as_deref() {
+                    Some(pid) => Some(sess.masks.get(pid).ok_or_else(|| {
+                        anyhow::anyhow!("parent mask '{pid}' missing on {sid}/{mid}")
+                    })?),
+                    None => None,
+                };
                 apply_ray_threshold(sess, &ray_counts, parent_mask, min_hits, max_pass_ratio)
             };
             mask.save_atomic(&mask_path)?;
             {
                 let mut st = store_bg.write().unwrap();
-                if let Some(sess) = st.sessions.get_mut(&sid) {
+                if let Some(sess) = st.get_map_mut(&sid, &mid) {
                     sess.masks.insert(run_id.clone(), mask);
                     sess.default_mask_id = Some(run_id);
                 }
@@ -524,92 +624,164 @@ impl PipelineManager {
     async fn compute_and_cache_ray_counts(
         &self,
         session_id: &str,
+        map_run_id: &str,
         stride: usize,
         store: &Arc<RwLock<VoxelStore>>,
         pcvr_path: &Path,
     ) -> Result<RayCounts> {
-        let tracer = Arc::new({
+        let (tracer, expected_scans) = {
             let st = store.read().unwrap();
             let sess = st
-                .sessions
-                .get(session_id)
-                .ok_or_else(|| anyhow::anyhow!("session not found: {session_id}"))?;
-            RayTracer::from_session(sess, st.chunk_size_m, st.ladder.fuse_voxel_m)
-        });
-
-        let client = async_nats::connect(&self.nats_url)
-            .await
-            .context("connect to NATS for RIG_PLACED ray tracing")?;
-        let js = jetstream::new(client);
-        let stream = js
-            .get_stream(NATS_STREAM_PLACED)
-            .await
-            .context("RIG_PLACED stream not found (and no cached ray_counts.pcvr on disk)")?;
-
-        let subject = format!("rig.{session_id}.placed");
-        let consumer = stream
-            .create_consumer(PullConfig {
-                deliver_policy: DeliverPolicy::All,
-                ack_policy: AckPolicy::None,
-                filter_subject: subject.clone(),
-                ..Default::default()
-            })
-            .await
-            .with_context(|| format!("create ephemeral consumer on {subject}"))?;
+                .get_map(session_id, map_run_id)
+                .ok_or_else(|| anyhow::anyhow!("map run not found: {session_id}/{map_run_id}"))?;
+            let exp = sess.summary.expected_spins.unwrap_or(sess.summary.point_batches);
+            (
+                Arc::new(RayTracer::from_session(
+                    sess,
+                    st.chunk_size_m,
+                    st.ladder.fuse_voxel_m,
+                )),
+                exp,
+            )
+        };
 
         let n_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(1, 8);
-        let mut total_msgs = 0u64;
-        loop {
-            let mut batch = consumer
-                .fetch()
-                .max_messages(128)
-                .expires(Duration::from_millis(600))
-                .messages()
-                .await?;
-            let mut got = 0usize;
-            let mut clouds: Vec<PlacedCloud> = Vec::with_capacity(128);
-            while let Some(msg_res) = batch.next().await {
-                let msg = msg_res.map_err(|e| anyhow::anyhow!("NATS fetch error: {e}"))?;
-                if let Ok(cloud) = PlacedCloud::decode(msg.payload.as_ref()) {
-                    clouds.push(cloud);
-                }
-                got += 1;
-            }
-            if got == 0 {
-                break;
-            }
-            total_msgs += got as u64;
+
+        let pbseq_path = self.placed_pbseq_path(session_id, map_run_id);
+        let traced_scans: u64 = if pbseq_path.exists() {
             let tr = Arc::clone(&tracer);
-            tokio::task::spawn_blocking(move || {
-                let chunk_len = (clouds.len() + n_threads - 1) / n_threads;
-                std::thread::scope(|s| {
-                    for slice in clouds.chunks(chunk_len.max(1)) {
-                        let tr_ref = &tr;
-                        s.spawn(move || {
-                            for c in slice {
-                                if c.pose_t.len() >= 3 && c.pose_q.len() >= 4 {
-                                    tr_ref.trace_spin(
-                                        [c.pose_t[0], c.pose_t[1], c.pose_t[2]],
-                                        [c.pose_q[0], c.pose_q[1], c.pose_q[2], c.pose_q[3]],
-                                        &c.points_xyzi_f32le,
-                                        stride,
-                                    );
-                                }
-                            }
-                        });
+            tokio::task::spawn_blocking(move || -> Result<u64> {
+                let f = File::open(&pbseq_path)
+                    .with_context(|| format!("open {}", pbseq_path.display()))?;
+                let mut r = BufReader::with_capacity(1024 * 1024, f);
+                let mut seen: HashSet<u64> = HashSet::new();
+                let mut batch: Vec<PlacedCloud> = Vec::with_capacity(128);
+                let flush_batch = |clouds: &mut Vec<PlacedCloud>, tr: &Arc<RayTracer>| {
+                    if clouds.is_empty() {
+                        return;
                     }
-                });
+                    let chunk_len = (clouds.len() + n_threads - 1) / n_threads;
+                    std::thread::scope(|s| {
+                        for slice in clouds.chunks(chunk_len.max(1)) {
+                            let tr_ref = tr;
+                            s.spawn(move || {
+                                for c in slice {
+                                    if c.pose_t.len() >= 3 && c.pose_q.len() >= 4 {
+                                        tr_ref.trace_spin(
+                                            [c.pose_t[0], c.pose_t[1], c.pose_t[2]],
+                                            [c.pose_q[0], c.pose_q[1], c.pose_q[2], c.pose_q[3]],
+                                            &c.points_xyzi_f32le,
+                                            stride,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    clouds.clear();
+                };
+                while let Some(cloud) = read_length_delimited::<PlacedCloud, _>(&mut r)? {
+                    if seen.insert(cloud.spin_seq) {
+                        batch.push(cloud);
+                        if batch.len() >= 128 {
+                            flush_batch(&mut batch, &tr);
+                        }
+                    }
+                }
+                flush_batch(&mut batch, &tr);
+                Ok(seen.len() as u64)
             })
             .await
-            .context("join ray trace batch")?;
-        }
+            .context("join pbseq ray trace")??
+        } else {
+            // Fallback for migrated legacy maps without placed.pbseq on disk.
+            let client = async_nats::connect(&self.nats_url)
+                .await
+                .context("connect to NATS for RIG_PLACED ray tracing")?;
+            let js = jetstream::new(client);
+            let stream = js
+                .get_stream(NATS_STREAM_PLACED)
+                .await
+                .context("RIG_PLACED stream not found (and no cached ray_counts.pcvr or placed.pbseq on disk)")?;
 
-        if total_msgs == 0 {
+            let subject = if map_run_id == "default" {
+                format!("rig.{session_id}.placed")
+            } else {
+                placed_subject(session_id, map_run_id)
+            };
+            let consumer = stream
+                .create_consumer(PullConfig {
+                    deliver_policy: DeliverPolicy::All,
+                    ack_policy: AckPolicy::None,
+                    filter_subject: subject.clone(),
+                    ..Default::default()
+                })
+                .await
+                .with_context(|| format!("create ephemeral consumer on {subject}"))?;
+
+            let mut seen_spins: HashSet<u64> = HashSet::new();
+            loop {
+                let mut batch = consumer
+                    .fetch()
+                    .max_messages(128)
+                    .expires(Duration::from_millis(600))
+                    .messages()
+                    .await?;
+                let mut got = 0usize;
+                let mut clouds: Vec<PlacedCloud> = Vec::with_capacity(128);
+                while let Some(msg_res) = batch.next().await {
+                    let msg = msg_res.map_err(|e| anyhow::anyhow!("NATS fetch error: {e}"))?;
+                    if let Ok(cloud) = PlacedCloud::decode(msg.payload.as_ref()) {
+                        if seen_spins.insert(cloud.spin_seq) {
+                            clouds.push(cloud);
+                        }
+                    }
+                    got += 1;
+                }
+                if got == 0 {
+                    break;
+                }
+                if clouds.is_empty() {
+                    continue;
+                }
+                let tr = Arc::clone(&tracer);
+                tokio::task::spawn_blocking(move || {
+                    let chunk_len = (clouds.len() + n_threads - 1) / n_threads;
+                    std::thread::scope(|s| {
+                        for slice in clouds.chunks(chunk_len.max(1)) {
+                            let tr_ref = &tr;
+                            s.spawn(move || {
+                                for c in slice {
+                                    if c.pose_t.len() >= 3 && c.pose_q.len() >= 4 {
+                                        tr_ref.trace_spin(
+                                            [c.pose_t[0], c.pose_t[1], c.pose_t[2]],
+                                            [c.pose_q[0], c.pose_q[1], c.pose_q[2], c.pose_q[3]],
+                                            &c.points_xyzi_f32le,
+                                            stride,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+                })
+                .await
+                .context("join ray trace batch")?;
+            }
+            seen_spins.len() as u64
+        };
+
+        if traced_scans == 0 {
             bail!(
-                "no PlacedCloud spins found in RIG_PLACED for '{session_id}' and no cached ray_counts.pcvr exists"
+                "no PlacedCloud spins found for '{session_id}/{map_run_id}' and no cached ray_counts.pcvr exists"
+            );
+        }
+        if expected_scans > 0 && traced_scans != expected_scans {
+            bail!(
+                "ray-clean scan count mismatch for '{session_id}/{map_run_id}': traced {traced_scans} spins, expected {expected_scans} (refusing partial ray counts)"
             );
         }
 
@@ -647,19 +819,24 @@ impl PipelineManager {
 
         let store_bg = Arc::clone(store);
         let sid = rec.session_id.clone();
+        let mid = rec.map_run_id.clone();
         let parent_id = rec.parent_run_id.clone();
         let run_id = rec.id.clone();
         let mask_rel = format!("masks/{run_id}.pcvm");
-        let mask_path = self.masks_dir(&sid).join(format!("{run_id}.pcvm"));
+        let mask_path = self.masks_dir(&sid, &mid).join(format!("{run_id}.pcvm"));
 
         let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
             let (mask, summary) = {
                 let st = store_bg.read().unwrap();
                 let sess = st
-                    .sessions
-                    .get(&sid)
-                    .ok_or_else(|| anyhow::anyhow!("session disappeared: {sid}"))?;
-                let parent_mask = parent_id.as_deref().and_then(|pid| sess.masks.get(pid));
+                    .get_map(&sid, &mid)
+                    .ok_or_else(|| anyhow::anyhow!("map run disappeared: {sid}/{mid}"))?;
+                let parent_mask = match parent_id.as_deref() {
+                    Some(pid) => Some(sess.masks.get(pid).ok_or_else(|| {
+                        anyhow::anyhow!("parent mask '{pid}' missing on {sid}/{mid}")
+                    })?),
+                    None => None,
+                };
                 apply_floater_cleanup(
                     sess,
                     st.chunk_size_m,
@@ -672,7 +849,7 @@ impl PipelineManager {
             mask.save_atomic(&mask_path)?;
             {
                 let mut st = store_bg.write().unwrap();
-                if let Some(sess) = st.sessions.get_mut(&sid) {
+                if let Some(sess) = st.get_map_mut(&sid, &mid) {
                     sess.masks.insert(run_id.clone(), mask);
                     sess.default_mask_id = Some(run_id);
                 }
@@ -692,17 +869,22 @@ impl PipelineManager {
     ) -> Result<(Value, Option<String>)> {
         let store_bg = Arc::clone(store);
         let sid = rec.session_id.clone();
+        let mid = rec.map_run_id.clone();
         let parent_id = rec.parent_run_id.clone();
-        let file_name = format!("{}-{}.ply", sid, rec.id);
+        let file_name = format!("{}-{}-{}.ply", sid, mid, rec.id);
         let out_path = self.exports_dir().join(&file_name);
 
         let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
             let st = store_bg.read().unwrap();
             let sess = st
-                .sessions
-                .get(&sid)
-                .ok_or_else(|| anyhow::anyhow!("session disappeared: {sid}"))?;
-            let mask = parent_id.as_deref().and_then(|pid| sess.masks.get(pid));
+                .get_map(&sid, &mid)
+                .ok_or_else(|| anyhow::anyhow!("map run disappeared: {sid}/{mid}"))?;
+            let mask = match parent_id.as_deref() {
+                Some(pid) => Some(sess.masks.get(pid).ok_or_else(|| {
+                    anyhow::anyhow!("parent mask '{pid}' missing on {sid}/{mid}")
+                })?),
+                None => None,
+            };
             let summary = export_ply(sess, mask, &out_path, file_name)?;
             Ok(serde_json::to_value(summary)?)
         })
@@ -716,20 +898,97 @@ impl PipelineManager {
 fn broadcast_rebuilt(
     viewers: &Arc<RwLock<HashMap<u64, ViewerHandle>>>,
     session_id: &str,
+    map_run_id: &str,
     run_id: &str,
 ) {
     let payload = serde_json::json!({
         "type": "session_rebuilt",
         "session_id": session_id,
+        "map_run_id": map_run_id,
         "run_id": run_id,
     })
     .to_string();
     if let Ok(mut map) = viewers.write() {
         for vh in map.values_mut() {
-            if vh.session_id == session_id {
+            if vh.session_id == session_id && vh.map_run_id == map_run_id {
                 vh.held.clear();
                 vh.try_send(ViewerOut::Text(payload.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcv_voxelstore::{DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS};
+
+    #[test]
+    fn start_runs_requires_explicit_done_map_and_valid_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pm = Arc::new(PipelineManager::new(
+            dir.path().to_path_buf(),
+            "nats://127.0.0.1:4222".into(),
+        ));
+        let mut store =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        store.on_map_run_start("s1", "live", Some(0.25), Some(1), None, None, Some("live".into()));
+        store.on_map_run_start("s1", "map-2", Some(0.10), Some(2), None, None, Some("refine".into()));
+        store.on_map_run_done("s1", "map-2", 0, false, None);
+
+        let store = Arc::new(RwLock::new(store));
+        let viewers: Arc<RwLock<HashMap<u64, ViewerHandle>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+
+        // 1. Missing map_run_id must be rejected.
+        let err = pm
+            .start_runs(
+                "s1".into(),
+                StartRunRequest {
+                    map_run_id: None,
+                    stage: Some("floater".into()),
+                    params: HashMap::new(),
+                    parent_run_id: None,
+                    chain: None,
+                },
+                store.clone(),
+                viewers.clone(),
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("map_run_id is required"));
+
+        // 2. Running map must be rejected.
+        let err = pm
+            .start_runs(
+                "s1".into(),
+                StartRunRequest {
+                    map_run_id: Some("live".into()),
+                    stage: Some("floater".into()),
+                    params: HashMap::new(),
+                    parent_run_id: None,
+                    chain: None,
+                },
+                store.clone(),
+                viewers.clone(),
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("while status is 'running'"));
+
+        // 3. Unknown parent_run_id on a done map must be rejected.
+        let err = pm
+            .start_runs(
+                "s1".into(),
+                StartRunRequest {
+                    map_run_id: Some("map-2".into()),
+                    stage: Some("floater".into()),
+                    params: HashMap::new(),
+                    parent_run_id: Some("nonexistent".into()),
+                    chain: None,
+                },
+                store.clone(),
+                viewers.clone(),
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not found on map run"));
     }
 }

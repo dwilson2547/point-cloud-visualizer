@@ -1,6 +1,6 @@
 # Derivation DAG Design: Captures, Map Runs, and Composable Stages
 
-**Status:** Proposed design (2026-12-24)  
+**Status:** Active design — Slice A in progress (2026-12-24)  
 **Scope:** `pcv-proto`, `pcv-mapper`, `pcv-voxelstore`, `pcv-scene-server`, `public/viewer.js`  
 **Resolves:** Finding 1 in `docs/claude_review_2.md` (0.25 m vs 0.10 m map collision) and establishes the stage contract for future segmentation/reconstruction pipelines.
 
@@ -10,7 +10,7 @@
 
 Today a **capture** and a **map** are 1:1 in `pcv-scene-server` (`/home/daniel/pcv-scene-v2/<session_id>/chunks/`):
 
-- Running `pcv-mapper` live at `0.10 m` on the 5070 J5005 runs at ~1.04× real time (verified on replay; slightly behind real time with no margin), whereas `0.25 m` keeps up comfortably for live preview.
+- Running `pcv-mapper` live at `0.10 m` on `5070n1` (Intel Celeron J4105, 4 cores) runs at ~1.04× real time on replay (161.09 s wall time for a 155 s walk; slightly behind real time with no margin), whereas `0.25 m` keeps up comfortably for live preview. **Known limitation of `0.25 m`:** `0.25 m` drifts (`0.20–0.23 m` return error vs `~0.01 m` at `0.10 m` with 2 threads; see `docs/notes/rko-lio-voxel-size-0-25m-drifts-while-0-10m-with-2-threads-h.md`). Live `0.25 m` is accepted purely as a real-time preview; geometry to trust comes from an offline `0.10 m` refine pass.
 - Re-mapping an existing capture at `0.10 m` currently fails for two reasons:
   1. `placed_msg_id` (`{capture_id}:placed:{spin_seq}` in `crates/pcv-proto/src/lib.rs:32`) collides with the broker's 600 s dedup window.
   2. `VoxelStore` keys chunks only by `session_id`, so a second map of the same walk cannot coexist with or replace the first without wiping the session.
@@ -201,11 +201,21 @@ and let the viewer flip derivations on and off without asking the server for any
   measured speed-up. Measure it before building this.
 - Whether the coarse-level difference is visible enough to matter.
 
-**Questions for Gemini.**
+**Resolution (decided 2026-12-24, measured on `5070n1`):**
 
-1. Is the coarse-level approximation acceptable, or should coarse levels keep server-side masking while only the finest
-   level is filtered in the viewer?
-2. Bits inside the point format (`q8_chunk_v4`), or a separate per-chunk attribute message that can be sent alone when a
-   run completes?
-3. One channel for both masks and labels, or two?
-4. Does this belong in slice B, or should slice A's wire format already leave room for it?
+- **Measured server-side mask toggle latency** on `walk-2026-12-20-221715` (325 chunks, 611,184 raw pts / 6.41 MiB → 379,875 floater-cleaned pts / 3.99 MiB):
+  - `raw → floater`: **92.1 ms** (38% point reduction)
+  - `floater → clean`: **109.0 ms**
+  - `clean → raw`: **135.6 ms**
+- **Decision:** Keep **`mask` filtering server-side** (unchanged in Slice A) and use **GPU attributes for `labels`** in Slice B:
+  1. Server-side masking protects the viewer's render point budget — dropping 38% of transient/floater points before streaming lets the LOD ladder spend that budget on higher-density real geometry up close, and keeps coarse LOD centroids uncorrupted by removed points.
+  2. ~92–136 ms for a discrete click is already snappy, unlike timeline scrubbing which needs 60 Hz continuous response.
+  3. In Slice B, `labels` (floor/wall/ceiling, clusters) will be delivered via a separate optional `chunk_labels` binary message (`2 B/pt` `u16` matching chunk `version`, majority label at coarse LODs) for instant GPU recoloring/class toggling without bloating `q8_chunk_v3` or coupling Slice A's wire format.
+
+### 8.2 Confirmed Rules from Review (`docs/derivation-dag-design-review.md`)
+
+- **Default view:** Latest **successful** derivation on the session (failed or running runs never become default; exports do not become default).
+- **Explicit starting point:** Every request that starts a derivation (`POST /sessions/{id}/runs`) must explicitly name `map_run_id` (and `parent_run_id` if chaining). Missing, wrong-map, or unfinished parents are rejected with `400`.
+- **Per-run subjects & self-contained disk storage:** Placed scans publish on `rig.<capture_id>.map.<map_run_id>.placed`, lifecycle metadata (`MapRunMeta` Start/Done) on `rig.<capture_id>.map.<map_run_id>.meta`, and `pcv-scene-server` persists `maps/<map_run_id>/placed.pbseq` so ray-clean is independent of NATS stream eviction and verifies scan count.
+- **Opaque map run IDs:** Use `live` (live mapper), `map-<epoch_ms>` (offline refine), and `default` (one-time migration of legacy top-level sessions), storing `voxel_size` and other parameters in `map.json`.
+- **UI:** Foldable sessions in the session list revealing their map runs and stage runs; selecting a session expands it, closes the previously open session, and displays its latest successful derivation.
