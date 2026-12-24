@@ -52,6 +52,11 @@ fn clamp_i16(v: i32) -> i16 {
     v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
+#[inline]
+fn range_rgb(shade: u8) -> (u8, u8, u8) {
+    (shade, shade.saturating_add(20), 255u8.saturating_sub(shade / 2))
+}
+
 /// Encode world-frame `(x, y, z, intensity_u8)` points as `q8_chunk_v2` (7 B/pt).
 pub fn encode_q8_chunk(
     points: &[(f64, f64, f64, u8)],
@@ -61,12 +66,13 @@ pub fn encode_q8_chunk(
     let mut out = Vec::with_capacity(points.len() * STRIDE_Q8_CHUNK_V2);
     let scale = Q8_STEPS / chunk_size_m;
     for &(x, y, z, inten) in points {
+        let (r, g, b) = range_rgb(inten);
         out.push(clamp_u8(((x - origin[0]) * scale).floor() as i32));
         out.push(clamp_u8(((y - origin[1]) * scale).floor() as i32));
         out.push(clamp_u8(((z - origin[2]) * scale).floor() as i32));
-        out.push(inten);
-        out.push(inten);
-        out.push(inten);
+        out.push(r);
+        out.push(g);
+        out.push(b);
         out.push(inten);
     }
     out
@@ -76,12 +82,13 @@ pub fn encode_q8_chunk(
 pub fn encode_xyz_rgb_i_v1(points: &[(f64, f64, f64, u8)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(points.len() * STRIDE_XYZ_RGB_I_V1);
     for &(x, y, z, inten) in points {
+        let (r, g, b) = range_rgb(inten);
         out.extend_from_slice(&(x as f32).to_le_bytes());
         out.extend_from_slice(&(y as f32).to_le_bytes());
         out.extend_from_slice(&(z as f32).to_le_bytes());
-        out.push(inten);
-        out.push(inten);
-        out.push(inten);
+        out.push(r);
+        out.push(g);
+        out.push(b);
         let i16_val = (inten as u16) << 8;
         out.extend_from_slice(&i16_val.to_le_bytes());
         out.push(0);

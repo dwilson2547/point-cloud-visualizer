@@ -216,17 +216,21 @@ impl ViewerHandle {
             self.try_send(ViewerOut::Text(drop_msg.to_string()));
         }
 
-        // Send new / refined / coarsened / updated chunks in view.
-        let mut visible_chunks: Vec<(ChunkKey, u8)> = Vec::new();
+        // Send new / refined / coarsened / updated chunks in view, nearest-to-camera first.
+        let mut visible_chunks: Vec<(ChunkKey, u8, f64)> = Vec::new();
         for (&key, ch) in &sess.chunks {
             if let Some(level) =
                 select_chunk_level(&ch.aabb, &frustum, &store.ladder, DEFAULT_TARGET_PX)
             {
-                visible_chunks.push((key, level));
+                let cx = 0.5 * (ch.aabb.min[0] + ch.aabb.max[0]) - cam.position[0];
+                let cy = 0.5 * (ch.aabb.min[1] + ch.aabb.max[1]) - cam.position[1];
+                let cz = 0.5 * (ch.aabb.min[2] + ch.aabb.max[2]) - cam.position[2];
+                visible_chunks.push((key, level, cx * cx + cy * cy + cz * cz));
             }
         }
+        visible_chunks.sort_by(|a, b| a.2.total_cmp(&b.2));
 
-        for (key, level) in visible_chunks {
+        for (key, level, _) in visible_chunks {
             let since_ver = if filter_changed {
                 None
             } else {
@@ -301,7 +305,7 @@ pub async fn handle_viewer_ws(
     viewers: Arc<RwLock<HashMap<u64, ViewerHandle>>>,
 ) {
     let viewer_id = NEXT_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = mpsc::channel::<ViewerOut>(256);
+    let (tx, mut rx) = mpsc::channel::<ViewerOut>(4096);
 
     let handle = ViewerHandle {
         id: viewer_id,

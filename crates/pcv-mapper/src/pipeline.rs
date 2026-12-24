@@ -268,13 +268,19 @@ impl MapperPipeline {
             }
 
             let n_pts = res.deskewed_xyz_f32.len() / 3;
+            let max_r = res
+                .deskewed_xyz_f32
+                .chunks_exact(3)
+                .map(|c| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt())
+                .fold(1.0_f32, f32::max);
             let mut xyzi = Vec::with_capacity(n_pts * 16);
-            let default_intensity: f32 = 128.0;
             for chunk in res.deskewed_xyz_f32.chunks_exact(3) {
+                let r = (chunk[0] * chunk[0] + chunk[1] * chunk[1] + chunk[2] * chunk[2]).sqrt();
+                let shade = (255.0 * (1.0 - r / max_r)).clamp(48.0, 220.0);
                 xyzi.extend_from_slice(&chunk[0].to_le_bytes());
                 xyzi.extend_from_slice(&chunk[1].to_le_bytes());
                 xyzi.extend_from_slice(&chunk[2].to_le_bytes());
-                xyzi.extend_from_slice(&default_intensity.to_le_bytes());
+                xyzi.extend_from_slice(&shade.to_le_bytes());
             }
 
             self.stats.spins_emitted += 1;
