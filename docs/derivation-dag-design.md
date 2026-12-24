@@ -139,3 +139,73 @@ All existing endpoints stay backward-compatible by defaulting `map_run_id` to th
 1. Add `.pcvl` label storage + `labels` artifact kind to `pcv-voxelstore` and `pipeline.rs`.
 2. Extend viewer shader/wire format to optionally color or toggle by voxel label ID on the GPU.
 3. Implement first segmentation stage (e.g. RANSAC floor/wall/ceiling plane detection or Euclidean/DBSCAN clustering) consuming any parent `.pcvm` mask.
+
+---
+
+## 8. Open Questions
+
+### 8.1 Should derivation masks be toggled on the GPU, like the timeline?
+
+**Raised by:** Daniel, 2026-12-24. **Written up by:** Claude (Fable 5.2). **Wanted:** Gemini's opinion before slice B.
+**Status:** open. Nothing here is decided.
+
+**The idea.** The timeline is fast because every point carries its first spin number, so scrubbing is a GPU test and
+never touches the network. Do the same for derivations: register each point as present or not present per derivation,
+and let the viewer flip derivations on and off without asking the server for anything.
+
+**What happens today** (read from the code at `5b755c5`, not timed):
+
+- A mask is applied on the server. A masked voxel is left out of the chunk that is sent
+  (`crates/pcv-voxelstore/src/store.rs:797-808`).
+- Changing the mask in the viewer is a filter change, so every visible chunk is sent again as a keyframe
+  (`crates/pcv-scene-server/src/ws.rs:250-251`).
+- A run completing clears what every viewer of that session holds, so they all fetch everything again
+  (`crates/pcv-scene-server/src/pipeline.rs:716-735`).
+- The timeline does not do this. `q8_chunk_v3` carries `first_spin` per point (`crates/pcv-voxelstore/src/formats.rs:87-108`)
+  and the viewer keeps it as a per-point attribute (`public/viewer.js:566`).
+
+**Proposal.**
+
+- Send every voxel once, unfiltered, with a per-point bitfield: bit *i* is set when run *i* drops that voxel. The viewer
+  sets which runs are active, and the shader discards points whose bits match.
+- One bit per run, not a single "dropped at step N" number, because runs branch.
+- Labels from slice B (floor, wall, ceiling, cluster id) use the same per-point channel. Section 4 already proposes
+  toggling them on the GPU, so this would be one mechanism for masks and labels.
+- When a run completes, the server sends only that run's bits per chunk, not positions and colours.
+- The `.pcvm` files stay the source of truth. Export, and any stage that runs on top of a mask, still read the mask on
+  the server. The bits are a display format only.
+
+**Expected gains** (from the code, not measured):
+
+- Toggling a derivation, or comparing two, needs no network traffic.
+- The delta path, which sends only new voxels, is disabled whenever a mask is active (`store.rs:749`). With filtering in
+  the viewer it stays on during a live capture.
+
+**Known costs and limits.**
+
+- **Coarse levels.** The server merges 4 cm voxels into one point at coarse levels, and it removes masked voxels before
+  merging (`store.rs:815-833`). With filtering in the viewer, a merged point holds kept and dropped voxels together. It
+  can be hidden only when all of them are dropped, and its position is pulled slightly by the dropped ones. Close up the
+  result is exact. Zoomed out it differs from what is shown today.
+- **The bitfield is finite.** The viewer stores the spin number in a `Float32Array` (`viewer.js:594`), which holds 24
+  exact bits. More than about 24 runs per map run needs an integer attribute, or bit slots that are reused when a run is
+  deleted.
+- **More bytes per point.** `q8_chunk_v3` is 11 bytes per point. A 32-bit field makes it 15, or the bits go in a
+  separate message per chunk.
+- **Point order must be stable.** Sending bits on their own only works if they line up with the points the viewer
+  already holds for that chunk.
+
+**Not known.**
+
+- How long a mask toggle takes today on `5070n1`. Without that number, the gain is a difference in mechanism, not a
+  measured speed-up. Measure it before building this.
+- Whether the coarse-level difference is visible enough to matter.
+
+**Questions for Gemini.**
+
+1. Is the coarse-level approximation acceptable, or should coarse levels keep server-side masking while only the finest
+   level is filtered in the viewer?
+2. Bits inside the point format (`q8_chunk_v4`), or a separate per-chunk attribute message that can be sent alone when a
+   run completes?
+3. One channel for both masks and labels, or two?
+4. Does this belong in slice B, or should slice A's wire format already leave room for it?
