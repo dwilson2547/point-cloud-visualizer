@@ -8,7 +8,7 @@ Type=simple
 User=daniel
 Group=daniel
 Environment=PCV_NATS_URL=nats://127.0.0.1:4222
-Environment=PCV_SCENE_LISTEN=0.0.0.0:8088
+Environment=PCV_SCENE_LISTEN=0.0.0.0:8080
 Environment=PCV_SCENE_DATA_DIR=/home/daniel/pcv-scene-v2
 Environment=PCV_PUBLIC_DIR=/home/daniel/workspace/tools/point-cloud-visualizer/public
 Environment=PCV_CHECKPOINT_SECS=10

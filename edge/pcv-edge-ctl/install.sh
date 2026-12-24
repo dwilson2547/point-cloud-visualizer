@@ -25,6 +25,10 @@ buffer_path: /mnt/pcv-buffer
 CONF
 fi
 
+if [[ ! -e /etc/pcv/forwarder.toml && -f "$repo/deploy/v2/forwarder.example.toml" ]]; then
+  sudo install -m 644 "$repo/deploy/v2/forwarder.example.toml" /etc/pcv/forwarder.toml
+fi
+
 sudo install -m 644 "$here/pcv-edge-ctl.service" /etc/systemd/system/
 sed -e "s|@USER@|$USER|" -e "s|@REPO@|$repo|" "$here/pcv-forwarder.service" \
   | sudo tee /etc/systemd/system/pcv-forwarder.service >/dev/null
