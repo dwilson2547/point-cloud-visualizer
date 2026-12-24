@@ -16,12 +16,12 @@ Do not take this on trust. Each finding says where its evidence comes from:
 The core model is right and should be built: a capture is the immutable raw archive, a map run is one SLAM pass over it,
 and stages hang off a map run, all nested on disk under `maps/<map_run_id>/`. It fixes a confirmed problem.
 
-The design should change in five places before it is built. Findings 1 to 3 change what slice A does. Findings 4 and 5
-are gaps the design does not cover.
+The design should change in five places before it is built. Finding 1 is decided and changes only how the live map is
+presented. Findings 2 and 3 change what slice A does. Findings 4 and 5 are gaps the design does not cover.
 
 | # | Finding | What it changes |
 |---|---|---|
-| 1 | Live at 0.25 m contradicts the project's own measurements | The premise of slice A; a decision for Daniel |
+| 1 | The live 0.25 m map is known to drift, and the design does not say so | Decided: 0.25 m live is accepted. The design must present it as a preview |
 | 2 | `RIG_PLACED` cannot be the store for ray geometry with several maps per walk | Subjects, deletion, where ray-clean reads from |
 | 3 | Step 6 verifies on two archives that each hold their walk twice | A prerequisite before step 6 |
 | 4 | The offline refine path does not exist yet, and its lifecycle is not designed | New work in `pcv-mapper` and the scene server |
@@ -35,7 +35,7 @@ are gaps the design does not cover.
   same walk cannot replace or sit beside the first.
 - **Measured:** the stream shows the effect. See finding 2.
 
-## 1. Live at 0.25 m contradicts the project's own measurements
+## 1. The live 0.25 m map is known to drift, and the design does not say so
 
 The design says 0.25 m "keeps up comfortably for live preview" and proposes switching the live service back to it. It
 does not mention that 0.25 m was moved away from because it drifts.
@@ -51,13 +51,19 @@ does not mention that 0.25 m was moved away from because it drifts.
   (`systemctl show pcv-mapper -p Environment` on `5070n1`).
 - **Measured:** the CPU is an Intel Celeron J4105 with 4 cores (`lscpu`, `nproc`), not the J5005 the design names.
 
-So "0.10 m cannot run live" is a hypothesis, and the live preview the design proposes is known to drift.
+**Decided by Daniel, 2026-12-24:** 0.25 m is accepted for the live map. The decision was made after the pipeline was
+converted to Rust, as the alternative to buying faster hardware. If 0.10 m cannot keep up live, the workaround is this
+design: a 0.25 m live preview, then a 0.10 m refine from the archive.
 
-**Decision for Daniel, before slice A starts:**
+That settles the setting. It leaves three things for the design:
 
-- Accept a drifting 0.25 m live preview, and say so in the design. Or:
-- Time 0.10 m on a real live capture first. If it holds, the live map is already the good one, and slice A is about
-  re-mapping with other parameters, not about rescuing the live map.
+- Say that the live map is a preview that is known to drift, and cite the note above. As written, the design reads as if
+  0.25 m were only a speed trade-off.
+- Treat the refine as the map of record. Once a refine is done it is the one the viewer opens, and the live map is
+  labelled as a preview.
+- Correct the CPU name to J4105.
+
+Still open, and not blocking: 0.10 m has never been timed on a live capture. The 1.04x is from one replay.
 
 ## 2. `RIG_PLACED` cannot be the store for ray geometry
 
@@ -209,7 +215,6 @@ The design reads as if refine is a new flag on an existing mode. It is new work.
 
 ## Suggested order
 
-1. Daniel decides finding 1. Time 0.10 m on a live capture if that is the route.
-2. Repair the doubled archives and make replay safe against them (finding 3).
-3. Revise the design for findings 2, 4 and 5.
-4. Build slice A against the revised design.
+1. Repair the doubled archives and make replay safe against them (finding 3).
+2. Revise the design for findings 1, 2, 4 and 5.
+3. Build slice A against the revised design.
