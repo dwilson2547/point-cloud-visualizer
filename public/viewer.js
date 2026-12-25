@@ -1330,7 +1330,7 @@ function renderSessions(sessions, nowMs) {
             runObj && (runObj.label_file || runObj.stage === 'planes' || runObj.stage === 'clusters'),
           );
           if (isLabelRun) {
-            const ancestorMask = resolveAncestorMaskId(runObj, mapRuns);
+            const ancestorMask = resolveAncestorMaskId(mapRuns, runObj);
             switchDerivation(sid, targetMap, ancestorMask, runObj);
           } else {
             switchDerivation(sid, targetMap, targetRunId, null);
