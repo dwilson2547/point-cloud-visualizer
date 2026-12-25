@@ -481,9 +481,10 @@ async fn main() -> Result<()> {
     }));
 
     let state_meta = state.clone();
-    let meta_task = tokio::spawn(async move {
-        let mut messages = meta_consumer.messages().await.expect("meta stream");
-        while let Some(Ok(msg)) = messages.next().await {
+    let mut meta_task: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
+        let mut messages = meta_consumer.messages().await?;
+        while let Some(item) = messages.next().await {
+            let msg = item.map_err(|e| anyhow::anyhow!("RIG_META consumer stream error: {e}"))?;
             match CaptureMeta::decode(msg.payload.as_ref()) {
                 Ok(meta) => {
                     let res = {
@@ -505,12 +506,14 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        anyhow::bail!("RIG_META consumer stream ended unexpectedly")
     });
 
     let state_raw = state.clone();
-    let raw_task = tokio::spawn(async move {
-        let mut messages = raw_consumer.messages().await.expect("raw stream");
-        while let Some(Ok(msg)) = messages.next().await {
+    let mut raw_task: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
+        let mut messages = raw_consumer.messages().await?;
+        while let Some(item) = messages.next().await {
+            let msg = item.map_err(|e| anyhow::anyhow!("RIG_RAW consumer stream error: {e}"))?;
             match RawBatch::decode(msg.payload.as_ref()) {
                 Ok(batch) => {
                     let res = {
@@ -532,6 +535,7 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        anyhow::bail!("RIG_RAW consumer stream ended unexpectedly")
     });
 
     // Periodic fsync + ack task so buffered batches are durably flushed and acked
@@ -558,10 +562,28 @@ async fn main() -> Result<()> {
     });
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => tracing::info!("SIGINT received; shutting down"),
-        _ = sigterm.recv() => tracing::info!("SIGTERM received; shutting down"),
-    }
+    let exit_err: Option<anyhow::Error> = tokio::select! {
+        _ = tokio::signal::ctrl_c() => { tracing::info!("SIGINT received; shutting down"); None }
+        _ = sigterm.recv() => { tracing::info!("SIGTERM received; shutting down"); None }
+        res = &mut meta_task => {
+            let err = match res {
+                Ok(Err(e)) => e,
+                Ok(Ok(())) => anyhow::anyhow!("meta consumer task exited unexpectedly"),
+                Err(e) => anyhow::anyhow!("meta consumer task panicked: {e}"),
+            };
+            tracing::error!("RIG_META consumer task failed: {err}");
+            Some(err)
+        }
+        res = &mut raw_task => {
+            let err = match res {
+                Ok(Err(e)) => e,
+                Ok(Ok(())) => anyhow::anyhow!("raw consumer task exited unexpectedly"),
+                Err(e) => anyhow::anyhow!("raw consumer task panicked: {e}"),
+            };
+            tracing::error!("RIG_RAW consumer task failed: {err}");
+            Some(err)
+        }
+    };
 
     meta_task.abort();
     raw_task.abort();
@@ -578,6 +600,9 @@ async fn main() -> Result<()> {
     }
     for m in final_acks {
         let _ = m.ack().await;
+    }
+    if let Some(err) = exit_err {
+        return Err(err);
     }
     tracing::info!("pcv-archiver exited cleanly");
     Ok(())

@@ -612,6 +612,7 @@ async fn run_nats_mapper(cli: &Cli) -> Result<()> {
             filter_subject: meta_filter,
             deliver_policy: jetstream::consumer::DeliverPolicy::All,
             ack_policy: jetstream::consumer::AckPolicy::None,
+            inactive_threshold: Duration::from_secs(300),
             ..Default::default()
         })
         .await?;
@@ -627,6 +628,7 @@ async fn run_nats_mapper(cli: &Cli) -> Result<()> {
             ack_policy: jetstream::consumer::AckPolicy::Explicit,
             ack_wait: Duration::from_secs(60),
             max_ack_pending: 64,
+            inactive_threshold: Duration::from_secs(300),
             ..Default::default()
         })
         .await?;
@@ -667,7 +669,12 @@ async fn run_nats_mapper(cli: &Cli) -> Result<()> {
                 tracing::info!("SIGTERM received; shutting down pcv-mapper");
                 break;
             }
-            Some(Ok(msg)) = meta_msgs.next() => {
+            item = meta_msgs.next() => {
+                let msg = match item {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => anyhow::bail!("RIG_META consumer stream error: {e}"),
+                    None => anyhow::bail!("RIG_META consumer stream ended unexpectedly"),
+                };
                 if let Ok(meta) = CaptureMeta::decode(msg.payload.as_ref()) {
                     match meta.event {
                         Some(capture_meta::Event::Start(start)) => {
@@ -711,7 +718,12 @@ async fn run_nats_mapper(cli: &Cli) -> Result<()> {
                     }
                 }
             }
-            Some(Ok(msg)) = raw_msgs.next() => {
+            item = raw_msgs.next() => {
+                let msg = match item {
+                    Some(Ok(m)) => m,
+                    Some(Err(e)) => anyhow::bail!("RIG_RAW consumer stream error: {e}"),
+                    None => anyhow::bail!("RIG_RAW consumer stream ended unexpectedly"),
+                };
                 if let Some(subj_cid) = capture_id_from_subject(msg.subject.as_str()) {
                     if completed_captures.contains(subj_cid) {
                         let _ = msg.ack().await;
