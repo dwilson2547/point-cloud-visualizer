@@ -180,3 +180,41 @@ left beside their replacement.
 3. Repair the two archives and find what doubled them (problem 3).
 4. Run a real walk through the rig, then a refine on both walks, and record the results (problem 4).
 5. Bring the design doc, `CLAUDE.md` and `README.md` in line with the code (problem 5).
+
+## Re-review after the fixes (2026-12-25)
+
+Reviewed: `3272c29` (fix commits `cb04a0b` and `3272c29`). Same labels as above.
+
+Baseline, measured: the deployed mapper, scene server, archiver and `viewer.js` on `5070n1` have the same sha256 as
+this checkout's release builds and `public/viewer.js`. `cargo test --workspace --locked` passes, 29 tests.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Problem 1, restart re-maps finished walks | Fixed | From the code: the marker list is read until the consumer reports nothing pending, and the scene server drops `live` scans for a capture that already has a finished live map. Measured: two mapper restarts (03:55 and 06:24 UTC) both logged `completed_captures=2`, and no new map appeared. The stray `live` map and its NATS subject are gone. |
+| Problem 2, default view | Fixed on the server | Measured: `/sessions` now returns `clusters-1798151823899-0` for `walk-2026-12-20-221715` and `clusters-1798170918962-0` for `walk-2026-12-23-112457`, the latest successful run on each. The viewer side was not checked in a browser. |
+| Problem 3, doubled archives | Partly fixed | See below. |
+| Problem 4, verification | Still open | See below. |
+| Problem 5, docs | Fixed | The stale ids, subject, field 9, J5005 and the `--offline-pbseq` flag are gone from the design, `CLAUDE.md` and `README.md`. |
+| Chains validated at first step only | Fixed | From the code, plus a test for `planes → floater` and `planes → export`. |
+| Ray-count cache ignores stride | Fixed | From the code: the cache file is now `ray_counts_s<stride>.pcvr`. |
+| Deleted map leaves scans in NATS | Fixed for new deletes | Measured: the deleted `live` map's subject is gone. `map-1798144307532`, deleted before this fix, still has 1,548 scans in the stream. |
+
+Still open:
+
+- **Two archives are still doubled, and the cause is still not identified** (measured). Every `rig.pbseq` on
+  `5070n1` was read frame by frame. `walk-2026-12-20-221715` (2,509 frames) and `walk-2026-12-23-112457` (1,377
+  frames) now have no repeated frame. `walk-p1-crash` and `walk-p1-steady` each have 680 frames of which 340 repeat
+  an earlier one, and their `COMPLETE.json` still certifies 338 batches. The archiver change refuses to write a new
+  `COMPLETE.json` for a doubled file; it does not withdraw one that exists. `handle_batch` already skipped batch
+  numbers it had seen (`crates/pcv-archiver/src/main.rs:364`), so how the files were written twice is not explained
+  by anything in the fix.
+- **Verification step 6 is still not done** (measured). `walk-2026-12-20-221715` has only its legacy `default` map,
+  no refine. `/health` reports `total_fused_batches: 0` and there are still two sessions, so no walk has gone
+  through the rig on this build. The design's status line still says "Implemented … deployed".
+- **The new label-order test does not test order** (from the code). It sorts the label ids before comparing them
+  with `[1, 2, 3]`, so it passes for any ordering. It should compare label *i* with the voxel behind point *i*.
+- **Legacy maps lost their ray-count cache** (measured). The two `default` maps still hold `ray_counts.pcvr`, which
+  the code no longer reads, and they have no `placed.pbseq`. The next clean run on them re-reads the scans from
+  `rig.<capture>.placed` in NATS, which works only while the stream still holds them.
+- **Not checked:** the viewer's new path for a label run as default view. Its first version passed its arguments in
+  the wrong order (`3272c29` corrected that), so it needs a look in a browser.
