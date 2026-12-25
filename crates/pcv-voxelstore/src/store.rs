@@ -1672,36 +1672,50 @@ mod tests {
         store.fuse_placed_cloud("s-lbl", "m1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         let ck = ChunkKey { cx: 0, cy: 0, cz: 0 };
 
-        // Assign distinct labels (1, 2, 3) to each voxel by local_key order.
+        // Assign distinct labels (1, 2, 3) to each voxel and remember each voxel's (x, y, z) -> label.
         let mut labels = VoxelLabels::new(crate::labels::default_plane_classes());
         let sess = store.get_map_mut("s-lbl", "m1").unwrap();
         let ch = sess.chunks.get(&ck).unwrap();
         assert_eq!(ch.voxels.len(), 3);
-        let mut expected_by_lk = HashMap::new();
+        let mut expected_pts: Vec<(f32, f32, f32, u16)> = Vec::new();
         for (i, v) in ch.voxels.iter().enumerate() {
             let lid = (i + 1) as u16;
             labels.set(ck, v.local_key, lid);
-            expected_by_lk.insert(v.local_key, lid);
+            let (vx, vy, vz, _) = v.mean();
+            expected_pts.push((vx as f32, vy as f32, vz as f32, lid));
         }
         sess.labels.insert("planes-1".into(), labels);
 
-        // Finest LOD (level 3) and coarse LOD (level 0): point counts and label IDs must align 1:1.
+        // Finest LOD (level 3) and coarse LOD (level 0): label[i] must match point[i]'s coordinates.
         for level in [3u8, 0u8] {
             let dc = store
-                .derive_chunk("s-lbl", "m1", ck, level, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+                .derive_chunk("s-lbl", "m1", ck, level, &ObservationFilter::default(), None, ServeFormat::XyzRgbIV1)
                 .unwrap();
             let dl = store
                 .derive_chunk_labels("s-lbl", "m1", ck, level, &ObservationFilter::default(), "planes-1")
                 .unwrap();
+            assert_eq!(dc.point_count, 3, "LOD {level} unexpected point count");
             assert_eq!(dc.point_count, dl.point_count, "LOD {level} point count mismatch");
             assert_eq!(dl.payload.len(), dc.point_count * 2, "LOD {level} payload size mismatch");
-            let mut ids: Vec<u16> = dl
+            let ids: Vec<u16> = dl
                 .payload
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            ids.sort_unstable();
-            assert_eq!(ids, vec![1, 2, 3], "LOD {level} labels did not preserve 1:1 voxel labels");
+            for (idx, pt_bytes) in dc.payload.chunks_exact(18).enumerate() {
+                let px = f32::from_le_bytes(pt_bytes[0..4].try_into().unwrap());
+                let py = f32::from_le_bytes(pt_bytes[4..8].try_into().unwrap());
+                let pz = f32::from_le_bytes(pt_bytes[8..12].try_into().unwrap());
+                let expected_lid = expected_pts
+                    .iter()
+                    .find(|&&(vx, vy, vz, _)| (px - vx).abs() < 1e-3 && (py - vy).abs() < 1e-3 && (pz - vz).abs() < 1e-3)
+                    .map(|&(_, _, _, lid)| lid)
+                    .unwrap_or_else(|| panic!("LOD {level} point {idx} ({px},{py},{pz}) matched no input voxel"));
+                assert_eq!(
+                    ids[idx], expected_lid,
+                    "LOD {level} positional label mismatch at point {idx} ({px},{py},{pz})"
+                );
+            }
         }
     }
 }
