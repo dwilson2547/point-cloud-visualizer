@@ -1322,8 +1322,19 @@ function renderSessions(sessions, nowMs) {
         if (sid !== currentSession) {
           expandedSessionId = sid;
           const targetMap = s.defaultMapRunId || s.default_map_run_id || null;
-          const targetRun = s.defaultRunId || s.default_run_id || null;
-          switchDerivation(sid, targetMap, targetRun);
+          const targetRunId = s.defaultRunId || s.default_run_id || null;
+          const mapObj = (s.maps || []).find((m) => (m.mapRunId || m.map_run_id) === targetMap);
+          const mapRuns = (mapObj && mapObj.runs) || [];
+          const runObj = targetRunId ? mapRuns.find((r) => r.id === targetRunId) : null;
+          const isLabelRun = Boolean(
+            runObj && (runObj.label_file || runObj.stage === 'planes' || runObj.stage === 'clusters'),
+          );
+          if (isLabelRun) {
+            const ancestorMask = resolveAncestorMaskId(runObj, mapRuns);
+            switchDerivation(sid, targetMap, ancestorMask, runObj);
+          } else {
+            switchDerivation(sid, targetMap, targetRunId, null);
+          }
         } else {
           expandedSessionId = isExpanded ? null : sid;
           renderSessions(lastSessions, Date.now());
@@ -2007,12 +2018,16 @@ function renderAlignCard(stage) {
 
 function completedMaskRuns() {
   const maskStageIds = new Set(stagesRegistry.filter((s) => s.kind === 'mask' || s.id === 'clean').map((s) => s.id));
-  return railRuns.filter((r) => r.status === 'done' && (r.mask_file || maskStageIds.has(r.stage)));
+  return railRuns
+    .filter((r) => r.status === 'done' && (r.mask_file || maskStageIds.has(r.stage)))
+    .sort((a, b) => Date.parse(b.started_at || 0) - Date.parse(a.started_at || 0));
 }
 
 function completedLabelRuns() {
   const labelStageIds = new Set(stagesRegistry.filter((s) => s.kind === 'labels').map((s) => s.id));
-  return railRuns.filter((r) => r.status === 'done' && (r.label_file || labelStageIds.has(r.stage)));
+  return railRuns
+    .filter((r) => r.status === 'done' && (r.label_file || labelStageIds.has(r.stage)))
+    .sort((a, b) => Date.parse(b.started_at || 0) - Date.parse(a.started_at || 0));
 }
 
 function renderParentSelect(stageOrId) {

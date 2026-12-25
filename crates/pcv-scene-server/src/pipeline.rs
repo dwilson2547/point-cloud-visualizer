@@ -331,10 +331,6 @@ impl PipelineManager {
         self.map_dir(session_id, map_run_id).join("artifacts")
     }
 
-    fn ray_counts_path(&self, session_id: &str, map_run_id: &str) -> PathBuf {
-        self.map_dir(session_id, map_run_id).join("ray_counts.pcvr")
-    }
-
     pub fn placed_pbseq_path(&self, session_id: &str, map_run_id: &str) -> PathBuf {
         self.map_dir(session_id, map_run_id).join("placed.pbseq")
     }
@@ -559,16 +555,36 @@ impl PipelineManager {
         };
 
         let stages = registered_stages();
-        let valid_ids: Vec<&str> = stages.iter().map(|s| s.id).collect();
+        let stage_meta = |id: &str| stages.iter().find(|s| s.id == id);
         for step in &steps {
-            if !valid_ids.contains(&step.stage.as_str()) {
+            if stage_meta(&step.stage).is_none() {
                 bail!("unknown stage '{}'", step.stage);
             }
         }
-        let first_accepts_labels = stages
-            .iter()
-            .find(|s| s.id == steps[0].stage)
+        let first_accepts_labels = stage_meta(&steps[0].stage)
             .is_some_and(|s| s.input_kinds.contains(&"labels"));
+
+        // Validate every subsequent step in a multi-step chain against the output kind
+        // of the step that will feed it (e.g. reject `planes -> floater` or `planes -> export`).
+        let mut upstream_kind: Option<&'static str> = None;
+        for (idx, step) in steps.iter().enumerate() {
+            let meta = stage_meta(&step.stage).unwrap();
+            if idx > 0 {
+                if let Some(uk) = upstream_kind {
+                    if !meta.input_kinds.contains(&uk) {
+                        bail!(
+                            "stage '{}' cannot accept '{}' input from '{}'",
+                            step.stage,
+                            uk,
+                            steps[idx - 1].stage
+                        );
+                    }
+                }
+            }
+            if meta.output_kind == "mask" || meta.output_kind == "labels" {
+                upstream_kind = Some(meta.output_kind);
+            }
+        }
 
         {
             let st = store.read().unwrap();
@@ -744,7 +760,9 @@ impl PipelineManager {
             .unwrap_or(4.0)
             .max(1.0) as usize;
 
-        let pcvr_path = self.ray_counts_path(&rec.session_id, &rec.map_run_id);
+        let pcvr_path = self
+            .map_dir(&rec.session_id, &rec.map_run_id)
+            .join(format!("ray_counts_s{ray_stride}.pcvr"));
         let ray_counts = if pcvr_path.exists() {
             let p = pcvr_path.clone();
             tokio::task::spawn_blocking(move || RayCounts::load(&p))
@@ -1367,5 +1385,36 @@ mod tests {
             )
             .unwrap_err();
         assert!(format!("{err:#}").contains("not found on map run"));
+
+        // 4. Invalid multi-step chain (`planes -> floater` and `planes -> export`) must be rejected.
+        for bad_next in ["floater", "export"] {
+            let err = pm
+                .start_runs(
+                    "s1".into(),
+                    StartRunRequest {
+                        map_run_id: Some("map-2".into()),
+                        stage: None,
+                        params: HashMap::new(),
+                        parent_run_id: None,
+                        chain: Some(vec![
+                            ChainStep {
+                                stage: "planes".into(),
+                                params: HashMap::new(),
+                            },
+                            ChainStep {
+                                stage: bad_next.into(),
+                                params: HashMap::new(),
+                            },
+                        ]),
+                    },
+                    store.clone(),
+                    viewers.clone(),
+                )
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("cannot accept 'labels' input"),
+                "expected labels-input rejection for planes -> {bad_next}, got: {err:#}"
+            );
+        }
     }
 }

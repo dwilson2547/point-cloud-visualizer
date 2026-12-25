@@ -29,10 +29,10 @@ Read this before touching any code. For full architecture and measurements, see
 
 1. **`map_run_id` is always explicit** on `POST /sessions/:id/runs` and must refer to a `"done"`
    map run. Never silently default to `"default"`.
-2. **Offline `0.10 m` refine** (`POST /sessions/:id/maps`) spawns `pcv-mapper --offline-pbseq`
+2. **Offline `0.10 m` refine** (`POST /sessions/:id/maps`) spawns `pcv-mapper --replay-pbseq <path> --publish`
    directly from `rig.pbseq` into a new `maps/<map_run_id>/` without disturbing the live map.
 3. **Composable stages** (`crates/pcv-scene-server/src/pipeline.rs`):
-   - `clean` (`kind: mask`, `.pcvm`) — 3D DDA ray-trace validation, caches `ray_counts.pcvr`
+   - `clean` (`kind: mask`, `.pcvm`) — 3D DDA ray-trace validation, caches `ray_counts_s<stride>.pcvr`
    - `floater` (`kind: mask`, `.pcvm`) — neighborhood outlier removal
    - `planes` (`kind: labels`, `.pcvl` + `planes.json`) — **normal-guided voxel region growing**
      (parallel 3×3 PCA normals + curvature-ordered BFS + local 1 m² XY Z-envelope). Do **not**

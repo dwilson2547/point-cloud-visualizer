@@ -2,7 +2,7 @@
 
 **Status:** Implemented — Slice A, Slice B, Normal-Guided `planes`, and DBSCAN `clusters` deployed (2026-12-24); Slice C (DAG UI polish / presets / cluster bbox wireframes) open  
 **Scope:** `pcv-proto`, `pcv-mapper`, `pcv-voxelstore`, `pcv-scene-server`, `public/viewer.js`  
-**Resolves:** Finding 1 in `docs/claude_review_2.md` (0.25 m vs 0.10 m map collision) and establishes the stage contract for future segmentation/reconstruction pipelines.
+**Goal:** Eliminate 0.25 m vs 0.10 m map collisions and establish the stage contract for composable mask/label/geometry pipelines.
 
 ---
 
@@ -20,7 +20,7 @@ Today a **capture** and a **map** are 1:1 in `pcv-scene-server` (`/home/daniel/p
 
 1. Capture live at `0.25 m` with real-time headroom and sub-second preview.
 2. Trigger a `0.10 m` (or alternate-parameter) `MapRun` after the fact from `rig.pbseq`.
-3. Flip between `live-0.25m` and `refine-0.10m` inside the same session in the viewer.
+3. Flip between `live` (0.25 m) and `map-<epoch_ms>` (0.10 m refine) inside the same session in the viewer.
 4. Run a default cleanup preset (`cylinder exclusion` at map time → `ray-trace clean` → `floater cleanup`) or compose custom downstream chains (planes, clustering, meshing) per recording.
 
 ---
@@ -29,7 +29,7 @@ Today a **capture** and a **map** are 1:1 in `pcv-scene-server` (`/home/daniel/p
 
 ```
 Capture (session_id, immutable raw rig.pbseq in /home/daniel/pcv-recordings-v2/<id>/)
- └── MapRun (map_run_id, e.g. "live-0.25m" or "map-1798100000-0.10m")
+ └── MapRun (map_run_id, e.g. "live" or "map-1798144610465")
       ├── chunks/*.pcvc       (v2 voxel grid with first_spin/last_spin)
       ├── trajectory.bin      (PCVT poses for GPU timeline scrubbing)
       ├── ray_counts.pcvr     (cached 3D DDA ray hit/pass counts for THIS map)
@@ -41,7 +41,7 @@ Capture (session_id, immutable raw rig.pbseq in /home/daniel/pcv-recordings-v2/<
 ```
 
 ### Why `MapRun` is the root of each branch
-A `.pcvm` mask addresses voxels by `(ChunkKey, local_key)` in a specific map's coordinate frame. Changing SLAM voxel size (`0.25 m` → `0.10 m`) shifts poses and voxel occupancy, so a mask from `live-0.25m` is invalid on `refine-0.10m`. Nesting `chunks/`, `trajectory.bin`, `ray_counts.pcvr`, `masks/`, `labels/`, and `runs/` under `maps/<map_run_id>/` makes that invariant structural: it is impossible to apply a mask or label set to the wrong map.
+A `.pcvm` mask addresses voxels by `(ChunkKey, local_key)` in a specific map's coordinate frame. Changing SLAM voxel size (`0.25 m` → `0.10 m`) shifts poses and voxel occupancy, so a mask from `live` is invalid on a `0.10 m` refine map. Nesting `chunks/`, `trajectory.bin`, `ray_counts_s<stride>.pcvr`, `masks/`, `labels/`, and `runs/` under `maps/<map_run_id>/` makes that invariant structural: it is impossible to apply a mask or label set to the wrong map.
 
 ### Backward compatibility with existing sessions on disk
 Existing sessions on `5070n1` (`walk-2026-12-20-221715`, `walk-2026-12-23-112457`) have `chunks/`, `trajectory.bin`, `masks/`, `runs/` directly under `<data_dir>/<session_id>/`. On startup, `VoxelStore::load_from_disk` treats a legacy top-level layout as `map_run_id = "default"` (or migrates it once into `maps/default/`), so existing data continues loading with zero manual work.
@@ -63,7 +63,8 @@ message PlacedCloud {
   uint32          point_count       = 6;
   bytes           points_xyzi_f32le = 7; // packed 16 B/point (x,y,z,intensity f32 LE)
   string          map_run_id        = 8; // empty -> "default" for legacy messages
-  string          map_params_json   = 9; // optional, sent on first spin / metadata
+  // Map run parameters (voxel_size, rko_threads, source, spin_count) are carried on
+  // MapRunMeta messages on `rig.<capture_id>.map.<map_run_id>.meta`.
 }
 ```
 
@@ -75,11 +76,11 @@ message PlacedCloud {
       format!("{capture_id}:{map_run_id}:placed:{spin_seq}")
   }
   ```
-  Each mapping run gets a unique `map_run_id` (e.g. `live-0.25m` for the live mapper, `map-<epoch_ms>` for offline refine runs), so re-mapping a capture never collides with the 600 s JetStream dedup window and never overwrites an earlier `MapRun`.
+  Each mapping run gets a unique `map_run_id` (`live` for the live mapper, `map-<epoch_ms>` for offline refine runs) and publishes to `rig.<capture_id>.map.<map_run_id>.{placed,meta}`, so re-mapping a capture never collides with the 600 s JetStream dedup window and never overwrites an earlier `MapRun`.
 
 ### Live default vs offline refine (`pcv-mapper`)
-- **`pcv-mapper.service` (live):** Set `PCV_VOXEL_SIZE=0.25`, `PCV_RKO_THREADS=2`, `map_run_id = "live-0.25m"`. Guarantees real-time headroom on the 5070 J5005 during live walks.
-- **Offline refine (`pcv-mapper --pbseq <path> --map-run-id <id> --voxel-size 0.10 ...`):** Spawned by `pcv-scene-server` (one job at a time via a semaphore so offline mapping never starves live capture) against `/home/daniel/pcv-recordings-v2/<capture_id>/rig.pbseq`. Publishes `PlacedCloud` messages tagged with the new `map_run_id` into `RIG_PLACED` (or streams directly into `VoxelStore` + writes `ray_counts.pcvr` on the fly — streaming directly to `RIG_PLACED` keeps ray-trace clean working identically for both live and offline maps).
+- **`pcv-mapper.service` (live):** Set `PCV_VOXEL_SIZE=0.25`, `PCV_RKO_THREADS=2`, `map_run_id = "live"`. Guarantees real-time headroom on the 5070 J4105 during live walks.
+- **Offline refine (`pcv-mapper --replay-pbseq <path> --publish --map-run-id <id> --voxel-size 0.10 ...`):** Spawned by `pcv-scene-server` (one job at a time via a semaphore so offline mapping never starves live capture) against `/home/daniel/pcv-recordings-v2/<capture_id>/rig.pbseq`. Publishes `PlacedCloud` messages tagged with the new `map_run_id` into `RIG_PLACED`, and `pcv-scene-server` persists `maps/<map_run_id>/placed.pbseq` on disk for self-contained ray-trace clean.
 
 ---
 
@@ -104,7 +105,7 @@ Every stage registered in `GET /pipeline/stages` declares its `input_kinds` and 
 
 ## 5. HTTP & WebSocket API Changes (`pcv-scene-server`)
 
-All existing endpoints stay backward-compatible by defaulting `map_run_id` to the session's `default_map_run_id` (most recent completed `MapRun`, or `"live-0.25m"` during live capture):
+Read endpoints default `map_run_id` to the session's `default_map_run_id` when omitted, while `POST /sessions/:id/runs` requires an explicit `map_run_id` pointing to a `done` map run (never silently defaulting):
 
 - `GET /sessions` — returns each capture with `defaultMapRunId` and `maps: [{ mapRunId, voxelSize, status, pointBatches, createdAt }]`.
 - `POST /sessions/{id}/maps` — launches an offline `pcv-mapper` job against `/home/daniel/pcv-recordings-v2/{id}/rig.pbseq` with `{ voxel_size, keep_body, heights, ... }`, returning `{ map_run_id, status: "running" }`.
@@ -119,7 +120,7 @@ All existing endpoints stay backward-compatible by defaulting `map_run_id` to th
 ## 6. Viewer UI (`public/viewer.js`, `public/index.html`)
 
 - **Session list** lists captures (`walk-2026-12-20-221715`), not duplicate map copies.
-- **Map Run selector** at the top of the Pipeline Rail (and HUD): dropdown/pills showing available maps for the current capture (e.g. `live-0.25m` | `refine-0.10m`) plus a **`+ Refine 0.10 m`** button (or custom voxel size) when `rig.pbseq` is archived.
+- **Map Run selector** in the Sessions tree: shows available maps for the current capture (e.g. `live` | `0.10m (refine)`) plus a **`+ Refine 0.10 m`** button when `rig.pbseq` is archived.
 - Clicking another `MapRun` switches `activeMapRunId`, reloads `/trajectory` and `/runs` for that map, and sends a `viewer_view` with the new `map_run_id` — fast A/B comparison without losing camera position.
 - **Default cleanup button** ("Run Standard Cleanup") runs `clean → floater` on the active `MapRun` in one click; individual stage cards remain available for parameter tuning and branching.
 
@@ -212,7 +213,7 @@ and let the viewer flip derivations on and off without asking the server for any
   2. ~92–136 ms for a discrete click is already snappy, unlike timeline scrubbing which needs 60 Hz continuous response.
   3. In Slice B, `labels` (floor/wall/ceiling, clusters) will be delivered via a separate optional `chunk_labels` binary message (`2 B/pt` `u16` matching chunk `version`, majority label at coarse LODs) for instant GPU recoloring/class toggling without bloating `q8_chunk_v3` or coupling Slice A's wire format.
 
-### 8.2 Confirmed Rules from Review (`docs/derivation-dag-design-review.md`)
+### 8.2 Confirmed Implementation Invariants
 
 - **Default view:** Latest **successful** derivation on the session (failed or running runs never become default; exports do not become default).
 - **Explicit starting point:** Every request that starts a derivation (`POST /sessions/{id}/runs`) must explicitly name `map_run_id` (and `parent_run_id` if chaining). Missing, wrong-map, or unfinished parents are rejected with `400`.

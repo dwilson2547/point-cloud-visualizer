@@ -125,7 +125,7 @@ fn pick_default_derivation(
     runs_by_map: &HashMap<String, Vec<RunRecord>>,
 ) -> (Option<String>, Option<String>) {
     // Latest successful derivation on the session:
-    // consider only maps with status == "done" and mask-producing runs with status == "done".
+    // consider only maps with status == "done" and mask/label runs with status == "done".
     // Never default to failed/running runs or exports.
     let mut best_ts: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut best_pair: (Option<String>, Option<String>) = (None, None);
@@ -134,14 +134,14 @@ fn pick_default_derivation(
         if m.status != "done" {
             continue;
         }
-        let map_ts = m.last_seen_at;
+        let map_ts = m.finished_at.unwrap_or(m.last_seen_at);
         if best_ts.map_or(true, |b| map_ts >= b) {
             best_ts = Some(map_ts);
             best_pair = (Some(m.map_run_id.clone()), None);
         }
         if let Some(runs) = runs_by_map.get(&m.map_run_id) {
             for r in runs {
-                if r.status == "done" && r.mask_file.is_some() {
+                if r.status == "done" && (r.mask_file.is_some() || r.label_file.is_some()) {
                     let r_ts = r.started_at
                         + chrono::Duration::milliseconds(r.duration_ms.unwrap_or(0) as i64);
                     if best_ts.map_or(true, |b| r_ts >= b) {
@@ -155,7 +155,8 @@ fn pick_default_derivation(
 
     if best_pair.0.is_none() {
         // Fallback if no map is marked done yet (e.g. live capture currently running):
-        if let Some(m) = maps.first() {
+        // never fall back to a failed map.
+        if let Some(m) = maps.iter().find(|m| m.status == "running") {
             best_pair = (Some(m.map_run_id.clone()), None);
         }
     }
@@ -475,6 +476,20 @@ async fn delete_map_run_handler(
         .join(&map_run_id);
     let _ = std::fs::remove_dir_all(&map_dir);
     state.pipeline.delete_map_runs(&session_id, &map_run_id);
+
+    // Best-effort purge of this map run's scans/meta from RIG_PLACED so recreating the
+    // durable consumer never resurrects a deleted map run.
+    let nats_url = state.nats_url.clone();
+    let purge_filter = format!("rig.{session_id}.map.{map_run_id}.>");
+    tokio::spawn(async move {
+        if let Ok(client) = async_nats::connect(&nats_url).await {
+            let js = jetstream::new(client);
+            if let Ok(stream) = js.get_stream(NATS_STREAM_PLACED).await {
+                let _ = stream.purge().filter(&purge_filter).await;
+            }
+        }
+    });
+
     broadcast_map_updated(&state.viewers, &session_id, &map_run_id, "deleted");
     (
         StatusCode::OK,
@@ -916,19 +931,34 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
                         } else {
                             meta.map_run_id.as_str()
                         };
-                        {
+                        let rejected_dup_live = {
                             let mut st = state.store.write().unwrap();
-                            st.on_map_run_start(
-                                &meta.capture_id,
-                                mid,
-                                (s.voxel_size > 0.0).then_some(s.voxel_size),
-                                (s.rko_threads > 0).then_some(s.rko_threads),
-                                Some(s.heights),
-                                Some(s.keep_body),
-                                (!s.source.is_empty()).then_some(s.source),
+                            if (mid == "live" || s.source == "live")
+                                && st.has_done_live_map(&meta.capture_id)
+                            {
+                                true
+                            } else {
+                                st.on_map_run_start(
+                                    &meta.capture_id,
+                                    mid,
+                                    (s.voxel_size > 0.0).then_some(s.voxel_size),
+                                    (s.rko_threads > 0).then_some(s.rko_threads),
+                                    Some(s.heights),
+                                    Some(s.keep_body),
+                                    (!s.source.is_empty()).then_some(s.source),
+                                );
+                                false
+                            }
+                        };
+                        if rejected_dup_live {
+                            tracing::warn!(
+                                capture_id = %meta.capture_id,
+                                map_run_id = %mid,
+                                "refusing duplicate live MapRunStart: capture already has a done live map"
                             );
+                        } else {
+                            broadcast_map_updated(&state.viewers, &meta.capture_id, mid, "running");
                         }
-                        broadcast_map_updated(&state.viewers, &meta.capture_id, mid, "running");
                     }
                     Some(MapMetaEvent::Done(d)) => {
                         let mid = if meta.map_run_id.is_empty() {
@@ -989,6 +1019,11 @@ async fn run_nats_consumer_once(cli: &Cli, state: &AppState) -> Result<()> {
         } else {
             cloud.map_run_id.as_str()
         };
+
+        if map_run_id == "live" && state.store.read().unwrap().has_done_live_map(&cloud.capture_id) {
+            let _ = msg.ack().await;
+            continue;
+        }
 
         let fuse_res = {
             let mut st = state.store.write().unwrap();

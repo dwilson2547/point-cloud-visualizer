@@ -55,6 +55,7 @@ struct CaptureWriter {
     writer: BufWriter<File>,
     last_fsync: Instant,
     seen_seqs: BTreeSet<u64>,
+    duplicate_records: u64,
     seen_start: bool,
     seen_stop: bool,
     expected_total_batches: Option<u64>,
@@ -84,6 +85,7 @@ impl CaptureWriter {
 
         // Scan existing rig.pbseq to rebuild seen_seqs/counters and truncate any torn tail.
         let mut seen_seqs = BTreeSet::new();
+        let mut duplicate_records = 0u64;
         let mut seen_start = false;
         let mut seen_stop = false;
         let mut expected_total_batches = None;
@@ -116,6 +118,8 @@ impl CaptureWriter {
                                                 _ => {}
                                             }
                                         }
+                                    } else {
+                                        duplicate_records += 1;
                                     }
                                 }
                                 Some(archive_record::Record::Meta(m)) => match m.event {
@@ -175,6 +179,7 @@ impl CaptureWriter {
             writer: BufWriter::with_capacity(256 * 1024, file),
             last_fsync: Instant::now(),
             seen_seqs,
+            duplicate_records,
             seen_start,
             seen_stop,
             expected_total_batches,
@@ -235,6 +240,14 @@ impl CaptureWriter {
                 && self.seen_seqs.last().copied() == Some(expected - 1)
         };
         if !contiguous {
+            return Ok(Vec::new());
+        }
+        if self.duplicate_records > 0 {
+            tracing::error!(
+                capture_id = %self.capture_id,
+                duplicate_records = self.duplicate_records,
+                "refusing to certify COMPLETE.json: rig.pbseq contains duplicate batch records"
+            );
             return Ok(Vec::new());
         }
 
@@ -717,5 +730,46 @@ mod tests {
         drop(st);
         let w = CaptureWriter::open(tmp.path(), cid).unwrap();
         assert_eq!(w.seen_seqs.len(), 5);
+    }
+
+    #[test]
+    fn doubled_pbseq_is_not_certified_complete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cid = "walk-doubled";
+        let dir = tmp.path().join(cid);
+        fs::create_dir_all(&dir).unwrap();
+        let pbseq = dir.join("rig.pbseq");
+        {
+            let mut f = File::create(&pbseq).unwrap();
+            for _ in 0..2 {
+                for seq in 0..3u64 {
+                    let rec = ArchiveRecord {
+                        record: Some(archive_record::Record::Batch(make_batch(cid, seq))),
+                    };
+                    write_length_delimited(&mut f, &rec).unwrap();
+                }
+            }
+        }
+        let mut st = ArchiverState {
+            recordings_dir: tmp.path().to_path_buf(),
+            fsync_interval: Duration::from_millis(0),
+            captures: HashMap::new(),
+        };
+        let stop = CaptureStop {
+            wall_stop_us: 1,
+            final_seq: 2,
+            udp_drops_a: 0,
+            udp_drops_b: 0,
+            channel_drops: 0,
+        };
+        st.handle_meta(
+            CaptureMeta {
+                capture_id: cid.into(),
+                event: Some(capture_meta::Event::Stop(stop)),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!dir.join("COMPLETE.json").exists());
     }
 }

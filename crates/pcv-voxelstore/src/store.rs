@@ -425,6 +425,8 @@ pub struct SessionSummary {
     pub publisher_id: String,
     pub started_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
     pub closed: bool,
     pub point_batches: u64,
     pub total_points: u64,
@@ -479,6 +481,7 @@ impl SessionData {
                 publisher_id: "pcv-mapper".into(),
                 started_at: now,
                 last_seen_at: now,
+                finished_at: None,
                 closed: false,
                 point_batches: 0,
                 total_points: 0,
@@ -661,6 +664,14 @@ impl VoxelStore {
         })
     }
 
+    pub fn has_done_live_map(&self, session_id: &str) -> bool {
+        self.maps.values().any(|m| {
+            m.summary.session_id == session_id
+                && m.summary.status == "done"
+                && (m.summary.source.as_deref() == Some("live") || m.summary.map_run_id == "live")
+        })
+    }
+
     pub fn on_map_run_start(
         &mut self,
         session_id: &str,
@@ -723,6 +734,9 @@ impl VoxelStore {
         if (sess.fused_spins.len() as u64) >= spin_count {
             let was_done = sess.summary.status == "done";
             sess.summary.status = "done".into();
+            if sess.summary.finished_at.is_none() {
+                sess.summary.finished_at = Some(Utc::now());
+            }
             return !was_done;
         }
         false
@@ -750,6 +764,9 @@ impl VoxelStore {
             s.summary.closed = true;
             if s.summary.status == "running" {
                 s.summary.status = "done".into();
+                if s.summary.finished_at.is_none() {
+                    s.summary.finished_at = Some(Utc::now());
+                }
             }
             s.summary_dirty = true;
             true
@@ -914,6 +931,9 @@ impl VoxelStore {
             if let Some(exp) = session.summary.expected_spins {
                 if (session.fused_spins.len() as u64) >= exp {
                     session.summary.status = "done".into();
+                    if session.summary.finished_at.is_none() {
+                        session.summary.finished_at = Some(Utc::now());
+                    }
                 }
             }
         }
@@ -1636,5 +1656,52 @@ mod tests {
         store.fuse_placed_cloud("walk-legacy", "map-2", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
         assert!(store.on_map_run_done("walk-legacy", "map-2", 1, false, None));
         assert_eq!(store.default_map_run_id("walk-legacy").as_deref(), Some("map-2"));
+    }
+
+    #[test]
+    fn derive_chunk_and_derive_chunk_labels_align_at_finest_and_coarse_lods() {
+        let mut store =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        let mut pts = Vec::new();
+        // Three well-separated voxels inside chunk (0,0,0) so they occupy distinct coarse cells too.
+        for &(x, y, z) in &[(0.10f32, 0.10, 0.10), (0.90, 0.10, 0.10), (1.70, 0.90, 0.10)] {
+            for v in [x, y, z, 100.0f32] {
+                pts.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        store.fuse_placed_cloud("s-lbl", "m1", 0, 1_000_000, [0.0; 3], [0.0, 0.0, 0.0, 1.0], &pts);
+        let ck = ChunkKey { cx: 0, cy: 0, cz: 0 };
+
+        // Assign distinct labels (1, 2, 3) to each voxel by local_key order.
+        let mut labels = VoxelLabels::new(crate::labels::default_plane_classes());
+        let sess = store.get_map_mut("s-lbl", "m1").unwrap();
+        let ch = sess.chunks.get(&ck).unwrap();
+        assert_eq!(ch.voxels.len(), 3);
+        let mut expected_by_lk = HashMap::new();
+        for (i, v) in ch.voxels.iter().enumerate() {
+            let lid = (i + 1) as u16;
+            labels.set(ck, v.local_key, lid);
+            expected_by_lk.insert(v.local_key, lid);
+        }
+        sess.labels.insert("planes-1".into(), labels);
+
+        // Finest LOD (level 3) and coarse LOD (level 0): point counts and label IDs must align 1:1.
+        for level in [3u8, 0u8] {
+            let dc = store
+                .derive_chunk("s-lbl", "m1", ck, level, &ObservationFilter::default(), None, ServeFormat::Q8ChunkV3)
+                .unwrap();
+            let dl = store
+                .derive_chunk_labels("s-lbl", "m1", ck, level, &ObservationFilter::default(), "planes-1")
+                .unwrap();
+            assert_eq!(dc.point_count, dl.point_count, "LOD {level} point count mismatch");
+            assert_eq!(dl.payload.len(), dc.point_count * 2, "LOD {level} payload size mismatch");
+            let mut ids: Vec<u16> = dl
+                .payload
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids, vec![1, 2, 3], "LOD {level} labels did not preserve 1:1 voxel labels");
+        }
     }
 }

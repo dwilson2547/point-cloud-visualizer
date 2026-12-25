@@ -328,7 +328,7 @@ fn capture_id_from_subject(subject: &str) -> Option<&str> {
 async fn load_completed_captures(js: &jetstream::Context) -> Result<std::collections::HashSet<String>> {
     let mut done = std::collections::HashSet::new();
     let stream = js.get_stream(NATS_STREAM_PLACED).await?;
-    let consumer = stream
+    let mut consumer = stream
         .create_consumer(jetstream::consumer::pull::Config {
             filter_subject: "rig.*.mapped".into(),
             deliver_policy: jetstream::consumer::DeliverPolicy::All,
@@ -336,15 +336,31 @@ async fn load_completed_captures(js: &jetstream::Context) -> Result<std::collect
             ..Default::default()
         })
         .await?;
-    let mut batch = consumer
-        .fetch()
-        .max_messages(10_000)
-        .expires(Duration::from_millis(250))
-        .messages()
-        .await?;
-    while let Some(Ok(msg)) = batch.next().await {
-        if let Some(cid) = capture_id_from_subject(msg.subject.as_str()) {
-            done.insert(cid.to_string());
+
+    loop {
+        let pending = consumer.info().await?.num_pending;
+        if pending == 0 {
+            break;
+        }
+        let want = (pending as usize).min(1000);
+        let mut batch = consumer
+            .fetch()
+            .max_messages(want)
+            .expires(Duration::from_secs(5))
+            .messages()
+            .await?;
+        let mut got = 0usize;
+        while let Some(item) = batch.next().await {
+            let msg = item.map_err(|e| anyhow::anyhow!("reading rig.*.mapped marker: {e}"))?;
+            got += 1;
+            if let Some(cid) = capture_id_from_subject(msg.subject.as_str()) {
+                done.insert(cid.to_string());
+            }
+        }
+        if got == 0 {
+            anyhow::bail!(
+                "timed out draining rig.*.mapped markers ({pending} still pending)"
+            );
         }
     }
     Ok(done)

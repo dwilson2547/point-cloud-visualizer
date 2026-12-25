@@ -34,7 +34,7 @@ public/ (vanilla Three.js WebGL viewer, vendored Three.js, zero npm build)
 | `crates/pcv-spool` | Crash-safe local disk spool for `pcv-edge-forwarder` on `3040tc-1` |
 | `crates/pcv-edge-forwarder` | Thin capture daemon on `3040tc-1`: captures both VLP-16s + IMU into one rig stream |
 | `crates/pcv-archiver` | Subscribes to `RIG_RAW` and appends immutable `rig.pbseq` per session |
-| `crates/pcv-mapper` | Pairs dual-lidar spins + IMU, runs `clients/rko-lio`, publishes `PlacedCloud` (live `0.25 m` or `--offline-pbseq` `0.10 m`) |
+| `crates/pcv-mapper` | Pairs dual-lidar spins + IMU, runs `clients/rko-lio`, publishes `PlacedCloud` (live `0.25 m` or `--replay-pbseq <path> --publish` at `0.10 m`) |
 | `crates/pcv-voxelstore` | Chunked 2.5 cm voxel store, `q8_chunk_v3` GPU timeline chunks, `.pcvm` masks, `.pcvr` ray counts, `.pcvl` labels (`planes` normal-guided region growing + `clusters` DBSCAN), `.ply` export |
 | `crates/pcv-scene-server` | Axum HTTP + WebSocket server (`:8080`), multi-map session manager, Derivation DAG runner, static `public/` |
 | `clients/rko-lio/` | Python/C++ RKO-LIO odometry worker used by `pcv-mapper` |
@@ -57,7 +57,7 @@ of the base voxel chunks:
 
 | Order | Stage | Kind | Inputs | Outputs | Method |
 |---:|---|---|---|---|---|
-| 1 | `clean` | `mask` | `map`, `mask` | `.pcvm` (+ cached `ray_counts.pcvr`) | 3D DDA ray-trace pass-through validation |
+| 1 | `clean` | `mask` | `map`, `mask` | `.pcvm` (+ cached `ray_counts_s<stride>.pcvr`) | 3D DDA ray-trace pass-through validation |
 | 2 | `floater` | `mask` | `map`, `mask` | `.pcvm` | Neighborhood support outlier removal |
 | 3 | `planes` | `labels` | `map`, `mask` | `.pcvl` + `planes.json` | Parallel 3×3 PCA normals + curvature-ordered BFS region growing + local 1 m² Z-envelope (`Floor`, `Wall`, `Ceiling`, `Plane`) |
 | 4 | `clusters` | `labels` | `map`, `mask`, `labels` | `.pcvl` + `clusters.json` | DBSCAN object clustering; excludes `Floor`/`Wall`/`Ceiling` + `plane_margin_m` while keeping mid-height `Plane` surfaces (beds, tables, counters) |
@@ -84,7 +84,7 @@ of the base voxel chunks:
     placed.pbseq                      # PlacedCloud frames for this map run
     chunks/                           # 2.5 cm voxel chunks
     trajectory.bin                    # PCVT rig trajectory
-    ray_counts.pcvr                   # cached DDA ray pass-through counts
+    ray_counts_s<stride>.pcvr         # cached DDA ray pass-through counts per ray_stride
     runs/                             # per-run metadata JSON
     artifacts/                        # <run_id>.pcvm, <run_id>.pcvl, <run_id>.planes.json, <run_id>.clusters.json, <run_id>.ply
 ```
