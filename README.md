@@ -66,6 +66,8 @@ of the base voxel chunks:
 
 ### Planned Cleanup Stages (TODO)
 
+- **Plane-sealed barriers in `occlude`:** optionally rasterize detected wall/ceiling `planes` (filling rectangular holes like TVs, exterior windows, and upper wall gaps) into `barrier_occ`, while carving open a `~0.6 m` corridor around `trajectory.bin` so walked-through doorways stay open. Blocks rays shooting through windows or unbacked wall gaps in a single pass.
+- **Component-size filter on `floater` (`min_component_voxels`):** 3D connected-component pass (e.g., `0.3 m` grid) that prunes small detached outdoor clumps seen through windows (typically `< 1,500` voxels each) while keeping the connected building interior.
 - **Mirror-symmetry detection (for exterior-wall mirrors/TVs):** detect interior cutouts in `planes` walls and test whether points behind the cutout reflect across the wall plane onto real room geometry (handles reflective surfaces with no scanned room behind them).
 - **Free-space flood fill (`interior`):** 3D flood fill starting from the rig trajectory stopping at solid surfaces, pruning disconnected attic/exterior voids (also strips outdoor trees/yard seen through windows).
 
