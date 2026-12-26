@@ -7,7 +7,7 @@
 ## Why the v2 pipeline supports this cleanly
 
 - **Metric 10 Hz trajectory:** `pcv-mapper` already outputs a gravity-aligned 6-DoF pose per spin (`PlacedCloud.pose_t`/`pose_q`, persisted trajectory), removing the need for COLMAP SfM on textureless indoor walls and fixing metric scale automatically.
-- **RGB-ready voxel store:** `pcv-voxelstore` (`XyzRgbIV1`) already reserves `r, g, b` bytes per voxel and supports chained derivation stages under `maps/<map_run_id>/runs/<run_id>/`.
+- **RGB-ready wire formats:** the `pcv-voxelstore` point encoders (`q8_chunk_v2`/`v3`, `xyz_rgb_i_v1`) already carry `r, g, b` bytes per point, filled from intensity by `range_rgb()` today. The stored `VoxelEntry` holds no colour (checked 2026-12-26), so colour needs its own layer; chained derivation stages under `maps/<map_run_id>/runs/<run_id>/` are the place for it.
 - **Decoupled NATS JetStream bus:** heavy GPU consumers (segmentation, 3DGS training) can run on a desktop GPU host against `5070n1.local` without adding load to the Wyse 3040 or `pcv-mapper`.
 
 ## Wyse 3040 capture constraints
@@ -28,7 +28,7 @@ All four USB ports on `3040tc-1` are occupied (`lidar-b` USB NIC, ESP32 IMU, USB
 - Calibrate once: camera intrinsics (`K`, distortion) via OpenCV checkerboard, and rigid camera-to-LiDAR extrinsics (`T_cam_lidar`).
 
 ### Phase 2 — Point color projection (⬜ planned)
-- Interpolate camera poses from `pcv-mapper`'s trajectory at each frame's timestamp, project surviving voxels (post-`floater` mask) into nearest camera views with Z-buffer occlusion checks, and write RGB into the voxel store.
+- Interpolate camera poses from `pcv-mapper`'s trajectory at each frame's timestamp, project surviving voxels (post-`floater` mask) into nearest camera views with Z-buffer occlusion checks, and fuse the samples per voxel as designed in [`voxel-color-fusion.md`](./voxel-color-fusion.md) (a weighted two-slot estimate, not the last or nearest colour).
 - **Calibration gate:** color projection doubles as the sharpest visual test of intrinsics, `T_cam_lidar`, and timestamp sync — any error shows up immediately as color ghosting on doorframes and edges.
 
 ### Phase 3 — 2D instance segmentation → 3D semantic labels (⬜ planned)
