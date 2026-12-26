@@ -444,6 +444,7 @@ async fn run_publish_v1_raw(cli: &Cli, dir: &PathBuf) -> Result<()> {
             udp_drops_a: 0,
             udp_drops_b: 0,
             channel_drops: 0,
+            cam_streams: Vec::new(),
         })),
     };
     let mut sh = async_nats::HeaderMap::new();

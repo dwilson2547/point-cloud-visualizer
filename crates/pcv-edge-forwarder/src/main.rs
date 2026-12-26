@@ -364,6 +364,7 @@ async fn main() -> Result<()> {
             udp_drops_a,
             udp_drops_b,
             channel_drops,
+            cam_streams: Vec::new(),
         })),
     };
     let _ = pub_tx

@@ -11,13 +11,17 @@ use chrono::Utc;
 use clap::Parser;
 use futures_util::StreamExt;
 use pcv_proto::v2::{
-    archive_record, capture_meta, ArchiveRecord, CaptureMeta, RawBatch, SensorSource,
+    archive_record, capture_meta, ArchiveRecord, CamFrame, CamStreamFinal, CaptureMeta, RawBatch,
+    SensorSource,
 };
 use pcv_proto::{read_raw_frame, write_length_delimited};
 use prost::Message;
 use serde::Serialize;
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
+
+mod cam;
+use cam::CamWriter;
 
 #[derive(Debug, Parser)]
 #[command(name = "pcv-archiver", about = "V2 JetStream to rig.pbseq durable archiver")]
@@ -67,6 +71,8 @@ struct CaptureWriter {
     udp_drops_a: u64,
     udp_drops_b: u64,
     channel_drops: u64,
+    /// `CaptureStop.cam_streams`, kept so a camera writer opened later can be told what to expect.
+    cam_streams: Option<Vec<CamStreamFinal>>,
     pending_acks: Vec<jetstream::Message>,
 }
 
@@ -96,6 +102,7 @@ impl CaptureWriter {
         let mut udp_drops_a = 0u64;
         let mut udp_drops_b = 0u64;
         let mut channel_drops = 0u64;
+        let mut cam_streams = None;
 
         let file_len = file.metadata()?.len();
         let mut valid_end = 0u64;
@@ -131,6 +138,7 @@ impl CaptureWriter {
                                         udp_drops_a = s.udp_drops_a;
                                         udp_drops_b = s.udp_drops_b;
                                         channel_drops = s.channel_drops;
+                                        cam_streams = Some(s.cam_streams);
                                     }
                                     None => {}
                                 },
@@ -191,6 +199,7 @@ impl CaptureWriter {
             udp_drops_a,
             udp_drops_b,
             channel_drops,
+            cam_streams,
             pending_acks: Vec::new(),
         })
     }
@@ -293,9 +302,47 @@ struct ArchiverState {
     recordings_dir: PathBuf,
     fsync_interval: Duration,
     captures: HashMap<String, CaptureWriter>,
+    cams: HashMap<String, CamWriter<jetstream::Message>>,
 }
 
 impl ArchiverState {
+    /// Open the capture's camera writer if needed, telling it what `CaptureStop` declared when
+    /// the stop is already known (it may have been archived before a restart).
+    fn get_or_open_cam(&mut self, capture_id: &str) -> Result<(&mut CamWriter<jetstream::Message>, Vec<jetstream::Message>)> {
+        let mut acks = Vec::new();
+        if !self.cams.contains_key(capture_id) {
+            let mut w = CamWriter::open(&self.recordings_dir, capture_id)?;
+            let declared = self.get_or_open(capture_id)?.cam_streams.clone();
+            if let Some(expected) = declared.filter(|e| !e.is_empty()) {
+                acks = w.set_expected(expected)?;
+            }
+            self.cams.insert(capture_id.to_string(), w);
+        }
+        Ok((self.cams.get_mut(capture_id).unwrap(), acks))
+    }
+
+    fn handle_cam(
+        &mut self,
+        frame: CamFrame,
+        msg: Option<jetstream::Message>,
+    ) -> Result<Vec<jetstream::Message>> {
+        let fsync_interval = self.fsync_interval;
+        let capture_id = frame.capture_id.clone();
+        let (w, mut acks) = self.get_or_open_cam(&capture_id)?;
+        match w.append(&frame, fsync_interval, msg) {
+            Ok(more) => {
+                acks.extend(more);
+                Ok(acks)
+            }
+            Err(e) => {
+                if let Some(w) = self.cams.remove(&capture_id) {
+                    w.abandon();
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn get_or_open(&mut self, capture_id: &str) -> Result<&mut CaptureWriter> {
         if !self.captures.contains_key(capture_id) {
             let w = CaptureWriter::open(&self.recordings_dir, capture_id)?;
@@ -346,8 +393,14 @@ impl ArchiverState {
             w.udp_drops_a = stop.udp_drops_a;
             w.udp_drops_b = stop.udp_drops_b;
             w.channel_drops = stop.channel_drops;
+            w.cam_streams = Some(stop.cam_streams.clone());
             acks.extend(w.flush_and_sync()?);
             acks.extend(w.maybe_finalize()?);
+            if !stop.cam_streams.is_empty() {
+                let (cw, more) = self.get_or_open_cam(&capture_id)?;
+                acks.extend(more);
+                acks.extend(cw.set_expected(stop.cam_streams)?);
+            }
         }
         Ok(acks)
     }
@@ -401,11 +454,28 @@ impl ArchiverState {
                 acks.extend(w.flush_and_sync()?);
             }
         }
+        let due: Vec<String> = self
+            .cams
+            .iter()
+            .filter(|(_, w)| w.has_pending_acks() && w.fsync_due(self.fsync_interval))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for capture_id in due {
+            match self.cams.get_mut(&capture_id).unwrap().flush_and_sync() {
+                Ok(a) => acks.extend(a),
+                Err(e) => {
+                    tracing::error!(capture_id = %capture_id, "cam.pbseq fsync failed, reopening on next frame: {e}");
+                    if let Some(w) = self.cams.remove(&capture_id) {
+                        w.abandon();
+                    }
+                }
+            }
+        }
         Ok(acks)
     }
 }
 
-async fn ensure_streams(js: &jetstream::Context) -> Result<(PullConsumer, PullConsumer)> {
+async fn ensure_streams(js: &jetstream::Context) -> Result<(PullConsumer, PullConsumer, PullConsumer)> {
     let meta_stream = js
         .get_or_create_stream(stream::Config {
             name: "RIG_META".into(),
@@ -452,7 +522,31 @@ async fn ensure_streams(js: &jetstream::Context) -> Result<(PullConsumer, PullCo
         )
         .await?;
 
-    Ok((meta_consumer, raw_consumer))
+    // Camera frames: their own stream, so their size never counts against RIG_RAW.
+    // 12 GiB keeps META + RAW + PLACED + CAM under nats-server.conf's 64 GB max_file_store.
+    let cam_stream = js
+        .get_or_create_stream(stream::Config {
+            name: pcv_proto::NATS_STREAM_CAM.into(),
+            subjects: vec![pcv_proto::CAM_SUBJECT_WILDCARD.into()],
+            storage: stream::StorageType::File,
+            max_bytes: 12 * 1024 * 1024 * 1024,
+            duplicate_window: Duration::from_secs(600),
+            ..Default::default()
+        })
+        .await?;
+    let cam_consumer = cam_stream
+        .get_or_create_consumer(
+            "archiver-cam",
+            jetstream::consumer::pull::Config {
+                durable_name: Some("archiver-cam".into()),
+                ack_policy: jetstream::consumer::AckPolicy::Explicit,
+                ack_wait: Duration::from_secs(30),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    Ok((meta_consumer, raw_consumer, cam_consumer))
 }
 
 #[tokio::main]
@@ -471,13 +565,14 @@ async fn main() -> Result<()> {
 
     let client = async_nats::connect(&cli.nats_url).await?;
     let js = jetstream::new(client);
-    let (meta_consumer, raw_consumer) = ensure_streams(&js).await?;
-    tracing::info!("JetStream streams RIG_META and RIG_RAW ready");
+    let (meta_consumer, raw_consumer, cam_consumer) = ensure_streams(&js).await?;
+    tracing::info!("JetStream streams RIG_META, RIG_RAW and RIG_CAM ready");
 
     let state = Arc::new(Mutex::new(ArchiverState {
         recordings_dir: cli.recordings_dir.clone(),
         fsync_interval: Duration::from_millis(cli.fsync_ms),
         captures: HashMap::new(),
+        cams: HashMap::new(),
     }));
 
     let state_meta = state.clone();
@@ -538,6 +633,35 @@ async fn main() -> Result<()> {
         anyhow::bail!("RIG_RAW consumer stream ended unexpectedly")
     });
 
+    let state_cam = state.clone();
+    let mut cam_task: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
+        let mut messages = cam_consumer.messages().await?;
+        while let Some(item) = messages.next().await {
+            let msg = item.map_err(|e| anyhow::anyhow!("RIG_CAM consumer stream error: {e}"))?;
+            match CamFrame::decode(msg.payload.as_ref()) {
+                Ok(frame) => {
+                    let res = {
+                        let mut st = state_cam.lock().await;
+                        st.handle_cam(frame, Some(msg))
+                    };
+                    match res {
+                        Ok(acks) => {
+                            for m in acks {
+                                let _ = m.ack().await;
+                            }
+                        }
+                        Err(e) => tracing::error!("failed archiving camera frame: {e}"),
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("invalid CamFrame protobuf: {e}");
+                    let _ = msg.ack().await;
+                }
+            }
+        }
+        anyhow::bail!("RIG_CAM consumer stream ended unexpectedly")
+    });
+
     // Periodic fsync + ack task so buffered batches are durably flushed and acked
     // even if incoming traffic pauses.
     let state_flush = state.clone();
@@ -583,16 +707,31 @@ async fn main() -> Result<()> {
             tracing::error!("RIG_RAW consumer task failed: {err}");
             Some(err)
         }
+        res = &mut cam_task => {
+            let err = match res {
+                Ok(Err(e)) => e,
+                Ok(Ok(())) => anyhow::anyhow!("cam consumer task exited unexpectedly"),
+                Err(e) => anyhow::anyhow!("cam consumer task panicked: {e}"),
+            };
+            tracing::error!("RIG_CAM consumer task failed: {err}");
+            Some(err)
+        }
     };
 
     meta_task.abort();
     raw_task.abort();
+    cam_task.abort();
     flush_task.abort();
 
     let mut final_acks = Vec::new();
     {
         let mut st = state.lock().await;
         for w in st.captures.values_mut() {
+            if let Ok(acks) = w.flush_and_sync() {
+                final_acks.extend(acks);
+            }
+        }
+        for w in st.cams.values_mut() {
             if let Ok(acks) = w.flush_and_sync() {
                 final_acks.extend(acks);
             }
@@ -638,6 +777,7 @@ mod tests {
                 recordings_dir: tmp.path().to_path_buf(),
                 fsync_interval: Duration::from_secs(60),
                 captures: HashMap::new(),
+                cams: HashMap::new(),
             };
             st.handle_meta(
                 CaptureMeta {
@@ -672,6 +812,7 @@ mod tests {
                 recordings_dir: tmp.path().to_path_buf(),
                 fsync_interval: Duration::from_secs(60),
                 captures: HashMap::new(),
+                cams: HashMap::new(),
             };
             for seq in 0..4 {
                 st.handle_batch(make_batch(cid, seq), None).unwrap();
@@ -685,6 +826,7 @@ mod tests {
                         udp_drops_a: 1,
                         udp_drops_b: 2,
                         channel_drops: 3,
+                        cam_streams: Vec::new(),
                     })),
                 },
                 None,
@@ -723,6 +865,7 @@ mod tests {
             recordings_dir: tmp.path().to_path_buf(),
             fsync_interval: Duration::from_millis(0),
             captures: HashMap::new(),
+            cams: HashMap::new(),
         };
         let ro = tmp.path().join("ro");
         fs::write(&ro, b"").unwrap();
@@ -743,6 +886,7 @@ mod tests {
             udp_drops_a: 0,
             udp_drops_b: 0,
             channel_drops: 0,
+            cam_streams: Vec::new(),
         };
         st.handle_meta(
             CaptureMeta {
@@ -779,6 +923,7 @@ mod tests {
             recordings_dir: tmp.path().to_path_buf(),
             fsync_interval: Duration::from_millis(0),
             captures: HashMap::new(),
+            cams: HashMap::new(),
         };
         let stop = CaptureStop {
             wall_stop_us: 1,
@@ -786,6 +931,7 @@ mod tests {
             udp_drops_a: 0,
             udp_drops_b: 0,
             channel_drops: 0,
+            cam_streams: Vec::new(),
         };
         st.handle_meta(
             CaptureMeta {
@@ -796,5 +942,67 @@ mod tests {
         )
         .unwrap();
         assert!(!dir.join("COMPLETE.json").exists());
+    }
+
+    #[test]
+    fn camera_frames_arriving_after_a_restart_are_certified_against_the_archived_stop() {
+        use pcv_proto::v2::{CamEncoding, CamStream};
+        let tmp = tempfile::tempdir().unwrap();
+        let cid = "walk-cam-late";
+        let new_state = || ArchiverState {
+            recordings_dir: tmp.path().to_path_buf(),
+            fsync_interval: Duration::from_secs(60),
+            captures: HashMap::new(),
+            cams: HashMap::new(),
+        };
+        let cam_frame = |seq: u64| CamFrame {
+            capture_id: cid.into(),
+            cam_id: "d435i".into(),
+            stream: CamStream::Color as i32,
+            frame_seq: seq,
+            mono_us: 5_000 + seq,
+            exposure_us: 0,
+            width: 4,
+            height: 2,
+            encoding: CamEncoding::Jpeg as i32,
+            payload: Bytes::from(vec![7u8; 64]),
+        };
+        let marker = tmp.path().join(cid).join(cam::CAM_COMPLETE);
+
+        // Lidar lane finishes first: one batch, then Stop declaring two colour frames. Only
+        // the first camera frame has arrived; the second is still in the forwarder's spool.
+        {
+            let mut st = new_state();
+            st.handle_batch(make_batch(cid, 0), None).unwrap();
+            st.handle_cam(cam_frame(0), None).unwrap();
+            let stop = CaptureStop {
+                wall_stop_us: 1,
+                final_seq: 0,
+                udp_drops_a: 0,
+                udp_drops_b: 0,
+                channel_drops: 0,
+                cam_streams: vec![CamStreamFinal {
+                    cam_id: "d435i".into(),
+                    stream: CamStream::Color as i32,
+                    frame_count: 2,
+                    capture_drops: 0,
+                }],
+            };
+            st.handle_meta(
+                CaptureMeta { capture_id: cid.into(), event: Some(capture_meta::Event::Stop(stop)) },
+                None,
+            )
+            .unwrap();
+            for w in st.cams.values_mut() {
+                w.flush_and_sync().unwrap();
+            }
+            assert!(tmp.path().join(cid).join("COMPLETE.json").exists(), "lidar lane certifies on its own");
+            assert!(!marker.exists(), "camera lane must wait for its last frame");
+        }
+
+        // Archiver restarts; the late frame arrives with no new Stop.
+        let mut st = new_state();
+        st.handle_cam(cam_frame(1), None).unwrap();
+        assert!(marker.exists(), "expected counts must be recovered from rig.pbseq");
     }
 }

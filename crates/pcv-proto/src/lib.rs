@@ -8,6 +8,17 @@ use prost::Message;
 pub const NATS_STREAM_META: &str = "RIG_META";
 pub const NATS_STREAM_RAW: &str = "RIG_RAW";
 pub const NATS_STREAM_PLACED: &str = "RIG_PLACED";
+pub const NATS_STREAM_CAM: &str = "RIG_CAM";
+pub const CAM_SUBJECT_WILDCARD: &str = "rig.*.cam.*";
+
+/// Subject for one camera's frames. `cam_id` must be a single NATS token (no `.`, `*`, `>` or space).
+pub fn cam_subject(capture_id: &str, cam_id: &str) -> String {
+    format!("rig.{capture_id}.cam.{cam_id}")
+}
+
+pub fn cam_msg_id(capture_id: &str, cam_id: &str, stream: i32, frame_seq: u64) -> String {
+    format!("{capture_id}:cam:{cam_id}:{stream}:{frame_seq}")
+}
 
 pub fn meta_subject(capture_id: &str) -> String {
     format!("rig.{capture_id}.meta")

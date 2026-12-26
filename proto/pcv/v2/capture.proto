@@ -29,6 +29,43 @@ message CaptureStop {
   uint64 udp_drops_a   = 3;
   uint64 udp_drops_b   = 4;
   uint64 channel_drops = 5;
+  // One entry per camera stream that was captured. Empty when the rig has no camera.
+  // pcv-archiver certifies cam.pbseq against these counts.
+  repeated CamStreamFinal cam_streams = 6;
+}
+
+enum CamStream {
+  CAM_STREAM_UNSPECIFIED = 0;
+  CAM_STREAM_COLOR       = 1;
+  CAM_STREAM_DEPTH       = 2;
+}
+
+enum CamEncoding {
+  CAM_ENCODING_UNSPECIFIED = 0;
+  CAM_ENCODING_JPEG        = 1; // baseline JPEG, sRGB
+  CAM_ENCODING_Z16_ZSTD    = 2; // zstd of width*height u16 LE depth units
+}
+
+// Published on rig.<capture_id>.cam.<cam_id> (stream RIG_CAM), one frame per message.
+// Never mixed into RIG_RAW. Archived as cam.pbseq (length-delimited CamFrame) beside rig.pbseq.
+message CamFrame {
+  string      capture_id  = 1;
+  string      cam_id      = 2; // e.g. "d435i"
+  CamStream   stream      = 3;
+  uint64      frame_seq   = 4; // 0, 1, 2, ... per (cam_id, stream), counting published frames
+  uint64      mono_us     = 5; // 3040 CLOCK_MONOTONIC us of the kernel buffer timestamp (same clock as RawBatch.wall_start_us)
+  uint32      exposure_us = 6; // 0 when the camera does not report it
+  uint32      width       = 7;
+  uint32      height      = 8;
+  CamEncoding encoding    = 9;
+  bytes       payload     = 10;
+}
+
+message CamStreamFinal {
+  string    cam_id        = 1;
+  CamStream stream        = 2;
+  uint64    frame_count   = 3; // frames published: frame_seq 0 .. frame_count-1
+  uint64    capture_drops = 4; // frames the forwarder took from the camera but could not queue
 }
 
 // Published on rig.<capture_id>.batch (~100 ms / ~184 KB per message for dual VLP-16)
