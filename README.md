@@ -35,7 +35,7 @@ public/ (vanilla Three.js WebGL viewer, vendored Three.js, zero npm build)
 | `crates/pcv-edge-forwarder` | Thin capture daemon on `3040tc-1`: captures both VLP-16s + IMU into one rig stream |
 | `crates/pcv-archiver` | Subscribes to `RIG_RAW` and appends immutable `rig.pbseq` per session |
 | `crates/pcv-mapper` | Pairs dual-lidar spins + IMU, runs `clients/rko-lio`, publishes `PlacedCloud` (live `0.25 m` or `--replay-pbseq <path> --publish` at `0.10 m`) |
-| `crates/pcv-voxelstore` | Chunked 2.5 cm voxel store, `q8_chunk_v3` GPU timeline chunks, `.pcvm` masks, `.pcvr` ray counts, `.pcvl` labels (`planes` normal-guided region growing + `clusters` DBSCAN), `.ply` export |
+| `crates/pcv-voxelstore` | Chunked 4 cm voxel store, `q8_chunk_v3` GPU timeline chunks, `.pcvm` masks, `.pcvr` ray counts, `.pcvl` labels (`planes` normal-guided region growing + `clusters` DBSCAN), `.ply` export |
 | `crates/pcv-scene-server` | Axum HTTP + WebSocket server (`:8080`), multi-map session manager, Derivation DAG runner, static `public/` |
 | `clients/rko-lio/` | Python/C++ RKO-LIO odometry worker used by `pcv-mapper` |
 | `public/` | Browser viewer (`index.html`, `viewer.js`, `vendor/three.module.js`) — no bundler |
@@ -88,7 +88,7 @@ of the base voxel chunks:
   maps/<map_run_id>/
     map.json                          # status, voxel_size_m, params, counts
     placed.pbseq                      # PlacedCloud frames for this map run
-    chunks/                           # 2.5 cm voxel chunks
+    chunks/                           # 4 cm voxel chunks (2 m chunks)
     trajectory.bin                    # PCVT rig trajectory
     ray_counts_s<stride>.pcvr         # cached DDA ray pass-through counts per ray_stride
     runs/                             # per-run metadata JSON
@@ -126,6 +126,7 @@ Health check: `curl http://5070n1:8080/health`
 - [`docs/DESIGN-V2.md`](docs/DESIGN-V2.md) — v2 hardware/network/NATS architecture & benchmarks
 - [`docs/derivation-dag-design.md`](docs/derivation-dag-design.md) — Derivation DAG, multi-map refine, `.pcvl` & segmentation design
 - [`docs/dual-vlp16-head.md`](docs/dual-vlp16-head.md) — rig geometry & calibration
+- [`docs/camera-and-vision-roadmap.md`](docs/camera-and-vision-roadmap.md) & [`docs/voxel-color-fusion.md`](docs/voxel-color-fusion.md) — planned camera capture, calibration and colour stage
 - [`docs/wyse-3040-capture-host.md`](docs/wyse-3040-capture-host.md) & [`docs/wyse-5070-server-node.md`](docs/wyse-5070-server-node.md) — host setup & networking
 - [`docs/rko-lio.md`](docs/rko-lio.md) — RKO-LIO odometry notes
 - [`docs/phone-control.md`](docs/phone-control.md) & [`docs/recording-away-from-home.md`](docs/recording-away-from-home.md) — field capture workflow

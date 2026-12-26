@@ -1,9 +1,10 @@
-# Voxel colour fusion: a weighted estimate instead of the last colour seen
+# Voxel colour fusion: a robust weighted estimate instead of the last colour seen
 
 > **Status:** ⬜ planned. Nothing here is built, and there is no camera on the rig yet
-> ([`camera-and-vision-roadmap.md`](./camera-and-vision-roadmap.md), Phase 1). The only evidence is
+> ([`camera-and-vision-roadmap.md`](./camera-and-vision-roadmap.md), phase 1). The only evidence is
 > a synthetic comparison (below); every weight formula and threshold is an untuned starting value.
-> This doc fills in Phase 2 of the roadmap.
+> This doc is the accumulator design for phase 3 of the roadmap. Revised 2026-12-26: the two-slot
+> scheme first proposed here is replaced by a reservoir cluster mean after the walk-order runs.
 
 ## The problem
 
@@ -33,66 +34,95 @@ fn observe(s: &mut ColorSlot, rgb_linear: [f32; 3], w: f32) {
 // colour = sum / w
 ```
 
-The sum form is order-independent and two slots merge by adding, so frames can be processed in
-parallel and combined.
+The sum form of a **single** slot is order-independent and two such slots merge by adding. That
+does not carry over to a scheme that routes each sample to one of several slots by its current
+colour: there the result depends on arrival order (measured below).
 
 ## What the synthetic comparison showed
 
-`scripts/sim_color_fusion.py` (run with `alignment/.venv/bin/python`, 20,000 voxels, seed 1,
-2026-12-26). Each voxel gets 5–60 observations with range- and angle-dependent noise; a fraction is
-"contaminated", carrying an occluder's colour instead. Error is distance from the true colour in
-linear RGB (0 to 1.73). Median error, with the 95th percentile in brackets:
+`scripts/sim_color_fusion.py` (run with `alignment/.venv/bin/python`, seed 1, 2026-12-26). Error is
+distance from the true colour in linear RGB (0 to 1.73). Inverse-variance weights span about 19:1
+over the simulated ranges and angles; `1/σ` weights span about 4.4:1.
 
-| Estimator | State per voxel | 0 % contaminated | 5 % | 20 % |
+**Random arrival order** (20,000 voxels, 5–60 observations each, a fraction carrying an occluder's
+colour). Median error, with the share of voxels off by more than 0.10 in brackets:
+
+| Estimator | 0 % contaminated | 5 % | 20 % |
+|---|---|---|---|
+| Last seen | 0.082 (35.3 %) | 0.085 (38.5 %) | 0.097 (48.2 %) |
+| Mean, inverse-variance weights | 0.016 (0.0 %) | 0.031 (6.8 %) | 0.120 (60.6 %) |
+| Two-slot, inverse-variance weights | 0.022 (0.2 %) | 0.021 (0.3 %) | 0.020 (1.7 %) |
+| Two-slot + erosion, `1/σ` weights | 0.023 (0.3 %) | 0.022 (0.4 %) | 0.021 (1.6 %) |
+| **Reservoir-32 cluster mean, `1/σ` weights** | 0.019 (0.1 %) | 0.019 (0.2 %) | 0.021 (1.1 %) |
+| Median over every sample, inverse-variance | 0.019 (0.0 %) | 0.020 (0.2 %) | 0.032 (3.0 %) |
+
+**Walk order** (4,000 voxels). A walk does not deliver a voxel's observations in random order but
+in runs. Here a few close, face-on samples of two wrong colours (1 or 3 of each) and 30 far,
+oblique samples of the true colour arrive as two runs, in either order. By count the wrong samples
+are 6 % and 17 %. Share of voxels off by more than 0.10:
+
+| Estimator | 1+1 wrong, wrong first | 1+1, true first | 3+3 wrong, wrong first | 3+3, true first |
 |---|---|---|---|---|
-| Last seen | 3 numbers | 0.082 (0.174) | 0.085 (0.253) | 0.097 (0.834) |
-| Mean, inverse-variance weights | 4 numbers | 0.016 (0.036) | 0.031 (0.113) | 0.120 (0.293) |
-| Mean, `cos θ / d²` weights | 4 numbers | 0.024 (0.055) | 0.033 (0.170) | 0.095 (0.417) |
-| Mean, equal weights | 4 numbers | 0.018 (0.041) | 0.036 (0.106) | 0.125 (0.278) |
-| **Two-slot, inverse-variance weights** | 8 numbers | 0.022 (0.053) | 0.021 (0.053) | 0.020 (0.056) |
-| Median, inverse-variance weights | every sample | 0.019 (0.046) | 0.020 (0.050) | 0.032 (0.082) |
-
-A second run (5,000 voxels, seed 2) gave the same figures to within 0.002 for the rows checked
-(last seen, inverse-variance mean, two-slot).
+| Mean, equal weights | 0.3 % | 0.3 % | 50.5 % | 50.5 % |
+| Mean, inverse-variance weights | 85.6 % | 85.6 % | 97.7 % | 97.7 % |
+| Two-slot, inverse-variance weights | 95.4 % | 0.7 % | 98.1 % | 19.8 % |
+| Two-slot + erosion, inverse-variance | 16.6 % | 0.8 % | 98.1 % | 24.5 % |
+| Two-slot + erosion, `1/σ` weights | 1.3 % | 0.7 % | 23.4 % | 1.1 % |
+| Reservoir-32 cluster mean, inverse-variance | 0.4 % | 0.4 % | 41.8 % | 42.3 % |
+| **Reservoir-32 cluster mean, `1/σ` weights** | 0.0 % | 0.0 % | 0.8 % | 0.7 % |
+| Median over every sample, inverse-variance | 3.1 % | 3.1 % | 86.8 % | 86.8 % |
 
 What this does and does not show:
 
-- **With clean samples the mean is about five times closer than last-seen** (0.016 against 0.082).
-- **The single mean depends entirely on the visibility test.** At 5 % contamination its tail is
-  already twice as wide as the two-slot one, and at 20 % it is no better than last-seen.
-- **Two slots hold their error at about 0.02 across all three levels**, for twice the state.
-- **Weights that are too steep hurt.** Over the simulated ranges and angles `cos θ / d²` spans
-  about 2,500:1, while the inverse-variance weights span about 19:1, so a few close samples
-  dominate and the rest are wasted. Equal weights beat it on clean data.
+- **With clean samples any mean is about five times closer than last-seen.**
+- **The single mean depends entirely on the visibility test**: at 20 % contamination it is no
+  better than last-seen.
+- **The two-slot rule as first proposed locks the true colour out when wrong samples arrive
+  first.** A sample that fits neither slot is dropped when both slots are heavier than it, so a
+  run of light, correct samples never accumulates (95.4 % of voxels wrong, against 0.7 % for the
+  same samples reversed). Letting an unmatched sample wear the lighter slot down ("erosion")
+  removes most of that, but the result still depends on order.
+- **Steep weights are the larger problem.** With inverse-variance weights a close sample counts
+  about nine far ones, so six wrong samples outweigh thirty right ones and every weighted
+  estimator fails, the all-sample median included. With `1/σ` weights the same cases pass. A
+  steeper weight is only right if close samples are no more likely to be wrong than far ones,
+  which occlusion bleed from calibration and pose error does not promise.
+- **Choosing which samples to keep by weight is also harmful**: a best-16-by-weight medoid kept
+  the heavy wrong samples and returned one noisy sample (34.2 % off in the 1+1 case, earlier run
+  the same day; removed from the script). The reservoir chooses without looking at weight.
 - **It is an invented noise model.** It says nothing about a real camera, calibration error, pose
-  error, exposure drift or how much contamination the real visibility test lets through.
+  error, exposure drift, how much contamination the real visibility test lets through, or how a
+  real walk orders its observations.
 
 ## Proposed design
 
-### Accumulator: two slots per voxel
+### Accumulator: a weight-blind reservoir, then a cluster mean
 
-Two `ColorSlot`s (32 bytes of working state). For each sample, in the order the script tests:
-
-1. If it is within `SLOT_DIST` of an occupied slot's current colour, add it to the nearest one.
-2. Otherwise take the lighter slot. If that slot outweighs the sample, drop the sample; if not,
-   replace the slot with the sample.
-3. The voxel's colour is the heavier slot's `sum / w`.
+1. **Keep 32 samples per voxel, chosen without regard to weight or order**: the 32 smallest
+   hashes of (voxel key, frame sequence). The kept set is the same whatever order frames are
+   processed in, so frames can be projected in parallel and merged.
+2. **At the end**, take the weighted vector medoid of the kept samples (the sample with the least
+   weighted distance to the others) and output the weighted mean of the samples within
+   `SLOT_DIST` of it.
+3. Record the share of weight that fell outside that cluster as a per-voxel diagnostic.
 
 `SLOT_DIST` is 0.15 in linear RGB in the script, chosen against the simulated noise only. A
 perceptual space (OKLab) would make one threshold behave the same for dark and bright colours;
-that is untested.
+that is untested. 32 is likewise a starting value: 16 gave 7.7 % off in the 3+3 case and 8 gave
+22.3 % (scratch run, 2026-12-26).
 
-This supersedes the plain two-number mean as the build target: the comparison gives no case where
-the single mean is meaningfully better, and one where it fails.
+This supersedes both the single mean and the two-slot scheme as the build target. The stage takes
+an `estimator` parameter (reservoir cluster mean, two-slot with erosion, single mean) only so the
+acceptance check below can colour one real walk each way; the ones not chosen are then deleted.
 
 ### Observation weights
 
-Weight by how noisy a sample is expected to be, not by raw pixel density, and keep the range of
-weights modest. Starting form, all untuned:
+Weight by how noisy a sample is expected to be, and **keep the range of weights narrow**: a few
+to one, not tens to one. Starting form, all untuned:
 
 - **View angle:** falls with the angle between the view ray and the voxel normal; reject past a
-  grazing limit. Normals exist per voxel in the `planes` stage (3×3 PCA).
-- **Range:** falls with distance, but more gently than `1/d²`; reject past a maximum range.
+  grazing limit. Normals come from the same 3×3 PCA the `planes` stage uses.
+- **Range:** falls with distance, much more gently than `1/d²`; reject past a maximum range.
 - **Image position:** lower toward the corners, where vignetting and distortion are worst.
 - **Motion:** lower when the rig is turning fast at the frame's timestamp (blur, rolling shutter).
 - **Clipped pixels:** rejected outright when any channel is saturated or near black.
@@ -106,25 +136,25 @@ looking at the spread of samples on voxels with many observations.
   gamma-encoded values comes out too dark.
 - Sample the image over the voxel's projected footprint, not one pixel: a 4 cm voxel covers many
   pixels up close and less than one far away.
-- No weight cap for a single session, since the scene is assumed static. A cap (which turns the
-  mean into a moving average) only matters if a map is ever coloured across sessions with
-  different lighting.
+- The scene is assumed static within a session. Colouring one map across sessions with different
+  lighting is out of scope.
 
 ### Where it runs
 
-Proposed as a derivation stage (`color`), not as fields on `VoxelEntry`:
+A derivation stage (`colorize`, kind `color`), not fields on `VoxelEntry`:
 
 - It needs the finished map to decide visibility: project the surviving voxels into each camera
-  frame with a depth buffer, and only the front-most voxel per pixel gets a sample. That is what
-  delivers "one observation for every frame the voxel is in view".
+  frame with a depth buffer, and only the front-most voxel per pixel gets a sample. Where the
+  D435i's own depth image is valid it must agree as well.
 - It needs the camera pose at each frame's own timestamp, interpolated from the trajectory.
 - The ingest path stays lidar-only and the store is not mutated, as with the other stages.
-- Output is a per-voxel RGB layer (3 bytes per voxel) in the same deterministic order as
-  `derive_chunk`, like `.pcvl` labels. The wire formats already carry `r, g, b` per point; today
-  `range_rgb()` in `crates/pcv-voxelstore/src/formats.rs` fills them from intensity.
+- Output is a per-voxel RGBA layer (`.pcvc`; A = 0 where no camera saw the voxel) plus the
+  diagnostic byte, in the same deterministic order as `derive_chunk`, like `.pcvl` labels. The
+  wire formats already carry `r, g, b` per point; today `range_rgb()` in
+  `crates/pcv-voxelstore/src/formats.rs` fills them from intensity.
 
-Working memory at the 1.74M-voxel map size quoted in `DESIGN-V2.md`: 32 B × 1.74M ≈ 56 MB during
-the run.
+Working memory, estimated: 32 samples × 6 B (RGB8, weight, 16-bit hash) = 192 B per voxel, about
+330 MB at the 1.74M-voxel map size quoted in `DESIGN-V2.md`. ⚠ unverified on the 5070.
 
 ## What the accumulator cannot fix
 
@@ -138,15 +168,15 @@ These produce *consistently* wrong samples, which any estimator will faithfully 
 
 ## Acceptance check (once a camera exists)
 
-- Colour one recorded walk three ways (last seen, single mean, two-slot) and compare the same
-  views side by side, looking at object edges and at surfaces seen from both near and far.
-- Per voxel, record the lighter slot's share of total weight. A map where that share is high on
-  flat, single-coloured walls means visibility or calibration is wrong, not the estimator.
+- Colour one recorded walk three ways (single mean, two-slot with erosion, reservoir cluster mean)
+  and compare the same views side by side, looking at object edges and at surfaces seen from both
+  near and far.
+- Look at the diagnostic layer. A high out-of-cluster share on flat, single-coloured walls means
+  visibility or calibration is wrong, not the estimator.
 
 ## Prior work
 
 `livox_handheld_scanner` replaced its last-write-wins colouriser with a best-N weighted median per
 voxel plus occlusion and per-sample weights, and its doc reports a colour-coherent surface with
-residual blotches at grazing boundaries. That keeps N samples per voxel; the two-slot scheme here
-is the constant-memory counterpart, and landed within 0.003 median error of the full median on
-clean and 5 % data in the simulation.
+residual blotches at grazing boundaries. It keeps the N highest-weight samples; the simulation
+here argues for choosing the kept samples without looking at weight.

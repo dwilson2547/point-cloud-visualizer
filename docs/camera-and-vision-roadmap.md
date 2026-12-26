@@ -1,40 +1,116 @@
-# Camera, Color Projection, 3D Semantics & 3DGS Roadmap
+# Camera integration roadmap: D435i capture through coloured cloud
 
-> **Status:** ⬜ planned (tabled 2026-12-25 while core LiDAR mapping/tracking is refined).
-> Hardware and performance claims below for the Wyse 3040 are verified from
-> [`wyse-3040-capture-host.md`](./wyse-3040-capture-host.md); all camera/vision pipeline items are ⬜ planned.
+> **Status:** ⬜ planned, agreed with Daniel 2026-12-26. Nothing here is built and no camera has
+> been plugged into the rig. Every statement about the D435i's modes, formats and timestamps is
+> ⚠ unverified until read off the real unit in phase 0. Rewritten 2026-12-26; the earlier version
+> said the voxel store "already reserves `r, g, b` bytes per voxel", which is wrong: `VoxelEntry`
+> (`crates/pcv-voxelstore/src/store.rs`) holds position sums, an intensity sum, a count and
+> first/last spin, and `xyz_rgb_i_v1` is a wire format whose RGB `range_rgb()` computes from
+> intensity.
 
-## Why the v2 pipeline supports this cleanly
+## Decisions (Daniel, 2026-12-25/26)
 
-- **Metric 10 Hz trajectory:** `pcv-mapper` already outputs a gravity-aligned 6-DoF pose per spin (`PlacedCloud.pose_t`/`pose_q`, persisted trajectory), removing the need for COLMAP SfM on textureless indoor walls and fixing metric scale automatically.
-- **RGB-ready wire formats:** the `pcv-voxelstore` point encoders (`q8_chunk_v2`/`v3`, `xyz_rgb_i_v1`) already carry `r, g, b` bytes per point, filled from intensity by `range_rgb()` today. The stored `VoxelEntry` holds no colour (checked 2026-12-26), so colour needs its own layer; chained derivation stages under `maps/<map_run_id>/runs/<run_id>/` are the place for it.
-- **Decoupled NATS JetStream bus:** heavy GPU consumers (segmentation, 3DGS training) can run on a desktop GPU host against `5070n1.local` without adding load to the Wyse 3040 or `pcv-mapper`.
+- **Goals:** coloured cloud and semantic labels first; Gaussian splats later. The rig stays handheld.
+- **First camera:** Intel D435i, one forward camera, recording **RGB + depth** on every walk. The
+  depth stream is also the means of calibrating the camera against the lidars.
+- **Host:** bench the D435i on the Wyse 3040 first. If it cannot keep up, replace the 3040 (one
+  host, one clock); do not add a second computer.
+- **Later candidate:** a 16 MP Sony USB (UVC) module with a 270° fisheye lens.
+- **Colour** is a derivation stage with its own artifact, not fields on `VoxelEntry`
+  ([`decisions/0012`](./decisions/0012-camera-frames-on-rig-cam-colour-as-a-dag-artifact.md)).
 
-## Wyse 3040 capture constraints
+Prior work reused: `robotics/livox_handheld_scanner/docs/VOXEL_COLOR_MAP.md` and
+`cam_lidar_calib_handoff.md` (D435i + Livox, mid-2026). Its findings: last-write-wins colour is
+blotchy; the pose must be interpolated to each image's own timestamp; lock exposure and white
+balance; gate on a static single-frame projection; mount dimensions give translation only, so
+rotation must be measured.
 
-All four USB ports on `3040tc-1` are occupied (`lidar-b` USB NIC, ESP32 IMU, USB Wi-Fi on the three USB 2.0 ports; buffer SSD on the front USB 3.0 port), and the host is an Atom x5-Z8350 with 1.8 GiB RAM.
+## What the existing pipeline gives a camera
 
-- ⬜ **No 30 fps video or software encoding on the 3040.** Capture **2–4 fps hardware-MJPEG stills** from a wide-angle (90°–120° FOV), fast/global-shutter UVC camera with locked exposure/WB. At walking speed (~1 m/s), crisp 2–4 fps stills beat motion-blurred 30 fps video and stay around ~1–3 MB/s with minimal Atom CPU.
-- ⬜ **Keep cameras off the USB 2.0 bus** shared with `lidar-b` and Wi-Fi; use a powered USB 3.0 hub on the front port alongside the buffer SSD.
-- ⬜ **Timestamp in the same clock domain:** read V4L2 kernel `DQBUF` `CLOCK_MONOTONIC` timestamps so camera frames interpolate directly against `pcv-mapper`'s LiDAR/IMU trajectory.
-- ⬜ **Separate NATS stream (`RIG_CAM`):** never mix camera JPEGs into `RIG_RAW`, keeping LiDAR/IMU batch sizes and mapper latency unaffected.
+- A gravity-aligned pose per spin at 10 Hz from `pcv-mapper` (`PlacedCloud.pose_t`/`pose_q`,
+  `trajectory.bin`), so camera poses come from interpolation, not structure-from-motion.
+- `RawFrame.rx_offset_us` is 3040 `CLOCK_MONOTONIC` (the forwarder uses `std::time::Instant`).
+  Hypothesis: V4L2 buffer timestamps are on the same clock, so frames and lidar share a time base
+  up to a fixed offset. Check in phase 0; the offset is solved in phase 2.
+- Derivation stages (`mask`, `labels`, `geometry`) under `maps/<map_run_id>/`, to which `color` is
+  added.
 
-## Phased build order
+## Constraints
 
-### Phase 1 — Single rigid camera + `RIG_CAM` capture & calibration (⬜ planned)
-- Mount one wide-angle UVC MJPEG camera rigidly to the dual-VLP-16 carrier.
-- Add a lightweight V4L2 publisher (`pcv-cam-forwarder` or a dedicated thread) publishing 2–4 fps JPEGs + `CLOCK_MONOTONIC` timestamps to `RIG_CAM`.
-- Extend `pcv-archiver` to write `cam_0/*.jpg` and `frames.jsonl` into the existing session archive directory.
-- Calibrate once: camera intrinsics (`K`, distortion) via OpenCV checkerboard, and rigid camera-to-LiDAR extrinsics (`T_cam_lidar`).
+- **3040** ([`wyse-3040-capture-host.md`](./wyse-3040-capture-host.md)): Atom x5-Z8350, 1.8 GiB RAM,
+  all four USB ports taken; `lidar-b` and Wi-Fi are on USB 2.0. The camera goes on a powered USB 3
+  hub on the front port, next to the buffer SSD.
+- **Coverage:** the two VLP-16s see nearly the full sphere; one forward camera colours only what
+  the rig is pointed at.
+- **Splats pull the other way:** they want dense, sharp, overlapping, exposure-consistent views.
+  Colour and labels tolerate a few frames per second.
 
-### Phase 2 — Point color projection (⬜ planned)
-- Interpolate camera poses from `pcv-mapper`'s trajectory at each frame's timestamp, project surviving voxels (post-`floater` mask) into nearest camera views with Z-buffer occlusion checks, and fuse the samples per voxel as designed in [`voxel-color-fusion.md`](./voxel-color-fusion.md) (a weighted two-slot estimate, not the last or nearest colour).
-- **Calibration gate:** color projection doubles as the sharpest visual test of intrinsics, `T_cam_lidar`, and timestamp sync — any error shows up immediately as color ghosting on doorframes and edges.
+## Phase 0: bench on the 3040 (gate, no project code) ⬜
 
-### Phase 3 — 2D instance segmentation → 3D semantic labels (⬜ planned)
-- Skip bare ResNet (whole-image classification only). Run an off-the-shelf 2D instance segmenter (**YOLOv11-seg** or **Grounded-SAM2**) on keyframes on a GPU host.
-- Project 2D instance masks onto existing 3D `clusters` and `planes` with multi-view voting across frames to emit semantic 3D labels (`bed`, `tv`, `chair`, etc.) as a derivation DAG stage.
+1. `lsusb -t` shows the D435i at 5000M. `v4l2-ctl --list-devices` and `--list-formats-ext` per
+   node: which colour formats (MJPEG, or only YUYV?) and whether depth appears as Z16.
+2. Choose the capture API from step 1: plain V4L2 if colour and Z16 depth both stream with kernel
+   timestamps (the Sony UVC module can then share the code); librealsense2 otherwise.
+3. Read the factory calibration once (`rs-enumerate-devices -c`): colour and depth intrinsics,
+   depth-to-colour extrinsics. Save it in the repo as the unit's calibration file.
+4. Load test during a real dual-lidar capture with colour 1920x1080 and depth 848x480 streaming
+   and a throwaway capture-and-JPEG-encode loop at 2, 5 and 10 fps. Record lidar UDP drops
+   (`RcvbufErrors`, forwarder counters), per-core CPU, RAM, frame-interval jitter, encoded frame
+   sizes, and SSD spool write speed with the camera on the same hub.
 
-### Phase 4 — 3D Gaussian Splatting (⬜ planned)
-- Export the session to COLMAP format: `cameras.txt` (intrinsics), `images.txt` (interpolated RKO-LIO poses × `T_cam_lidar`), and `points3D.ply` (cleaned LiDAR cloud).
-- Train with `gsplat` / Nerfstudio `splatfacto` on a desktop GPU, initializing directly from the metric LiDAR cloud and poses to skip COLMAP SfM.
+**Gate:** zero lidar drops and steady frame intervals at 2 fps or more: continue on the 3040 at
+the highest rate that passed. Otherwise choose a replacement host before phase 1. Results go into
+`wyse-3040-capture-host.md` as measured rows.
+
+## Phase 1: capture and archive (`RIG_CAM`) ⬜
+
+- **Proto:** `CamFrame { capture_id, cam_id, stream (COLOR | DEPTH), frame_seq, mono_us,
+  exposure_us, width, height, encoding (JPEG | Z16_ZSTD), payload }` on
+  `rig.<capture_id>.cam.<cam_id>`, JetStream stream `RIG_CAM`, one frame per message. `mono_us` is
+  the kernel buffer timestamp. Camera calibration rides in `CaptureStart.extrinsics_json`.
+- **Edge:** the camera is a sensor of the one rig capture, so it lives in `pcv-edge-forwarder`,
+  on its **own spool and publish lane**: a camera backlog never sits ahead of lidar batches, and a
+  camera fault stops only the camera lane. Exposure and white balance are locked at capture start.
+- **Server:** `pcv-archiver` appends `cam.pbseq` beside `rig.pbseq` with the same dedupe,
+  torn-tail and completion handling. `RIG_CAM` has its own byte limit. `pcv-mapper` is untouched.
+- ⚠ unverified: that a 1080p JPEG and a compressed 848x480 depth frame fit the 1 MB NATS
+  `max_payload` (`deploy/v2/nats-server.conf`). Measured in phase 0.
+
+## Phase 2: rig-from-camera calibration and time offset ⬜
+
+Depth-assisted and target-less, as an offline tool in `alignment/pcv_align`.
+
+1. Calibration recording: a cluttered corner at 1 to 3 m, slow translation plus deliberate
+   rotation about all three axes, then 10 s held still.
+2. For each depth frame: deproject, move into the colour frame with the factory extrinsics, place
+   with the trajectory pose at `mono_us + dt`, and register against the session's refined lidar
+   map. Solve one rigid `rig_from_cam` over all frames, with a search over `dt`.
+3. Result (rotation, translation, `time_offset_us`, source, residual) goes into the rig config
+   beside `a_from_b` (`crates/pcv-head/src/extrinsics.rs`).
+4. **Static-frame gate:** project the lidar points of the held-still stretch onto one RGB frame
+   and write an overlay image. Depth edges must sit on photo edges: shifted but straight means
+   extrinsics, warped means intrinsics. No colour stage runs until this passes.
+
+## Phase 3: colour as a DAG stage ⬜
+
+Stage `colorize`, kind `color`, inputs `map` + `mask`, output `artifacts/<run_id>.pcvc`.
+
+- Per colour frame: pose interpolated to `mono_us + dt`, times `rig_from_cam`; project surviving
+  voxels through the camera model; z-buffer occlusion, cross-checked against the recorded depth
+  image where that is valid.
+- Sampling, weights and the per-voxel accumulator: [`voxel-color-fusion.md`](./voxel-color-fusion.md)
+  (weight-blind reservoir of 32 samples, weighted cluster mean, narrow weight range).
+- `.pcvc`: RGBA per voxel (A = 0 where unseen) plus a diagnostic byte, streamed as `chunk_colors`
+  in the same order as `derive_chunk` / `derive_chunk_labels`. Viewer colour-mode toggle;
+  uncoloured voxels fall back to intensity. `export` writes RGB into the PLY.
+
+## Later (outline only) ⬜
+
+- **Semantic labels:** 2D instance segmentation on a GPU host over `cam.pbseq` frames, masks voted
+  onto existing `clusters` / `planes` runs as a `labels` stage, reusing phase 3's projection.
+- **Sony 16 MP fisheye:** same capture path; needs a fisheye intrinsic calibration, a larger NATS
+  payload or frame chunking, and probably the replacement host.
+- **Splats:** dense capture; COLMAP-format export from the trajectory and calibration; rolling
+  shutter handled with per-row poses from the 200 Hz gyro and the trajectory, by undistorting or
+  by a trainer with a rolling-shutter camera model (⚠ unverified which trainers have one). Motion
+  blur is not correctable afterwards: it needs short exposure at capture.
