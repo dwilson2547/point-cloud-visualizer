@@ -111,6 +111,12 @@ perceptual space (OKLab) would make one threshold behave the same for dark and b
 that is untested. 32 is likewise a starting value: 16 gave 7.7 % off in the 3+3 case and 8 gave
 22.3 % (scratch run, 2026-12-26).
 
+Built as `ColorReservoir` / `VoxelColors` in `crates/pcv-voxelstore/src/colors.rs` (2026-12-26),
+with tests for order- and merge-independence and for the 3+3 walk-order case. That Rust test
+shows how thin the margin is: at the script's typical figures (weights 2.5:1, far noise 0.0725)
+fewer than 5 % of 400 voxels were off by more than 0.10, but at weights 3:1 and far noise 0.08 it
+was 25 of 400 (6.3 %). The projection stage that would feed it is not built.
+
 This supersedes both the single mean and the two-slot scheme as the build target. The stage takes
 an `estimator` parameter (reservoir cluster mean, two-slot with erosion, single mean) only so the
 acceptance check below can colour one real walk each way; the ones not chosen are then deleted.

@@ -1,9 +1,14 @@
+pub mod colors;
 pub mod formats;
 pub mod labels;
 pub mod lod;
 pub mod mask;
 pub mod store;
 
+pub use colors::{
+    linear_to_srgb8, quantise_weight, sample_hash, srgb8_to_linear, ColorReservoir, ColorSample,
+    ResolvedColor, VoxelColors, CLUSTER_DIST, RESERVOIR_N,
+};
 pub use formats::{
     encode_q4_overlay, encode_q8_chunk, encode_q8_chunk_v3, encode_xyz_rgb_i_v1, range_rgb,
     ServeFormat, FORMAT_Q8_CHUNK_V2, FORMAT_Q8_CHUNK_V3, FORMAT_XYZI_Q4_V2, FORMAT_XYZ_RGB_I_V1,
