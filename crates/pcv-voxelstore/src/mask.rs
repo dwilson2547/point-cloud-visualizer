@@ -668,6 +668,436 @@ pub fn apply_floater_cleanup(
     )
 }
 
+/// Per-voxel clean vs occluded ray observation counts produced by `OcclusionTracer`.
+#[derive(Debug, Clone, Default)]
+pub struct OcclusionCounts {
+    /// `(clean_obs, occluded_obs)` per `(ChunkKey, local_key)`.
+    pub chunks: FxHashMap<ChunkKey, FxHashMap<u32, (u32, u32)>>,
+    pub spins_traced: u64,
+    pub rays_traced: u64,
+    pub barrier_voxels: usize,
+}
+
+struct OcclusionSlot {
+    /// Dense occupancy bitset of high-confidence solid barrier voxels (`n >= barrier_min_hits`).
+    barrier_occ: Vec<u64>,
+    /// Maps every surviving target voxel's `local_key` to its flat index in `clean_obs` / `occluded_obs`.
+    local_to_idx: FxHashMap<u32, u32>,
+}
+
+/// Two-pass, order-independent 3D DDA ray-occlusion tracer.
+///
+/// Built from the complete finished `SessionData` (minus `parent_mask`), so surfaces scanned
+/// late in the walk (e.g., the kitchen wall & ceiling) still invalidate mirror/TV reflections
+/// emitted at spin 0 from the living room.
+pub struct OcclusionTracer {
+    slots: FxHashMap<ChunkKey, OcclusionSlot>,
+    voxel_meta: Vec<(ChunkKey, u32)>,
+    clean_obs: Vec<AtomicU32>,
+    occluded_obs: Vec<AtomicU32>,
+    spins_traced: AtomicU64,
+    rays_traced: AtomicU64,
+    barrier_voxels: usize,
+    voxel_m: f64,
+    inv_voxel: f64,
+    voxels_per_chunk: i32,
+    clearance_m: f64,
+    origin_skip_m: f64,
+}
+
+impl OcclusionTracer {
+    pub fn from_session(
+        session: &SessionData,
+        parent_mask: Option<&VoxelMask>,
+        chunk_size_m: f64,
+        voxel_m: f64,
+        barrier_min_hits: u32,
+        clearance_m: f64,
+        origin_skip_m: f64,
+    ) -> Self {
+        let vpc = (chunk_size_m / voxel_m).round() as i32;
+        let vpc_u = vpc as usize;
+        let n_bits = vpc_u * vpc_u * vpc_u;
+        let n_words = (n_bits + 63) / 64;
+
+        let total_voxels: usize = session.chunks.values().map(|c| c.voxels.len()).sum();
+        let mut slots = FxHashMap::default();
+        slots.reserve(session.chunks.len());
+        let mut voxel_meta = Vec::with_capacity(total_voxels);
+        let mut barrier_voxels = 0usize;
+
+        for (&ck, ch) in &session.chunks {
+            let parent_set = parent_mask.and_then(|m| m.chunks.get(&ck));
+            let mut barrier_occ = vec![0u64; n_words];
+            let mut local_to_idx = FxHashMap::default();
+            local_to_idx.reserve(ch.voxels.len());
+            for v in &ch.voxels {
+                if parent_set.map_or(false, |s| s.contains(&v.local_key)) {
+                    continue;
+                }
+                let (vx, vy, vz) = v.local_xyz();
+                let bx = vx as usize;
+                let by = vy as usize;
+                let bz = vz as usize;
+                if bx < vpc_u && by < vpc_u && bz < vpc_u {
+                    let idx = voxel_meta.len() as u32;
+                    voxel_meta.push((ck, v.local_key));
+                    local_to_idx.insert(v.local_key, idx);
+                    if v.n >= barrier_min_hits {
+                        let bit = bx + by * vpc_u + bz * vpc_u * vpc_u;
+                        barrier_occ[bit >> 6] |= 1u64 << (bit & 63);
+                        barrier_voxels += 1;
+                    }
+                }
+            }
+            if !local_to_idx.is_empty() {
+                slots.insert(
+                    ck,
+                    OcclusionSlot {
+                        barrier_occ,
+                        local_to_idx,
+                    },
+                );
+            }
+        }
+
+        let mut clean_obs = Vec::with_capacity(voxel_meta.len());
+        let mut occluded_obs = Vec::with_capacity(voxel_meta.len());
+        for _ in 0..voxel_meta.len() {
+            clean_obs.push(AtomicU32::new(0));
+            occluded_obs.push(AtomicU32::new(0));
+        }
+
+        Self {
+            slots,
+            voxel_meta,
+            clean_obs,
+            occluded_obs,
+            spins_traced: AtomicU64::new(0),
+            rays_traced: AtomicU64::new(0),
+            barrier_voxels,
+            voxel_m,
+            inv_voxel: 1.0 / voxel_m,
+            voxels_per_chunk: vpc,
+            clearance_m: clearance_m.max(voxel_m),
+            origin_skip_m: origin_skip_m.max(0.0),
+        }
+    }
+
+    /// Trace rays from a single `PlacedCloud`, recording whether each observed target voxel
+    /// had an unobstructed line of sight or had to penetrate a solid barrier voxel.
+    pub fn trace_spin(
+        &self,
+        pose_t: [f64; 3],
+        pose_q: [f64; 4],
+        points_xyzi_f32le: &[u8],
+        stride: usize,
+    ) {
+        let step = stride.max(1);
+        let ox = pose_t[0];
+        let oy = pose_t[1];
+        let oz = pose_t[2];
+        let gx0 = (ox * self.inv_voxel).floor() as i32;
+        let gy0 = (oy * self.inv_voxel).floor() as i32;
+        let gz0 = (oz * self.inv_voxel).floor() as i32;
+
+        let vpc = self.voxels_per_chunk;
+        let vpc_u = vpc as usize;
+        let vpc2_u = vpc_u * vpc_u;
+
+        let cx0 = gx0.div_euclid(vpc);
+        let cy0 = gy0.div_euclid(vpc);
+        let cz0 = gz0.div_euclid(vpc);
+        let vx0 = gx0.rem_euclid(vpc);
+        let vy0 = gy0.rem_euclid(vpc);
+        let vz0 = gz0.rem_euclid(vpc);
+        let start_slot = self.slots.get(&ChunkKey {
+            cx: cx0,
+            cy: cy0,
+            cz: cz0,
+        });
+
+        let mut seen_targets: FxHashSet<(i32, i32, i32)> = FxHashSet::default();
+        let mut local_rays = 0u64;
+
+        for (idx, pt) in points_xyzi_f32le.chunks_exact(16).enumerate() {
+            if idx % step != 0 {
+                continue;
+            }
+            let lx = f32::from_le_bytes(pt[0..4].try_into().unwrap()) as f64;
+            let ly = f32::from_le_bytes(pt[4..8].try_into().unwrap()) as f64;
+            let lz = f32::from_le_bytes(pt[8..12].try_into().unwrap()) as f64;
+            if !lx.is_finite() || !ly.is_finite() || !lz.is_finite() {
+                continue;
+            }
+            let rot = rotate_vec(pose_q, [lx, ly, lz]);
+            let wx = rot[0] + ox;
+            let wy = rot[1] + oy;
+            let wz = rot[2] + oz;
+
+            let gx1 = (wx * self.inv_voxel).floor() as i32;
+            let gy1 = (wy * self.inv_voxel).floor() as i32;
+            let gz1 = (wz * self.inv_voxel).floor() as i32;
+            if (gx1 == gx0 && gy1 == gy0 && gz1 == gz0) || !seen_targets.insert((gx1, gy1, gz1)) {
+                continue;
+            }
+
+            // Look up target voxel index; skip if already masked out by parent.
+            let tcx = gx1.div_euclid(vpc);
+            let tcy = gy1.div_euclid(vpc);
+            let tcz = gz1.div_euclid(vpc);
+            let tvx = gx1.rem_euclid(vpc) as u32;
+            let tvy = gy1.rem_euclid(vpc) as u32;
+            let tvz = gz1.rem_euclid(vpc) as u32;
+            let tlk = tvx | (tvy << 8) | (tvz << 16);
+            let Some(target_idx) = self
+                .slots
+                .get(&ChunkKey {
+                    cx: tcx,
+                    cy: tcy,
+                    cz: tcz,
+                })
+                .and_then(|s| s.local_to_idx.get(&tlk).copied())
+            else {
+                continue;
+            };
+
+            local_rays += 1;
+
+            let dx = wx - ox;
+            let dy = wy - oy;
+            let dz = wz - oz;
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            if dist <= self.origin_skip_m + self.clearance_m {
+                self.clean_obs[target_idx as usize].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+
+            let t_start = self.origin_skip_m / dist;
+            let t_end = 1.0 - self.clearance_m / dist;
+
+            let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 };
+            let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 };
+            let step_z = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 };
+
+            let t_delta_x = if step_x != 0 { (self.voxel_m / dx).abs() } else { f64::INFINITY };
+            let t_delta_y = if step_y != 0 { (self.voxel_m / dy).abs() } else { f64::INFINITY };
+            let t_delta_z = if step_z != 0 { (self.voxel_m / dz).abs() } else { f64::INFINITY };
+
+            let mut t_max_x = if step_x > 0 {
+                (((gx0 + 1) as f64) * self.voxel_m - ox) / dx
+            } else if step_x < 0 {
+                ((gx0 as f64) * self.voxel_m - ox) / dx
+            } else {
+                f64::INFINITY
+            };
+            let mut t_max_y = if step_y > 0 {
+                (((gy0 + 1) as f64) * self.voxel_m - oy) / dy
+            } else if step_y < 0 {
+                ((gy0 as f64) * self.voxel_m - oy) / dy
+            } else {
+                f64::INFINITY
+            };
+            let mut t_max_z = if step_z > 0 {
+                (((gz0 + 1) as f64) * self.voxel_m - oz) / dz
+            } else if step_z < 0 {
+                ((gz0 as f64) * self.voxel_m - oz) / dz
+            } else {
+                f64::INFINITY
+            };
+
+            let mut cx = cx0;
+            let mut cy = cy0;
+            let mut cz = cz0;
+            let mut vx = vx0;
+            let mut vy = vy0;
+            let mut vz = vz0;
+            let mut cur_slot = start_slot;
+            let mut occluded = false;
+
+            let max_steps = ((gx1 - gx0).abs() + (gy1 - gy0).abs() + (gz1 - gz0).abs()).min(1500);
+            for _ in 0..max_steps {
+                let mut chunk_changed = false;
+                let t_enter;
+                if t_max_x < t_max_y {
+                    if t_max_x < t_max_z {
+                        t_enter = t_max_x;
+                        vx += step_x;
+                        if vx >= vpc {
+                            vx = 0;
+                            cx += 1;
+                            chunk_changed = true;
+                        } else if vx < 0 {
+                            vx = vpc - 1;
+                            cx -= 1;
+                            chunk_changed = true;
+                        }
+                        t_max_x += t_delta_x;
+                    } else {
+                        t_enter = t_max_z;
+                        vz += step_z;
+                        if vz >= vpc {
+                            vz = 0;
+                            cz += 1;
+                            chunk_changed = true;
+                        } else if vz < 0 {
+                            vz = vpc - 1;
+                            cz -= 1;
+                            chunk_changed = true;
+                        }
+                        t_max_z += t_delta_z;
+                    }
+                } else if t_max_y < t_max_z {
+                    t_enter = t_max_y;
+                    vy += step_y;
+                    if vy >= vpc {
+                        vy = 0;
+                        cy += 1;
+                        chunk_changed = true;
+                    } else if vy < 0 {
+                        vy = vpc - 1;
+                        cy -= 1;
+                        chunk_changed = true;
+                    }
+                    t_max_y += t_delta_y;
+                } else {
+                    t_enter = t_max_z;
+                    vz += step_z;
+                    if vz >= vpc {
+                        vz = 0;
+                        cz += 1;
+                        chunk_changed = true;
+                    } else if vz < 0 {
+                        vz = vpc - 1;
+                        cz -= 1;
+                        chunk_changed = true;
+                    }
+                    t_max_z += t_delta_z;
+                }
+
+                if t_enter >= t_end {
+                    break;
+                }
+
+                if chunk_changed {
+                    cur_slot = self.slots.get(&ChunkKey { cx, cy, cz });
+                }
+
+                if t_enter > t_start {
+                    if let Some(slot) = cur_slot {
+                        let bit = (vx as usize) + (vy as usize) * vpc_u + (vz as usize) * vpc2_u;
+                        if (slot.barrier_occ[bit >> 6] >> (bit & 63)) & 1 != 0 {
+                            occluded = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if occluded {
+                self.occluded_obs[target_idx as usize].fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.clean_obs[target_idx as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.rays_traced.fetch_add(local_rays, Ordering::Relaxed);
+        self.spins_traced.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn finish(self) -> OcclusionCounts {
+        let mut chunks: FxHashMap<ChunkKey, FxHashMap<u32, (u32, u32)>> = FxHashMap::default();
+        for (i, (c_atom, o_atom)) in self
+            .clean_obs
+            .into_iter()
+            .zip(self.occluded_obs.into_iter())
+            .enumerate()
+        {
+            let c = c_atom.into_inner();
+            let o = o_atom.into_inner();
+            if c > 0 || o > 0 {
+                let (ck, lk) = self.voxel_meta[i];
+                chunks.entry(ck).or_default().insert(lk, (c, o));
+            }
+        }
+        OcclusionCounts {
+            chunks,
+            spins_traced: self.spins_traced.into_inner(),
+            rays_traced: self.rays_traced.into_inner(),
+            barrier_voxels: self.barrier_voxels,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcclusionCleanSummary {
+    pub total_voxels: usize,
+    pub kept_voxels: usize,
+    pub removed_occluded: usize,
+    pub removed_parent: usize,
+    pub removed_pct: f64,
+    pub barrier_voxels: usize,
+    pub spins_traced: u64,
+    pub rays_traced: u64,
+}
+
+/// Mask out surviving voxels whose observing rays predominantly penetrated solid barriers
+/// (`occluded / (clean + occluded) >= min_occluded_ratio`), inheriting `parent_mask`.
+pub fn apply_occlusion_threshold(
+    session: &SessionData,
+    counts: &OcclusionCounts,
+    parent_mask: Option<&VoxelMask>,
+    min_occluded_ratio: f64,
+) -> (VoxelMask, OcclusionCleanSummary) {
+    let mut mask = VoxelMask::new();
+    let mut total = 0usize;
+    let mut kept = 0usize;
+    let mut rem_occluded = 0usize;
+    let mut rem_parent = 0usize;
+
+    for (&ck, ch) in &session.chunks {
+        let parent_set = parent_mask.and_then(|m| m.chunks.get(&ck));
+        let occ_map = counts.chunks.get(&ck);
+        for v in &ch.voxels {
+            total += 1;
+            if parent_set.map_or(false, |s| s.contains(&v.local_key)) {
+                mask.insert(ck, v.local_key);
+                rem_parent += 1;
+                continue;
+            }
+            if let Some(&(clean, occluded)) = occ_map.and_then(|m| m.get(&v.local_key)) {
+                let tot = clean + occluded;
+                if tot > 0 && (occluded as f64 / tot as f64) >= min_occluded_ratio {
+                    mask.insert(ck, v.local_key);
+                    rem_occluded += 1;
+                    continue;
+                }
+            }
+            kept += 1;
+        }
+    }
+
+    let removed_total = total.saturating_sub(kept);
+    let removed_pct = if total > 0 {
+        ((removed_total as f64 / total as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    (
+        mask,
+        OcclusionCleanSummary {
+            total_voxels: total,
+            kept_voxels: kept,
+            removed_occluded: rem_occluded,
+            removed_parent: rem_parent,
+            removed_pct,
+            barrier_voxels: counts.barrier_voxels,
+            spins_traced: counts.spins_traced,
+            rays_traced: counts.rays_traced,
+        },
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportPlySummary {
     pub file: String,
@@ -841,5 +1271,51 @@ mod tests {
             )
             .unwrap();
         assert_eq!(masked_chunk.point_count, 0);
+    }
+
+    #[test]
+    fn occlusion_clean_removes_early_reflection_blocked_by_later_wall() {
+        let mut store =
+            VoxelStore::new(DEFAULT_CHUNK_SIZE_M, DEFAULT_FUSE_VOXEL_M, DEFAULT_NUM_LEVELS);
+        let id_q = [0.0, 0.0, 0.0, 1.0];
+
+        // Spin 0 (living room, origin=(0,0,0) — scanned FIRST):
+        // Reflects off a TV cutout and creates a stationary ghost voxel at (5.02, 0.02, 0.02).
+        let ghost_spin = pack_pts(&[[5.02, 0.02, 0.02, 120.0]]);
+        for seq in 0..3 {
+            store.fuse_placed_cloud("s1", "live", seq, 1_000_000 + seq * 100_000, [0.0, 0.0, 0.0], id_q, &ghost_spin);
+        }
+
+        // Spins 3..5 (kitchen, origin=(3.5, 0, 0) — scanned LATER):
+        // Scans the solid kitchen wall at x=2.52 (3 hits >= barrier_min_hits) AND a real kitchen
+        // point at (4.52, 0.02, 0.02) with unobstructed line of sight from inside the kitchen.
+        let kitchen_spin = pack_pts(&[[-0.98, 0.02, 0.02, 160.0], [1.02, 0.02, 0.02, 160.0]]);
+        for seq in 3..6 {
+            store.fuse_placed_cloud("s1", "live", seq, 2_000_000 + seq * 100_000, [3.5, 0.0, 0.0], id_q, &kitchen_spin);
+        }
+
+        let sess = store.get_map("s1", "live").unwrap();
+        let tracer = OcclusionTracer::from_session(
+            sess,
+            None,
+            DEFAULT_CHUNK_SIZE_M,
+            DEFAULT_FUSE_VOXEL_M,
+            3,
+            0.28,
+            0.40,
+        );
+        // Replay all spins (living room FIRST, kitchen LATER) against the complete barrier grid.
+        for _ in 0..3 {
+            tracer.trace_spin([0.0, 0.0, 0.0], id_q, &ghost_spin, 1);
+        }
+        for _ in 0..3 {
+            tracer.trace_spin([3.5, 0.0, 0.0], id_q, &kitchen_spin, 1);
+        }
+        let counts = tracer.finish();
+        let (_mask, summary) = apply_occlusion_threshold(sess, &counts, None, 0.80);
+
+        assert_eq!(summary.total_voxels, 3);
+        assert_eq!(summary.removed_occluded, 1, "early TV reflection blocked by later kitchen wall must be removed");
+        assert_eq!(summary.kept_voxels, 2, "kitchen wall and real kitchen point must survive");
     }
 }

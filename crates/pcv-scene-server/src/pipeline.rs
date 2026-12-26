@@ -26,8 +26,9 @@ use serde_json::Value;
 use pcv_proto::v2::PlacedCloud;
 use pcv_proto::{placed_subject, read_length_delimited, NATS_STREAM_PLACED};
 use pcv_voxelstore::{
-    apply_floater_cleanup, apply_ray_threshold, export_ply, segment_clusters, segment_planes,
-    MapKey, RayCounts, RayTracer, VoxelLabels, VoxelMask, VoxelStore,
+    apply_floater_cleanup, apply_occlusion_threshold, apply_ray_threshold, export_ply,
+    segment_clusters, segment_planes, MapKey, OcclusionTracer, RayCounts, RayTracer, VoxelLabels,
+    VoxelMask, VoxelStore,
 };
 
 use crate::ws::{ViewerHandle, ViewerOut};
@@ -122,8 +123,52 @@ pub fn registered_stages() -> Vec<StageSpec> {
             ],
         },
         StageSpec {
-            id: "planes",
+            id: "occlude",
             order: 3,
+            label: "Ray-Occlusion Clean",
+            kind: "mask",
+            input_kinds: &["map", "mask"],
+            output_kind: "mask",
+            chainable: true,
+            doc: "Two-pass solid-barrier ray occlusion: removes mirror/TV ghost points whose observing rays had to penetrate established walls or ceilings.",
+            params: vec![
+                ParamSpec {
+                    name: "barrier_min_hits",
+                    default: 3.0,
+                    min: 1.0,
+                    max: 20.0,
+                    step: 1.0,
+                    doc: "Minimum hits for a surviving voxel to act as an opaque solid barrier",
+                },
+                ParamSpec {
+                    name: "clearance_m",
+                    default: 0.28,
+                    min: 0.08,
+                    max: 1.0,
+                    step: 0.04,
+                    doc: "Distance before the hit point excluded from barrier checks so grazing rays do not self-occlude",
+                },
+                ParamSpec {
+                    name: "min_occluded_ratio",
+                    default: 0.80,
+                    min: 0.20,
+                    max: 1.0,
+                    step: 0.05,
+                    doc: "Minimum fraction of occluded observing rays required to mask out a voxel",
+                },
+                ParamSpec {
+                    name: "ray_stride",
+                    default: 2.0,
+                    min: 1.0,
+                    max: 8.0,
+                    step: 1.0,
+                    doc: "Ray decimation stride (2 = every 2nd point, 1 = all)",
+                },
+            ],
+        },
+        StageSpec {
+            id: "planes",
+            order: 4,
             label: "Planes (Floor / Wall / Ceiling)",
             kind: "labels",
             input_kinds: &["map", "mask"],
@@ -175,7 +220,7 @@ pub fn registered_stages() -> Vec<StageSpec> {
         },
         StageSpec {
             id: "clusters",
-            order: 4,
+            order: 5,
             label: "Object Clustering (DBSCAN)",
             kind: "labels",
             input_kinds: &["map", "mask", "labels"],
@@ -219,7 +264,7 @@ pub fn registered_stages() -> Vec<StageSpec> {
         },
         StageSpec {
             id: "export",
-            order: 5,
+            order: 6,
             label: "Export PLY",
             kind: "geometry",
             input_kinds: &["map", "mask"],
@@ -642,7 +687,11 @@ impl PipelineManager {
                 artifact_file: None,
             };
             self.save_run(&rec);
-            if step.stage == "clean" || step.stage == "floater" || step.stage == "planes" {
+            if step.stage == "clean"
+                || step.stage == "floater"
+                || step.stage == "occlude"
+                || step.stage == "planes"
+            {
                 prev_parent = Some(id);
             }
             records.push(rec);
@@ -719,6 +768,15 @@ impl PipelineManager {
             }
             "floater" => {
                 let (summary, mask_file) = self.run_floater_clean(rec, store).await?;
+                Ok(StageOutput {
+                    summary,
+                    mask_file,
+                    label_file: None,
+                    artifact_file: None,
+                })
+            }
+            "occlude" => {
+                let (summary, mask_file) = self.run_occlusion_clean(rec, store).await?;
                 Ok(StageOutput {
                     summary,
                     mask_file,
@@ -993,6 +1051,185 @@ impl PipelineManager {
         .context("join save ray counts")??;
 
         Ok(counts_out)
+    }
+
+    async fn run_occlusion_clean(
+        &self,
+        rec: &RunRecord,
+        store: &Arc<RwLock<VoxelStore>>,
+    ) -> Result<(Value, Option<String>)> {
+        let barrier_min_hits = rec
+            .params
+            .get("barrier_min_hits")
+            .copied()
+            .unwrap_or(3.0)
+            .max(1.0) as u32;
+        let clearance_m = rec
+            .params
+            .get("clearance_m")
+            .copied()
+            .unwrap_or(0.28)
+            .clamp(0.08, 1.0);
+        let min_occluded_ratio = rec
+            .params
+            .get("min_occluded_ratio")
+            .copied()
+            .unwrap_or(0.80)
+            .clamp(0.20, 1.0);
+        let ray_stride = rec
+            .params
+            .get("ray_stride")
+            .copied()
+            .unwrap_or(2.0)
+            .max(1.0) as usize;
+        let origin_skip_m = 0.40;
+
+        let (tracer, expected_scans) = {
+            let st = store.read().unwrap();
+            let sess = st
+                .get_map(&rec.session_id, &rec.map_run_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("map run not found: {}/{}", rec.session_id, rec.map_run_id)
+                })?;
+            let parent_mask = match rec.parent_run_id.as_deref() {
+                Some(pid) => Some(sess.masks.get(pid).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "parent mask '{pid}' missing on {}/{}",
+                        rec.session_id,
+                        rec.map_run_id
+                    )
+                })?),
+                None => None,
+            };
+            let exp = sess.summary.expected_spins.unwrap_or(sess.summary.point_batches);
+            (
+                Arc::new(OcclusionTracer::from_session(
+                    sess,
+                    parent_mask,
+                    st.chunk_size_m,
+                    st.ladder.fuse_voxel_m,
+                    barrier_min_hits,
+                    clearance_m,
+                    origin_skip_m,
+                )),
+                exp,
+            )
+        };
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+
+        let pbseq_path = self.placed_pbseq_path(&rec.session_id, &rec.map_run_id);
+        let traced_scans: u64 = if pbseq_path.exists() {
+            let tr = Arc::clone(&tracer);
+            tokio::task::spawn_blocking(move || -> Result<u64> {
+                let f = File::open(&pbseq_path)
+                    .with_context(|| format!("open {}", pbseq_path.display()))?;
+                let mut r = BufReader::with_capacity(1024 * 1024, f);
+                let mut seen: HashSet<u64> = HashSet::new();
+                let mut batch: Vec<PlacedCloud> = Vec::with_capacity(128);
+                let flush_batch = |clouds: &mut Vec<PlacedCloud>, tr: &Arc<OcclusionTracer>| {
+                    if clouds.is_empty() {
+                        return;
+                    }
+                    let chunk_len = (clouds.len() + n_threads - 1) / n_threads;
+                    std::thread::scope(|s| {
+                        for slice in clouds.chunks(chunk_len.max(1)) {
+                            let tr_ref = tr;
+                            s.spawn(move || {
+                                for c in slice {
+                                    if c.pose_t.len() >= 3 && c.pose_q.len() >= 4 {
+                                        tr_ref.trace_spin(
+                                            [c.pose_t[0], c.pose_t[1], c.pose_t[2]],
+                                            [c.pose_q[0], c.pose_q[1], c.pose_q[2], c.pose_q[3]],
+                                            &c.points_xyzi_f32le,
+                                            ray_stride,
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    clouds.clear();
+                };
+                while let Some(cloud) = read_length_delimited::<PlacedCloud, _>(&mut r)? {
+                    if seen.insert(cloud.spin_seq) {
+                        batch.push(cloud);
+                        if batch.len() >= 128 {
+                            flush_batch(&mut batch, &tr);
+                        }
+                    }
+                }
+                flush_batch(&mut batch, &tr);
+                Ok(seen.len() as u64)
+            })
+            .await
+            .context("join pbseq occlusion trace")??
+        } else {
+            bail!(
+                "placed.pbseq not found for '{}/{}' (required for ray-occlusion clean)",
+                rec.session_id,
+                rec.map_run_id
+            );
+        };
+
+        if traced_scans == 0 {
+            bail!(
+                "no PlacedCloud spins found for '{}/{}'",
+                rec.session_id,
+                rec.map_run_id
+            );
+        }
+        if expected_scans > 0 && traced_scans != expected_scans {
+            bail!(
+                "occlusion-clean scan count mismatch for '{}/{}': traced {traced_scans} spins, expected {expected_scans}",
+                rec.session_id,
+                rec.map_run_id
+            );
+        }
+
+        let tracer = Arc::try_unwrap(tracer)
+            .map_err(|_| anyhow::anyhow!("occlusion tracer still referenced"))?;
+        let counts = tracer.finish();
+
+        let store_bg = Arc::clone(store);
+        let sid = rec.session_id.clone();
+        let mid = rec.map_run_id.clone();
+        let parent_id = rec.parent_run_id.clone();
+        let run_id = rec.id.clone();
+        let mask_rel = format!("masks/{run_id}.pcvm");
+        let mask_path = self.masks_dir(&sid, &mid).join(format!("{run_id}.pcvm"));
+
+        let summary = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let (mask, summary) = {
+                let st = store_bg.read().unwrap();
+                let sess = st
+                    .get_map(&sid, &mid)
+                    .ok_or_else(|| anyhow::anyhow!("map run disappeared: {sid}/{mid}"))?;
+                let parent_mask = match parent_id.as_deref() {
+                    Some(pid) => Some(sess.masks.get(pid).ok_or_else(|| {
+                        anyhow::anyhow!("parent mask '{pid}' missing on {sid}/{mid}")
+                    })?),
+                    None => None,
+                };
+                apply_occlusion_threshold(sess, &counts, parent_mask, min_occluded_ratio)
+            };
+            mask.save_atomic(&mask_path)?;
+            {
+                let mut st = store_bg.write().unwrap();
+                if let Some(sess) = st.get_map_mut(&sid, &mid) {
+                    sess.masks.insert(run_id.clone(), mask);
+                    sess.default_mask_id = Some(run_id);
+                }
+            }
+            Ok(serde_json::to_value(summary)?)
+        })
+        .await
+        .context("join occlusion threshold")??;
+
+        Ok((summary, Some(mask_rel)))
     }
 
     async fn run_floater_clean(

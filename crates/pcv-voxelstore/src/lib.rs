@@ -20,7 +20,8 @@ pub use lod::{
     DEFAULT_TARGET_PX,
 };
 pub use mask::{
-    apply_floater_cleanup, apply_ray_threshold, export_ply, ExportPlySummary, FloaterCleanSummary,
+    apply_floater_cleanup, apply_occlusion_threshold, apply_ray_threshold, export_ply,
+    ExportPlySummary, FloaterCleanSummary, OcclusionCleanSummary, OcclusionCounts, OcclusionTracer,
     RayCleanSummary, RayCounts, RayTracer, VoxelMask,
 };
 pub use store::{

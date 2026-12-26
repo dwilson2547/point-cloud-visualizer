@@ -59,9 +59,15 @@ of the base voxel chunks:
 |---:|---|---|---|---|---|
 | 1 | `clean` | `mask` | `map`, `mask` | `.pcvm` (+ cached `ray_counts_s<stride>.pcvr`) | 3D DDA ray-trace pass-through validation |
 | 2 | `floater` | `mask` | `map`, `mask` | `.pcvm` | Neighborhood support outlier removal |
-| 3 | `planes` | `labels` | `map`, `mask` | `.pcvl` + `planes.json` | Parallel 3×3 PCA normals + curvature-ordered BFS region growing + local 1 m² Z-envelope (`Floor`, `Wall`, `Ceiling`, `Plane`) |
-| 4 | `clusters` | `labels` | `map`, `mask`, `labels` | `.pcvl` + `clusters.json` | DBSCAN object clustering; excludes `Floor`/`Wall`/`Ceiling` + `plane_margin_m` while keeping mid-height `Plane` surfaces (beds, tables, counters) |
-| 5 | `export` | `geometry` | `map`, `mask` | `.ply` | Binary PLY export |
+| 3 | `occlude` | `mask` | `map`, `mask` | `.pcvm` | Two-pass solid-barrier ray-occlusion clean (removes interior mirror/TV reflections whose rays penetrated solid walls or ceilings) |
+| 4 | `planes` | `labels` | `map`, `mask` | `.pcvl` + `planes.json` | Parallel 3×3 PCA normals + curvature-ordered BFS region growing + local 1 m² Z-envelope (`Floor`, `Wall`, `Ceiling`, `Plane`) |
+| 5 | `clusters` | `labels` | `map`, `mask`, `labels` | `.pcvl` + `clusters.json` | DBSCAN object clustering; excludes `Floor`/`Wall`/`Ceiling` + `plane_margin_m` while keeping mid-height `Plane` surfaces (beds, tables, counters) |
+| 6 | `export` | `geometry` | `map`, `mask` | `.ply` | Binary PLY export |
+
+### Planned Cleanup Stages (TODO)
+
+- **Mirror-symmetry detection (for exterior-wall mirrors/TVs):** detect interior cutouts in `planes` walls and test whether points behind the cutout reflect across the wall plane onto real room geometry (handles reflective surfaces with no scanned room behind them).
+- **Free-space flood fill (`interior`):** 3D flood fill starting from the rig trajectory stopping at solid surfaces, pruning disconnected attic/exterior voids (also strips outdoor trees/yard seen through windows).
 
 - **Mask layers (`.pcvm`)** filter surviving voxels server-side before encoding `q8_chunk_v3` chunks.
 - **Label layers (`.pcvl`)** stream as aligned `chunk_labels` (`2 B/pt`) alongside `q8_chunk_v3` and

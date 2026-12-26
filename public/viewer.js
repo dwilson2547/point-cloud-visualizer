@@ -933,7 +933,7 @@ function resolveAncestorMaskId(runs, run) {
   for (let depth = 0; depth < 8 && cursor; depth++) {
     const parent = runs.find((x) => x.id === cursor);
     if (!parent) return cursor;
-    if (parent.mask_file || parent.stage === 'clean' || parent.stage === 'floater') {
+    if (parent.mask_file || parent.stage === 'clean' || parent.stage === 'floater' || parent.stage === 'occlude') {
       return parent.id;
     }
     cursor = parent.parent_run_id;
@@ -2118,9 +2118,13 @@ function renderMaskStageCard(stage) {
 function renderCleanBars(summary) {
   const kept = Number(summary.kept_voxels) || 0;
   const removedA = Number(summary.removed_min_hits ?? summary.removed_parent) || 0;
-  const removedB = Number(summary.removed_shot_through ?? summary.removed_floaters) || 0;
+  const removedB = Number(summary.removed_shot_through ?? summary.removed_occluded ?? summary.removed_floaters) || 0;
   const labelA = summary.removed_min_hits !== undefined ? '&lt; min hits' : 'parent mask';
-  const labelB = summary.removed_shot_through !== undefined ? 'shot-through' : 'floaters';
+  const labelB = summary.removed_shot_through !== undefined
+    ? 'shot-through'
+    : summary.removed_occluded !== undefined
+      ? 'occluded'
+      : 'floaters';
   const max = Math.max(kept, removedA, removedB, 1);
   const bar = (value, cls) =>
     `<div class="bar ${cls}" style="height:${Math.max(3, (44 * value) / max)}px"><span>${compactPts(value)}</span></div>`;
